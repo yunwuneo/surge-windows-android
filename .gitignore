@@ -1,0 +1,26 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Node / Frontend
+/node_modules/
+/dist/
+/.vite/
+
+# Tauri & Runtime artifacts
+/src-tauri/target/
+/src-tauri/gen/
+/runtime-data/
+*.log
+
+# UI review screenshots
+/.ui-shots/
+/tmp/ui/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/

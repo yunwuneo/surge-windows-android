@@ -1,0 +1,5 @@
+{
+  "identifier": "io.surgewin.desktop.vmware-smoke",
+  "productName": "Surge VMware Smoke",
+  "mainBinaryName": "surge-vmware-smoke"
+}
