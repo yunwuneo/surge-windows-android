@@ -1,20 +1,38 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use surge_conf::{RuleEvalInput, RuleTraceResult};
 use surge_engine::{
-    KernelStatus, OutboundMode, ProfileSummary, RuntimeStatus, SurgeRuntime, TelemetrySnapshot,
+    CaExportPayload, ExternalResourceKind, ExternalResourceRefreshResult,
+    ExternalResourceRefreshTrigger, ExternalResourcesSnapshot, KernelStatus, MitmCaInfo,
+    OutboundMode, PersistentStoreEntrySummary, ProfileSummary, RawHeaderEntry, RefreshFilter,
+    RuntimeStatus, ScriptLogsSnapshot, SurgeRuntime, TelemetrySnapshot,
 };
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, State, WindowEvent,
 };
+use tokio::sync::{broadcast::error::RecvError, OnceCell};
 
 const DEFAULT_CONF_TEMPLATE: &str = include_str!("../../profiles/default.conf");
 
 pub struct AppState {
     pub runtime: Arc<SurgeRuntime>,
+    runtime_events: tauri::async_runtime::JoinHandle<()>,
+    shutdown: OnceCell<()>,
+}
+
+impl AppState {
+    async fn shutdown(&self) {
+        self.shutdown
+            .get_or_init(|| async {
+                self.runtime.shutdown_background_updater();
+                self.runtime_events.abort();
+                let _ = self.runtime.stop_engine().await;
+            })
+            .await;
+    }
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -26,6 +44,159 @@ fn map_err<E: std::fmt::Display>(err: E) -> String {
 #[tauri::command]
 async fn get_runtime_status(state: State<'_, AppState>) -> CmdResult<RuntimeStatus> {
     Ok(state.runtime.status().await)
+}
+
+#[tauri::command]
+async fn set_mitm_enabled(state: State<'_, AppState>, enabled: bool) -> CmdResult<RuntimeStatus> {
+    state
+        .runtime
+        .set_mitm_enabled(enabled)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn get_mitm_ca_status(state: State<'_, AppState>) -> CmdResult<MitmCaInfo> {
+    state.runtime.get_mitm_ca_status().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn generate_mitm_ca(
+    state: State<'_, AppState>,
+    force_reset: Option<bool>,
+) -> CmdResult<MitmCaInfo> {
+    state
+        .runtime
+        .generate_mitm_ca(force_reset.unwrap_or(false))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn install_mitm_ca_trust(state: State<'_, AppState>) -> CmdResult<MitmCaInfo> {
+    state.runtime.install_mitm_ca_trust().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn uninstall_mitm_ca_trust(state: State<'_, AppState>) -> CmdResult<MitmCaInfo> {
+    state
+        .runtime
+        .uninstall_mitm_ca_trust()
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn export_mitm_ca_pem(
+    state: State<'_, AppState>,
+    destination_path: Option<String>,
+) -> CmdResult<CaExportPayload> {
+    let path = state
+        .runtime
+        .export_mitm_ca_pem(destination_path.as_deref().map(Path::new))
+        .await
+        .map_err(map_err)?;
+    Ok(CaExportPayload { path })
+}
+
+#[tauri::command]
+fn get_script_logs(
+    state: State<'_, AppState>,
+    script_name: Option<String>,
+) -> CmdResult<ScriptLogsSnapshot> {
+    Ok(state.runtime.get_script_logs(script_name.as_deref()))
+}
+
+#[tauri::command]
+fn clear_script_logs(state: State<'_, AppState>) -> CmdResult<()> {
+    state.runtime.clear_script_logs();
+    Ok(())
+}
+
+#[tauri::command]
+fn list_persistent_store_entries(
+    state: State<'_, AppState>,
+) -> CmdResult<Vec<PersistentStoreEntrySummary>> {
+    Ok(state.runtime.list_persistent_store_entries())
+}
+
+#[tauri::command]
+fn delete_persistent_store_key(state: State<'_, AppState>, key: String) -> CmdResult<bool> {
+    state
+        .runtime
+        .delete_persistent_store_key(&key)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn clear_persistent_store(state: State<'_, AppState>) -> CmdResult<()> {
+    state.runtime.clear_persistent_store().map_err(map_err)
+}
+
+#[tauri::command]
+fn reveal_request_header(
+    state: State<'_, AppState>,
+    request_id: String,
+    phase: String,
+    header_index: usize,
+) -> CmdResult<Option<RawHeaderEntry>> {
+    Ok(state
+        .runtime
+        .reveal_request_header(&request_id, &phase, header_index))
+}
+
+#[tauri::command]
+fn get_external_resources_status(
+    state: State<'_, AppState>,
+) -> CmdResult<ExternalResourcesSnapshot> {
+    Ok(state.runtime.external_resources_status())
+}
+
+#[tauri::command]
+async fn refresh_all_external_resources(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> CmdResult<ExternalResourceRefreshResult> {
+    Ok(state
+        .runtime
+        .refresh_external_resources(
+            RefreshFilter::All,
+            force.unwrap_or(false),
+            ExternalResourceRefreshTrigger::ManualAll,
+        )
+        .await)
+}
+
+#[tauri::command]
+async fn refresh_external_resources_by_kind(
+    state: State<'_, AppState>,
+    kinds: Vec<ExternalResourceKind>,
+    force: Option<bool>,
+) -> CmdResult<ExternalResourceRefreshResult> {
+    Ok(state
+        .runtime
+        .refresh_external_resources(
+            RefreshFilter::Kinds(kinds),
+            force.unwrap_or(false),
+            ExternalResourceRefreshTrigger::ManualKind,
+        )
+        .await)
+}
+
+#[tauri::command]
+async fn refresh_external_resource(
+    state: State<'_, AppState>,
+    resource_id: String,
+    force: Option<bool>,
+) -> CmdResult<ExternalResourceRefreshResult> {
+    Ok(state
+        .runtime
+        .refresh_external_resources(
+            RefreshFilter::ResourceId(resource_id),
+            force.unwrap_or(false),
+            ExternalResourceRefreshTrigger::ManualSingle,
+        )
+        .await)
 }
 
 #[tauri::command]
@@ -41,7 +212,11 @@ fn clear_recent_requests(state: State<'_, AppState>) -> CmdResult<()> {
 
 #[tauri::command]
 async fn close_active_connection(state: State<'_, AppState>, conn_id: String) -> CmdResult<()> {
-    state.runtime.close_connection(&conn_id).await.map_err(map_err)
+    state
+        .runtime
+        .close_connection(&conn_id)
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -117,12 +292,20 @@ async fn restart_engine(state: State<'_, AppState>) -> CmdResult<RuntimeStatus> 
 
 #[tauri::command]
 async fn set_system_proxy(state: State<'_, AppState>, enabled: bool) -> CmdResult<RuntimeStatus> {
-    state.runtime.set_system_proxy(enabled).await.map_err(map_err)
+    state
+        .runtime
+        .set_system_proxy(enabled)
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
 async fn set_tun_mode(state: State<'_, AppState>, enabled: bool) -> CmdResult<RuntimeStatus> {
-    state.runtime.set_tun_enabled(enabled).await.map_err(map_err)
+    state
+        .runtime
+        .set_tun_enabled(enabled)
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -171,11 +354,35 @@ async fn install_singbox_kernel(state: State<'_, AppState>) -> CmdResult<KernelS
 fn setup_tray(app: &AppHandle, runtime: Arc<SurgeRuntime>) -> anyhow::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "打开 Surge 控制台", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
-    let mode_rule = MenuItem::with_id(app, "mode_rule", "出站模式: 规则判定 (Rule)", true, None::<&str>)?;
-    let mode_global = MenuItem::with_id(app, "mode_global", "出站模式: 全局代理 (Global)", true, None::<&str>)?;
-    let mode_direct = MenuItem::with_id(app, "mode_direct", "出站模式: 直接连接 (Direct)", true, None::<&str>)?;
+    let mode_rule = MenuItem::with_id(
+        app,
+        "mode_rule",
+        "出站模式: 规则判定 (Rule)",
+        true,
+        None::<&str>,
+    )?;
+    let mode_global = MenuItem::with_id(
+        app,
+        "mode_global",
+        "出站模式: 全局代理 (Global)",
+        true,
+        None::<&str>,
+    )?;
+    let mode_direct = MenuItem::with_id(
+        app,
+        "mode_direct",
+        "出站模式: 直接连接 (Direct)",
+        true,
+        None::<&str>,
+    )?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let toggle_sys = MenuItem::with_id(app, "toggle_sys_proxy", "切换 Windows 系统代理", true, None::<&str>)?;
+    let toggle_sys = MenuItem::with_id(
+        app,
+        "toggle_sys_proxy",
+        "切换 Windows 系统代理",
+        true,
+        None::<&str>,
+    )?;
     let sep3 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出并清理系统代理", true, None::<&str>)?;
 
@@ -230,7 +437,7 @@ fn setup_tray(app: &AppHandle, runtime: Arc<SurgeRuntime>) -> anyhow::Result<()>
                 "quit" => {
                     let app_clone = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = rt.stop_engine().await;
+                        app_clone.state::<AppState>().shutdown().await;
                         app_clone.exit(0);
                     });
                 }
@@ -260,39 +467,74 @@ fn setup_tray(app: &AppHandle, runtime: Arc<SurgeRuntime>) -> anyhow::Result<()>
 }
 
 fn resolve_runtime_data_dir(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_local_data_dir()
-        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join("runtime-data"))
+    app.path().app_local_data_dir().unwrap_or_else(|_| {
+        std::env::current_dir()
+            .unwrap_or_default()
+            .join("runtime-data")
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("info")
-        .try_init();
+    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
     tauri::Builder::default()
         .setup(|app| {
             let data_dir = resolve_runtime_data_dir(app.handle());
             let runtime = SurgeRuntime::new(data_dir, DEFAULT_CONF_TEMPLATE)?;
-            let _ = setup_tray(app.handle(), Arc::clone(&runtime));
-            app.manage(AppState { runtime });
+            let mut rx = runtime.subscribe_events();
+            let app_handle = app.handle().clone();
+            let runtime_events = tauri::async_runtime::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(event) => {
+                            let _ = app_handle.emit("surge://runtime-event", &event);
+                        }
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            });
+            {
+                let async_handle = tauri::async_runtime::handle();
+                let _guard = async_handle.inner().enter();
+                runtime.start_background_updater();
+            }
+            app.manage(AppState {
+                runtime: Arc::clone(&runtime),
+                runtime_events,
+                shutdown: OnceCell::new(),
+            });
+            let _ = setup_tray(app.handle(), runtime);
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::Destroyed = event {
                 if window.label() == "main" {
                     if let Some(state) = window.try_state::<AppState>() {
-                        let rt = Arc::clone(&state.runtime);
-                        tauri::async_runtime::block_on(async move {
-                            let _ = rt.stop_engine().await;
-                        });
+                        tauri::async_runtime::block_on(state.shutdown());
                     }
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             get_runtime_status,
+            set_mitm_enabled,
+            get_mitm_ca_status,
+            generate_mitm_ca,
+            install_mitm_ca_trust,
+            uninstall_mitm_ca_trust,
+            export_mitm_ca_pem,
+            get_script_logs,
+            clear_script_logs,
+            list_persistent_store_entries,
+            delete_persistent_store_key,
+            clear_persistent_store,
+            reveal_request_header,
+            get_external_resources_status,
+            refresh_all_external_resources,
+            refresh_external_resources_by_kind,
+            refresh_external_resource,
             get_telemetry_snapshot,
             clear_recent_requests,
             close_active_connection,

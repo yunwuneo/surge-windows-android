@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Ban, Check, ChevronRight, Copy, FlaskConical, Trash2, X } from "lucide-react";
-import { formatBytes, formatDuration, formatTimeClock } from "../lib/format";
+import { formatBytes, formatDuration, formatTimeClock, sanitizeInspectionText, sanitizeRemoteRule, sanitizeRemoteText } from "../lib/format";
 import { isReject, policyTone } from "../lib/policy";
-import type { RequestStatus, TrackedRequest } from "../types/surge";
+import type { HttpInspectionInfo, RequestStatus, TrackedRequest } from "../types/surge";
+import { HttpDetail, httpStatusTone, sanitizeHttpInspection } from "./RequestHttpView";
 import {
   Button,
   cn,
@@ -17,23 +18,29 @@ import {
 
 interface RequestsViewProps {
   requests: TrackedRequest[];
+  mitmEnabled: boolean;
+  focusedRequestId: string | null;
+  onFocusHandled: () => void;
+  onOpenScriptLogs: (script: string, logId: string | null) => void;
   onClear: () => void;
   onTerminate: (connId: string) => void;
   onInspectInRuleTester: (host: string, processPath: string | null) => void;
 }
 
-type FilterPill = "all" | RequestStatus;
-type DetailTab = "overview" | "rules" | "raw";
+type FilterPill = "all" | "decrypted" | RequestStatus;
+type DetailTab = "overview" | "http" | "rules" | "raw";
 
 const FILTERS: Array<{ value: FilterPill; label: string }> = [
   { value: "all", label: "全部" },
   { value: "active", label: "活跃" },
   { value: "completed", label: "已完成" },
   { value: "rejected", label: "已拦截" },
+  { value: "decrypted", label: "已解密" },
 ];
 
 const DETAIL_TABS: Array<{ value: DetailTab; label: string }> = [
   { value: "overview", label: "概览" },
+  { value: "http", label: "HTTP" },
   { value: "rules", label: "规则" },
   { value: "raw", label: "原始" },
 ];
@@ -90,6 +97,10 @@ const COL_RULE = "hidden @[744px]:block";
 
 export function RequestsView({
   requests,
+  mitmEnabled,
+  focusedRequestId,
+  onFocusHandled,
+  onOpenScriptLogs,
   onClear,
   onTerminate,
   onInspectInRuleTester,
@@ -102,6 +113,8 @@ export function RequestsView({
   const [detailWidth, setDetailWidth] = useState(loadDetailWidth);
   const [splitWidth, setSplitWidth] = useState(0);
   const splitRef = useRef<HTMLDivElement>(null);
+  const focusRow = useRef<HTMLDivElement>(null);
+  const offersDecryptedFilter = mitmEnabled || requests.some((r) => r.http?.mitmDecrypted);
 
   useEffect(() => {
     const el = splitRef.current;
@@ -112,25 +125,61 @@ export function RequestsView({
     return () => ro.disconnect();
   }, []);
 
+  useEffect(() => {
+    if (!focusedRequestId) return;
+    const request = requests.find(({ id }) => id === focusedRequestId);
+    if (request) {
+      setStatusFilter("all");
+      setQuery("");
+      setSelectedId(focusedRequestId);
+      setDetailTab(request.http ? "http" : "overview");
+    }
+    onFocusHandled();
+  }, [focusedRequestId, onFocusHandled, requests]);
+
+  useEffect(() => {
+    focusRow.current?.scrollIntoView({ block: "nearest" });
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (!offersDecryptedFilter && statusFilter === "decrypted") setStatusFilter("all");
+  }, [offersDecryptedFilter, statusFilter]);
+
+  const displayRequests = useMemo(() => requests.map((request) => {
+    const matchedRuleRaw = sanitizeRemoteRule(request.matchedRuleRaw);
+    const matchedRuleSource = sanitizeRemoteText(request.matchedRuleSource);
+    if (request.http) return { ...request, matchedRuleRaw, matchedRuleSource, http: sanitizeHttpInspection(request.http) };
+    return matchedRuleRaw === request.matchedRuleRaw && matchedRuleSource === request.matchedRuleSource
+      ? request : { ...request, matchedRuleRaw, matchedRuleSource };
+  }), [requests]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return requests.filter((r) => {
-      if (statusFilter !== "all" && r.status !== statusFilter) return false;
+    return displayRequests.filter((r) => {
+      if (statusFilter === "decrypted" ? !r.http?.mitmDecrypted : statusFilter !== "all" && r.status !== statusFilter) return false;
       if (!q) return true;
       return (
         r.targetHost.toLowerCase().includes(q) ||
         (r.targetIp?.toLowerCase().includes(q) ?? false) ||
         r.processName.toLowerCase().includes(q) ||
         r.matchedRuleRaw.toLowerCase().includes(q) ||
-        r.finalNode.toLowerCase().includes(q)
+        r.finalNode.toLowerCase().includes(q) ||
+        (r.http?.sanitizedPath.toLowerCase().includes(q) ?? false) ||
+        (r.http?.method.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [requests, query, statusFilter]);
+  }, [displayRequests, query, statusFilter]);
 
   const selected = useMemo(
-    () => requests.find((r) => r.id === selectedId) ?? null,
-    [requests, selectedId]
+    () => displayRequests.find((r) => r.id === selectedId) ?? null,
+    [displayRequests, selectedId]
   );
+
+  const selectRequest = (request: TrackedRequest) => {
+    setSelectedId(request.id);
+    if (!request.http && detailTab === "http") setDetailTab("overview");
+    else if (!selected && request.http) setDetailTab("http");
+  };
 
   // Effective bounds: 260–480, and never so wide that the table pane drops below its minimum.
   const maxWidth = splitWidth ? Math.max(DETAIL_MIN, Math.min(DETAIL_MAX, splitWidth - TABLE_MIN)) : DETAIL_MAX;
@@ -181,17 +230,17 @@ export function RequestsView({
         </div>
         <SegmentedControl
           aria-label="状态筛选"
-          options={FILTERS}
+          options={offersDecryptedFilter ? FILTERS : FILTERS.filter((filter) => filter.value !== "decrypted")}
           value={statusFilter}
           onChange={setStatusFilter}
         />
         <div className="ml-auto flex min-w-0 items-center gap-1.5">
           <SearchField
-            className="w-36 @[800px]:w-52"
+            className="w-36 min-w-0 @[800px]:w-52"
             value={query}
             onChange={setQuery}
             placeholder="搜索请求"
-            title="搜索域名、IP、进程或规则"
+            title="搜索域名、IP、进程、规则或 HTTP 路径"
           />
           <Button
             variant="plain"
@@ -240,28 +289,33 @@ export function RequestsView({
                 return (
                   <div
                     key={req.id}
+                    ref={isSelected ? focusRow : undefined}
                     role="row"
                     tabIndex={0}
                     aria-selected={isSelected}
                     data-selected={isSelected}
-                    onClick={() => setSelectedId(req.id)}
+                    onClick={() => selectRequest(req)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
-                        setSelectedId(req.id);
+                        selectRequest(req);
                       }
                     }}
                     className={cn(
                       COLUMNS,
-                      "h-[26px] border-b border-separator/60 tabular-nums transition-colors duration-120",
+                      "border-b border-separator/60 tabular-nums transition-colors duration-120",
+                      req.http ? "min-h-[26px] py-1.5" : "h-[26px]",
                       isSelected ? "bg-accent text-white" : "hover:bg-hover active:bg-pressed"
                     )}
                   >
                     <StatusCell status={req.status} selected={isSelected} collapsible />
                     <div className={cn(COL_WIDE, "font-mono text-caption", dim)}>{req.network || "TCP"}</div>
-                    <div className="truncate font-mono" title={`${req.targetHost}:${req.targetPort}`}>
-                      {req.targetHost}
-                      <span className={dim}>:{req.targetPort}</span>
+                    <div className="min-w-0 font-mono">
+                      <div className="truncate" title={`${req.targetHost}:${req.targetPort}`}>
+                        {req.targetHost}
+                        <span className={dim}>:{req.targetPort}</span>
+                      </div>
+                      {req.http && <HttpRequestLine http={req.http} selected={isSelected} />}
                     </div>
                     <div className={cn(COL_PROCESS, "truncate")} title={req.processPath ?? req.processName}>
                       {req.processName}
@@ -312,7 +366,7 @@ export function RequestsView({
 
             <aside
               style={{ width: paneWidth }}
-              className="flex shrink-0 flex-col overflow-hidden"
+              className="flex shrink-0 flex-col overflow-hidden tabular-nums"
             >
               <div className="flex shrink-0 items-start justify-between gap-2 px-4 pt-3.5">
                 <div className="min-w-0">
@@ -320,7 +374,7 @@ export function RequestsView({
                     <StatusCell status={selected.status} />
                     <span className="font-mono tabular-nums">{formatTimeClock(selected.startTime)}</span>
                   </div>
-                  <div className="mt-1.5 font-mono text-body font-semibold break-all select-text">
+                  <div className="mt-1.5 font-mono text-body font-semibold break-all select-text tabular-nums">
                     {selected.targetHost}:{selected.targetPort}
                   </div>
                 </div>
@@ -345,6 +399,11 @@ export function RequestsView({
 
               <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
                 {detailTab === "overview" && <OverviewTab req={selected} />}
+                {detailTab === "http" && (
+                  selected.http ? (
+                    <HttpDetail key={selected.id} requestId={selected.id} http={selected.http} onOpenScriptLogs={onOpenScriptLogs} />
+                  ) : <EmptyState title="暂无 HTTP 详情" />
+                )}
                 {detailTab === "rules" && <RulesTab req={selected} />}
                 {detailTab === "raw" && <RawTab key={selected.id} req={selected} />}
               </div>
@@ -378,6 +437,29 @@ export function RequestsView({
   );
 }
 
+function HttpRequestLine({ http, selected }: { http: HttpInspectionInfo; selected: boolean }) {
+  const scriptError = http.pipeline.some((step) => step.kind === "script" && step.outcome === "error");
+  const scriptTimedOut = http.pipeline.some((step) => step.kind === "script" && step.outcome === "timeout");
+  const scriptTone = scriptError ? "red" : scriptTimedOut ? "orange" : http.scriptFailed ? "red" : "purple";
+  return (
+    <div className="mt-0.5 space-y-0.5 text-caption">
+      <div className="flex items-center gap-1.5">
+        <span className="shrink-0 font-medium">{http.method}</span>
+        {http.statusCode !== null && <Tag mono tone={httpStatusTone(http.statusCode)} onAccent={selected}>{http.statusCode}</Tag>}
+        <span className={cn("min-w-0 truncate", selected ? "text-white/75" : "text-secondary")} title={http.sanitizedPath}>{http.sanitizedPath}</span>
+      </div>
+      {(http.mitmDecrypted || http.hasRewrite || http.hasMapLocal || http.hasScript) && (
+        <div className="flex flex-wrap gap-1">
+          {http.mitmDecrypted && <Tag tone="teal" onAccent={selected}>MITM</Tag>}
+          {http.hasRewrite && <Tag tone="accent" onAccent={selected}>Rewrite</Tag>}
+          {http.hasMapLocal && <Tag tone="purple" onAccent={selected}>Map Local</Tag>}
+          {http.hasScript && <Tag tone={scriptTone} onAccent={selected} title={scriptError ? "脚本异常" : scriptTimedOut ? "脚本超时" : undefined}>Script</Tag>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ---- detail segments ---- */
 
 function OverviewTab({ req }: { req: TrackedRequest }) {
@@ -406,7 +488,7 @@ function RulesTab({ req }: { req: TrackedRequest }) {
       action={
         req.matchedRuleLine ? (
           <Tag mono>
-            行 {req.matchedRuleLine}
+            <span className="tabular-nums">行 {req.matchedRuleLine}</span>
           </Tag>
         ) : undefined
       }
@@ -434,7 +516,11 @@ function RulesTab({ req }: { req: TrackedRequest }) {
 
 /** Every TrackedRequest field as a `key: value` line. */
 function toRawText(req: TrackedRequest): string {
-  return Object.entries(req)
+  const fields = req.http ? { ...req, http: {
+    ...req.http,
+    pipeline: req.http.pipeline.map((step) => ({ ...step, name: sanitizeInspectionText(step.name) })),
+  } } : req;
+  return Object.entries(fields)
     .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
     .join("\n");
 }
@@ -457,12 +543,12 @@ function RawTab({ req }: { req: TrackedRequest }) {
   return (
     <div className="flex min-h-full flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs text-secondary">TrackedRequest</span>
+        <span className="min-w-0 truncate text-xs text-secondary">TrackedRequest</span>
         <Button
           onClick={copy}
           icon={copied ? <Check className="size-3.5 text-green" /> : <Copy className="size-3.5" />}
         >
-          {copied ? "已复制" : "复制"}
+          {copied ? "已复制" : "复制（脱敏）"}
         </Button>
       </div>
       <textarea
@@ -540,7 +626,7 @@ function MetaRow({
       <span className="shrink-0 text-secondary">{label}</span>
       <span
         className={cn(
-          "text-label select-text",
+          "text-label select-text tabular-nums",
           block ? "mt-0.5 block break-all" : "truncate",
           mono && "font-mono"
         )}

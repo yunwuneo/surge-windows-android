@@ -406,6 +406,7 @@ fn eval_logical_expr(
             policy: String::new(),
             no_resolve: false,
             options: Vec::new(),
+            update_interval_secs: None,
         };
         rule_matches(&temp_rule, domain, ip, port, proto, input)
     };

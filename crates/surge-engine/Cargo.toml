@@ -13,7 +13,9 @@ parking_lot.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 surge-conf = { path = "../surge-conf" }
+surge-mitm = { path = "../surge-mitm" }
 tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true
@@ -27,5 +29,8 @@ winreg = "0.55"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Networking_WinInet",
+  "Win32_Security_Cryptography",
+  "Win32_Security_Authorization",
+  "Win32_System_Threading",
   "Win32_UI_Shell",
 ] }

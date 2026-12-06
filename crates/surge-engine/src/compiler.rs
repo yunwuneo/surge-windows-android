@@ -1,12 +1,12 @@
-use crate::ruleset::ruleset_tag_for_url;
+use crate::{remote_cache::sanitize_url_label, ruleset::ruleset_tag_for_url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use surge_conf::{
-    resolve_policy_chain, ProxyGroup, ProxyGroupKind, ProxyNode, ProxyProtocol, RuleKind,
-    SurgeConfig, SurgeRule,
+    resolve_policy_chain, MitmHostAtom, MitmHostRule, MitmPortSpec, ProxyGroup, ProxyGroupKind,
+    ProxyNode, ProxyProtocol, RuleKind, SurgeConfig, SurgeRule,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +35,27 @@ pub struct CompileOptions {
     pub selected_policies: BTreeMap<String, String>,
     pub local_geoip_cn_srs: Option<PathBuf>,
     pub remote_rule_sets: BTreeMap<String, PathBuf>,
+    pub mitm: Option<MitmCompileBridge>,
+}
+
+#[derive(Clone)]
+pub struct MitmCompileBridge {
+    pub mitm_listen_port: u16,
+    pub mitm_out_user: String,
+    pub mitm_out_pass: String,
+    pub mitm_reinject_port: u16,
+    pub mitm_in_user: String,
+    pub mitm_in_pass: String,
+    pub redact_secrets_for_preview: bool,
+}
+
+impl std::fmt::Debug for MitmCompileBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MitmCompileBridge")
+            .field("mitm_listen_port", &self.mitm_listen_port)
+            .field("mitm_reinject_port", &self.mitm_reinject_port)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for CompileOptions {
@@ -50,6 +71,7 @@ impl Default for CompileOptions {
             selected_policies: BTreeMap::new(),
             local_geoip_cn_srs: None,
             remote_rule_sets: BTreeMap::new(),
+            mitm: None,
         }
     }
 }
@@ -72,7 +94,7 @@ pub fn parse_listen_port(spec: &str, fallback: u16) -> u16 {
         .unwrap_or(fallback)
 }
 
-fn is_reject_policy(name: &str) -> bool {
+pub(crate) fn is_reject_policy(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_uppercase().as_str(),
         "REJECT" | "REJECT-TINYGIF" | "REJECT-DROP" | "REJECT-NO-DROP"
@@ -92,6 +114,11 @@ fn has_ip_doh(server: &str) -> bool {
 
 /// Compile a parsed `SurgeConfig` into a modern `sing-box 1.12+` configuration JSON.
 pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> CompiledSingBoxPlan {
+    let mitm = opts.mitm.as_ref().and_then(|bridge| {
+        let plan = surge_mitm::CompiledMitmPlan::new(config).ok()?;
+        (!plan.matcher().compiled_rules().0.is_empty() || plan.has_http_handlers())
+            .then_some((bridge, plan))
+    });
     let mut warnings = Vec::new();
     let mut valid_tags: BTreeSet<String> = BTreeSet::new();
     valid_tags.insert("DIRECT".to_string());
@@ -108,7 +135,24 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         "tag": "DIRECT"
     }));
 
+    let reserved = |name: &str| {
+        name.eq_ignore_ascii_case("DIRECT")
+            || name.eq_ignore_ascii_case("GLOBAL")
+            || (mitm.is_some() && matches!(name, "mitm-in" | "mitm-out"))
+            || is_reject_policy(name)
+    };
+    let group_names: BTreeSet<_> = config
+        .proxy_groups
+        .iter()
+        .map(|group| group.name.as_str())
+        .collect();
     for node in &config.proxies {
+        if group_names.contains(node.name.as_str())
+            || reserved(&node.name)
+            || valid_tags.contains(&node.name)
+        {
+            continue;
+        }
         match compile_proxy_node(node, &domain_resolver) {
             Ok(Some(val)) => {
                 valid_tags.insert(node.name.clone());
@@ -124,20 +168,20 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
     // Groups whose choices are valid outbounds are emitted natively; groups currently resolved to REJECT
     // are short-circuited directly into `action: "reject"` inside `route.rules`.
     let mut group_names_in_singbox: BTreeSet<String> = BTreeSet::new();
-    for group in &config.proxy_groups {
-        let candidate_tags: Vec<String> = group
-            .proxies
-            .iter()
-            .filter(|p| {
-                !is_reject_policy(p)
-                    && (valid_tags.contains(*p)
-                        || config.proxy_groups.iter().any(|g| &g.name == *p))
-            })
-            .cloned()
-            .collect();
-
-        if !candidate_tags.is_empty() {
-            group_names_in_singbox.insert(group.name.clone());
+    loop {
+        let before = group_names_in_singbox.len();
+        for group in &config.proxy_groups {
+            if !reserved(&group.name)
+                && group.proxies.iter().any(|member| {
+                    valid_tags.contains(canonical_policy_tag(member))
+                        || group_names_in_singbox.contains(member)
+                })
+            {
+                group_names_in_singbox.insert(group.name.clone());
+            }
+        }
+        if group_names_in_singbox.len() == before {
+            break;
         }
     }
 
@@ -145,11 +189,16 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         if !group_names_in_singbox.contains(&group.name) {
             continue;
         }
+        let mut seen = BTreeSet::new();
         let members: Vec<String> = group
             .proxies
             .iter()
-            .filter(|p| valid_tags.contains(*p) || group_names_in_singbox.contains(*p))
-            .cloned()
+            .map(|member| canonical_policy_tag(member))
+            .filter(|member| {
+                (valid_tags.contains(*member) || group_names_in_singbox.contains(*member))
+                    && seen.insert(*member)
+            })
+            .map(str::to_string)
             .collect();
 
         if members.is_empty() {
@@ -176,9 +225,15 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
     let global_default = opts
         .selected_policies
         .get("GLOBAL")
-        .filter(|c| global_members.contains(c))
-        .cloned()
-        .or_else(|| global_members.iter().find(|m| *m != "DIRECT").cloned())
+        .map(|choice| canonical_policy_tag(choice))
+        .filter(|choice| global_members.iter().any(|member| member == choice))
+        .map(str::to_string)
+        .or_else(|| {
+            global_members
+                .iter()
+                .find(|m| !m.eq_ignore_ascii_case("DIRECT"))
+                .cloned()
+        })
         .unwrap_or_else(|| "DIRECT".to_string());
 
     outbounds.push(json!({
@@ -302,6 +357,26 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
             "outbound": "DIRECT"
         }),
     ];
+    if let Some((bridge, plan)) = &mitm {
+        let secret = |value: &String| {
+            if bridge.redact_secrets_for_preview {
+                "<redacted>".to_owned()
+            } else {
+                value.clone()
+            }
+        };
+        inbounds.push(json!({
+            "type": "socks", "tag": "mitm-in", "listen": "127.0.0.1",
+            "listen_port": bridge.mitm_reinject_port,
+            "users": [{"username": secret(&bridge.mitm_in_user), "password": secret(&bridge.mitm_in_pass)}],
+        }));
+        outbounds.push(json!({
+            "type": "socks", "tag": "mitm-out", "version": "5", "network": "tcp",
+            "server": "127.0.0.1", "server_port": bridge.mitm_listen_port,
+            "username": secret(&bridge.mitm_out_user), "password": secret(&bridge.mitm_out_pass),
+        }));
+        route_rules.extend(compile_mitm_rules(plan));
+    }
 
     let mut rule_sets: Vec<Value> = Vec::new();
     let mut registered_rule_sets: BTreeSet<String> = BTreeSet::new();
@@ -430,19 +505,260 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
     }
 }
 
+fn compile_mitm_rules(plan: &surge_mitm::CompiledMitmPlan) -> Vec<Value> {
+    let (include, exclude) = plan.matcher().compiled_rules();
+    let tcp_connection = plan.mitm().tcp_connection;
+    let has_custom_port = include
+        .iter()
+        .any(|rule| rule.port != MitmPortSpec::Default);
+    let includes = mitm_host_expression(include, tcp_connection);
+    let mut exclusions = Vec::new();
+    if !exclude.is_empty() {
+        let Some(mut excluded) = mitm_host_expression(exclude, tcp_connection) else {
+            return Vec::new(); // A port-independent wildcard excludes every host.
+        };
+        excluded["invert"] = json!(true);
+        exclusions.push(excluded);
+    }
+    let mut result = Vec::new();
+    for (network, protocol, action) in [
+        ("udp", "quic", json!({ "action": "reject" })),
+        ("tcp", "tls", json!({ "outbound": "mitm-out" })),
+        ("tcp", "http", json!({ "outbound": "mitm-out" })),
+    ] {
+        if include.is_empty() && (protocol != "http" || !plan.has_http_handlers()) {
+            continue;
+        }
+        let mut traffic = json!({ "network": [network], "protocol": [protocol] });
+        if protocol == "tls" && !tcp_connection && !has_custom_port {
+            traffic["port"] = json!([443]);
+        }
+        let mut rules = vec![
+            json!({ "inbound": ["mitm-in"], "invert": true }),
+            json!({ "domain": ["localhost"], "domain_suffix": [".localhost"], "invert": true }),
+            traffic,
+        ];
+        if protocol != "http" {
+            rules.extend(includes.clone());
+        }
+        rules.extend(exclusions.iter().cloned());
+        let mut route = json!({ "type": "logical", "mode": "and", "rules": rules });
+        route
+            .as_object_mut()
+            .unwrap()
+            .extend(action.as_object().unwrap().clone());
+        result.push(route);
+    }
+    result
+}
+
+fn mitm_host_expression(rules: &[MitmHostRule], tcp_connection: bool) -> Option<Value> {
+    let alternatives = rules
+        .iter()
+        .map(|rule| {
+            let mut fields = Map::new();
+            let (key, value) = match &rule.atom {
+                MitmHostAtom::Any => ("", Value::Null),
+                MitmHostAtom::Exact(host) => ("domain", json!([host])),
+                MitmHostAtom::SubdomainSuffix(suffix) => {
+                    ("domain_suffix", json!([format!(".{suffix}")]))
+                }
+                MitmHostAtom::WildcardRegex(regex) => ("domain_regex", json!([regex])),
+                MitmHostAtom::ExactIp(ip) => (
+                    "ip_cidr",
+                    json!([format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 })]),
+                ),
+            };
+            if !key.is_empty() {
+                fields.insert(key.to_string(), value);
+            }
+            match rule.port {
+                MitmPortSpec::Default if !tcp_connection => {
+                    fields.insert("port".into(), json!([80, 443]));
+                }
+                MitmPortSpec::Exact(port) => {
+                    fields.insert("port".into(), json!([port]));
+                }
+                _ => {}
+            }
+            (!fields.is_empty()).then_some(Value::Object(fields))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    match alternatives.len() {
+        0 => None,
+        1 => alternatives.into_iter().next(),
+        _ => Some(json!({ "type": "logical", "mode": "or", "rules": alternatives })),
+    }
+}
+
+#[cfg(test)]
+mod mitm_tests {
+    use super::*;
+
+    fn bridge(redact: bool) -> MitmCompileBridge {
+        MitmCompileBridge {
+            mitm_listen_port: 31123,
+            mitm_reinject_port: 31124,
+            mitm_out_user: "out-user".into(),
+            mitm_out_pass: "out-credential".into(),
+            mitm_in_user: "in-user".into(),
+            mitm_in_pass: "in-credential".into(),
+            redact_secrets_for_preview: redact,
+        }
+    }
+
+    #[test]
+    fn compiles_mitm_matchers_and_redacts_preview_in_every_outbound_mode() {
+        let profile = surge_conf::parse_surge_conf(
+            "[MITM]\nenable=false\nhostname=*, -*.apple.com, api.example:8443, prod?.test:0, 1.1.1.1:9443",
+        );
+        let options = CompileOptions::default();
+        let baseline = compile_to_singbox(&profile, &options);
+        assert!(!baseline.config_json.to_string().contains("mitm-out"));
+        for mode in [
+            OutboundMode::Rule,
+            OutboundMode::Global,
+            OutboundMode::Direct,
+        ] {
+            let mut options = options.clone();
+            options.outbound_mode = mode;
+            options.mitm = Some(bridge(true));
+            let plan = compile_to_singbox(&profile, &options);
+            let root = plan.config_json;
+            let rules = root["route"]["rules"].as_array().unwrap();
+            assert_eq!(rules[2]["ip_is_private"], true);
+            assert_eq!(rules[3]["action"], "reject");
+            assert_eq!(rules[3]["rules"][2]["protocol"], json!(["quic"]));
+            assert_eq!(rules[4]["outbound"], "mitm-out");
+            assert_eq!(rules[4]["rules"][2]["protocol"], json!(["tls"]));
+            assert!(rules[4]["rules"][2].get("port").is_none());
+            let combinations = &rules[4]["rules"][3]["rules"];
+            assert_eq!(combinations[0]["port"], json!([80, 443]));
+            assert_eq!(
+                combinations[1],
+                json!({ "domain": ["api.example"], "port": [8443] })
+            );
+            assert_eq!(combinations[2]["domain_regex"], json!(["^prod.\\.test$"]));
+            assert_eq!(combinations[3]["ip_cidr"], json!(["1.1.1.1/32"]));
+            assert_eq!(
+                rules[4]["rules"][4],
+                json!({
+                    "domain_suffix": [".apple.com"], "port": [80, 443], "invert": true,
+                })
+            );
+            assert_eq!(rules[5]["rules"][2]["protocol"], json!(["http"]));
+            assert!(rules[3..=5]
+                .iter()
+                .all(|rule| rule["rules"][0] == json!({ "inbound": ["mitm-in"], "invert": true })));
+            let encoded = root.to_string();
+            assert_eq!(encoded.matches("<redacted>").count(), 4);
+            for secret in ["out-user", "out-credential", "in-user", "in-credential"] {
+                assert!(!encoded.contains(secret));
+            }
+            assert!(!plan
+                .active_outbound_tags
+                .iter()
+                .any(|tag| tag == "mitm-out"));
+        }
+    }
+
+    #[test]
+    fn applies_tls_default_port_and_accepts_unrestricted_tcp_and_plaintext_only() {
+        let opts = CompileOptions {
+            mitm: Some(bridge(false)),
+            ..CompileOptions::default()
+        };
+        let compile =
+            |raw| compile_to_singbox(&surge_conf::parse_surge_conf(raw), &opts).config_json;
+        let defaults = compile("[MITM]\nhostname=*.example.com");
+        assert_eq!(
+            defaults["route"]["rules"][4]["rules"][2]["port"],
+            json!([443])
+        );
+        let all_ports = compile("[MITM]\nhostname=*\ntcp-connection=true");
+        assert!(all_ports["route"]["rules"][4]["rules"][2]
+            .get("port")
+            .is_none());
+        assert_eq!(
+            all_ports["route"]["rules"][4]["rules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let excluded_only = compile("[MITM]\nhostname=-*.example.com");
+        assert!(!excluded_only.to_string().contains("mitm-out"));
+        let plain = compile("[URL Rewrite]\n^http://example.com - reject");
+        assert_eq!(plain["route"]["rules"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            plain["route"]["rules"][3]["rules"][2]["protocol"],
+            json!(["http"])
+        );
+        assert!(!plain.to_string().contains("<redacted>"));
+    }
+
+    #[test]
+    #[ignore = "requires a local sing-box binary in SURGE_TEST_SING_BOX"]
+    fn real_kernel_checks_mitm_routes() {
+        let binary = std::env::var_os("SURGE_TEST_SING_BOX").expect("local sing-box binary");
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.json");
+        for mode in [
+            OutboundMode::Rule,
+            OutboundMode::Global,
+            OutboundMode::Direct,
+        ] {
+            for conf in [
+                "[MITM]\nhostname=*, -*.apple.com, api.example:8443, 1.1.1.1:9443, ab?.test:0",
+                "[MITM]\nhostname=*, -example.com:8443\ntcp-connection=true",
+                "[URL Rewrite]\n^http://example.com - reject",
+            ] {
+                let options = CompileOptions {
+                    outbound_mode: mode,
+                    mitm: Some(bridge(false)),
+                    ..Default::default()
+                };
+                let plan = compile_to_singbox(&surge_conf::parse_surge_conf(conf), &options);
+                std::fs::write(&path, serde_json::to_vec_pretty(&plan.config_json).unwrap())
+                    .unwrap();
+                let checked = std::process::Command::new(&binary)
+                    .arg("check")
+                    .arg("-c")
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    checked.status.success(),
+                    "{mode:?} {conf}\n{}",
+                    String::from_utf8_lossy(&checked.stderr)
+                );
+            }
+        }
+    }
+}
+
+fn canonical_policy_tag(policy: &str) -> &str {
+    if policy.eq_ignore_ascii_case("DIRECT") {
+        "DIRECT"
+    } else {
+        policy
+    }
+}
+
 fn resolve_outbound_or_direct(
     policy: &str,
     config: &SurgeConfig,
     selected_policies: &BTreeMap<String, String>,
     valid_tags: &BTreeSet<String>,
 ) -> String {
+    let policy = canonical_policy_tag(policy);
     if valid_tags.contains(policy) {
         return policy.to_string();
     }
     let chain = resolve_policy_chain(config, policy, selected_policies);
-    for item in chain.iter().rev() {
+    for item in chain.iter().rev().map(|item| canonical_policy_tag(item)) {
         if valid_tags.contains(item) {
-            return item.clone();
+            return item.to_string();
         }
     }
     "DIRECT".to_string()
@@ -751,8 +1067,9 @@ fn compile_proxy_group(
         _ => {
             let default_choice = selected_policies
                 .get(&group.name)
-                .filter(|choice| members.contains(choice))
-                .cloned()
+                .map(|choice| canonical_policy_tag(choice))
+                .filter(|choice| members.iter().any(|member| member == choice))
+                .map(str::to_string)
                 .or_else(|| members.first().cloned())
                 .unwrap_or_else(|| "DIRECT".to_string());
             json!({
@@ -849,8 +1166,9 @@ fn compile_single_rule(
                 } else {
                     "RULE-SET"
                 };
+                let label = sanitize_url_label(pattern);
                 warnings.push(format!(
-                    "L{}: 远程 {kind} ({pattern}) 尚未缓存，启动内核时将自动下载并编译。",
+                    "L{}: 远程 {kind} ({label}) 尚未缓存，启动内核时将自动下载并编译。",
                     rule.line_number
                 ));
                 return None;

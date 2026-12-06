@@ -8,6 +8,7 @@ export { Card, CARD, GroupedList, Row, Section } from "./Section";
 export { SegmentedControl } from "./SegmentedControl";
 export { Sparkline } from "./Sparkline";
 export { StatusDot } from "./StatusDot";
+export { SyncStatusToast } from "./SyncStatusToast";
 export { Switch } from "./Switch";
 export { Tag } from "./Tag";
 export { Field, SearchField, Select, TextArea, TextField } from "./TextField";

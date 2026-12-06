@@ -8,7 +8,7 @@ import { Search, X } from "lucide-react";
 import { cn } from "./cn";
 
 const FIELD =
-  "w-full rounded-md border border-outline bg-field text-primary placeholder:text-tertiary transition-colors duration-120 focus:border-accent";
+  "rounded-md border border-outline bg-field text-primary placeholder:text-tertiary transition-colors duration-120 focus:border-accent";
 
 interface TextFieldProps extends InputHTMLAttributes<HTMLInputElement> {
   /** Leading glyph, e.g. a search icon. */
@@ -27,7 +27,7 @@ export function TextField({ icon, mono, className, ...rest }: TextFieldProps) {
       )}
       <input
         type="text"
-        className={cn(FIELD, "h-7", icon ? "pr-2 pl-7" : "px-2", mono ? "font-mono text-xs" : "text-body")}
+        className={cn(FIELD, "h-7 w-full", icon ? "pr-2 pl-7" : "px-2", mono ? "font-mono text-xs" : "text-body")}
         {...rest}
       />
     </div>
@@ -87,13 +87,13 @@ export function TextArea({ className, ...rest }: TextareaHTMLAttributes<HTMLText
   return (
     <textarea
       spellCheck={false}
-      className={cn(FIELD, "resize-none p-3 font-mono text-xs leading-relaxed", className)}
+      className={cn(FIELD, "w-full resize-none p-3 font-mono text-xs leading-relaxed", className)}
       {...rest}
     />
   );
 }
 
-export function Select({ className, ...rest }: SelectHTMLAttributes<HTMLSelectElement>) {
+export function Select({ className = "w-full", ...rest }: SelectHTMLAttributes<HTMLSelectElement>) {
   return (
     <select className={cn(FIELD, "h-7 px-2 text-body", className)} {...rest} />
   );

@@ -1,5 +1,4 @@
-use crate::write_atomic;
-use anyhow::{ensure, Context, Result};
+use crate::remote_cache::{self, ExternalResourceKind};
 use futures_util::StreamExt;
 use ipnet::IpNet;
 use serde_json::{json, Value};
@@ -7,10 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 use surge_conf::{CachedRuleSet, RuleKind, SurgeConfig};
-
-const CACHE_TTL_SECS: u64 = 12 * 3600;
 
 #[derive(Debug, Clone, Default)]
 pub struct ParsedRuleSet {
@@ -91,97 +88,27 @@ pub fn collect_remote_ruleset_urls(config: &SurgeConfig) -> Vec<String> {
     urls
 }
 
-/// Download and compile missing or stale remote Surge `RULE-SET` and `DOMAIN-SET` lists
-/// into local `sing-box` headless source JSON files (`data_dir/rulesets/remote/rs-*.json`).
+/// Refresh due rule lists without requiring a running engine.
 pub async fn sync_remote_rulesets(config: &SurgeConfig, data_dir: &Path) {
-    let urls = collect_remote_ruleset_urls(config);
-    if urls.is_empty() {
-        return;
-    }
-
-    let dir = remote_ruleset_dir(data_dir);
-    if let Err(err) = fs::create_dir_all(&dir) {
-        tracing::warn!(%err, "Could not create the remote ruleset cache directory");
-        return;
-    }
-
-    let client = match reqwest::Client::builder()
-        .user_agent("Surge/5.0 surge-windows/0.1.0")
-        .no_proxy()
-        .timeout(Duration::from_secs(12))
-        .build()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!(%err, "Could not initialize the remote ruleset download client");
-            return;
-        }
-    };
-
-    futures_util::stream::iter(urls)
-        .for_each_concurrent(8, |url| {
-            let client = client.clone();
-            let data_dir = data_dir.to_path_buf();
-            async move {
-                let json_path = ruleset_json_path(&data_dir, &url);
-                let list_path = ruleset_list_path(&data_dir, &url);
-
-                let valid_json = read_cached_ruleset(&json_path).is_some();
-                let fresh_list = is_fresh(&list_path);
-                if valid_json && is_fresh(&json_path) && fresh_list && !list_is_newer(&list_path, &json_path) {
-                    return;
-                }
-
-                // Repair old or malformed JSON using the list even if its TTL has expired.
-                if (!valid_json || fresh_list) && recompile_cached_list(&list_path, &json_path).is_ok() {
-                    return;
-                }
-
-                if let Err(err) = download_ruleset(&client, &url, &list_path, &json_path).await {
-                    tracing::warn!(tag = %ruleset_tag_for_url(&url), error = %format_args!("{err:#}"), "Could not refresh remote ruleset");
-                }
+    futures_util::stream::iter(remote_cache::load_resources(config, data_dir).into_values())
+        .filter(|resource| {
+            std::future::ready(
+                resource.spec.kind != ExternalResourceKind::PolicyPath
+                    && resource.is_due(chrono::Utc::now()),
+            )
+        })
+        .for_each_concurrent(8, |resource| async move {
+            let mut staged = remote_cache::fetch(data_dir, resource, false, async { None }).await;
+            if staged.persist(data_dir).is_ok() {
+                staged.keep_file();
+                staged.next.gc(data_dir);
             }
         })
         .await;
 }
 
-async fn download_ruleset(
-    client: &reqwest::Client,
-    url: &str,
-    list_path: &Path,
-    json_path: &Path,
-) -> Result<()> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
-    let response = response
-        .error_for_status()
-        .map_err(reqwest::Error::without_url)?;
-    let raw = response.text().await.map_err(reqwest::Error::without_url)?;
-    let parsed = parse_surge_ruleset_list(&raw);
-    ensure!(!parsed.is_empty(), "downloaded list has no supported rules");
-    write_atomic(list_path, raw.as_bytes()).context("writing downloaded ruleset list")?;
-    write_ruleset_json(json_path, &parsed).context("writing compiled ruleset")
-}
-
-fn write_ruleset_json(path: &Path, parsed: &ParsedRuleSet) -> Result<()> {
-    Ok(write_atomic(
-        path,
-        &serde_json::to_vec(&parsed.to_singbox_source_json())?,
-    )?)
-}
-
-fn recompile_cached_list(list_path: &Path, json_path: &Path) -> Result<ParsedRuleSet> {
-    let parsed = parse_surge_ruleset_list(&fs::read_to_string(list_path)?);
-    ensure!(!parsed.is_empty(), "cached list has no supported rules");
-    write_ruleset_json(json_path, &parsed)?;
-    Ok(parsed)
-}
-
-fn read_cached_ruleset(path: &Path) -> Option<ParsedRuleSet> {
-    let source: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+pub(crate) fn read_ruleset_json(bytes: &[u8]) -> Option<ParsedRuleSet> {
+    let source: Value = serde_json::from_slice(bytes).ok()?;
     if source.as_object()?.len() != 2 || source["version"].as_u64() != Some(3) {
         return None;
     }
@@ -207,8 +134,13 @@ fn read_cached_ruleset(path: &Path) -> Option<ParsedRuleSet> {
         }
         for pattern in patterns {
             let pattern = pattern.as_str()?;
-            if pattern.trim().is_empty() || (kind == "ip_cidr" && pattern.parse::<IpNet>().is_err())
-            {
+            let valid = match kind.as_str() {
+                "domain" => valid_domain(pattern),
+                "domain_suffix" => valid_domain(pattern.strip_prefix('.').unwrap_or(pattern)),
+                "ip_cidr" => pattern.parse::<IpNet>().is_ok(),
+                _ => !pattern.trim().is_empty() && !pattern.chars().any(char::is_control),
+            };
+            if !valid {
                 return None;
             }
             target.push(pattern.to_string());
@@ -217,28 +149,44 @@ fn read_cached_ruleset(path: &Path) -> Option<ParsedRuleSet> {
     (!parsed.is_empty()).then_some(parsed)
 }
 
-fn load_cached_ruleset(data_dir: &Path, url: &str, json_path: &Path) -> Option<ParsedRuleSet> {
-    let cached = read_cached_ruleset(json_path);
+pub(crate) fn load_legacy_ruleset(
+    data_dir: &Path,
+    url: &str,
+) -> Option<(ParsedRuleSet, SystemTime)> {
+    let json_path = ruleset_json_path(data_dir, url);
     let list_path = ruleset_list_path(data_dir, url);
-    if cached.is_none() || list_is_newer(&list_path, json_path) {
-        return recompile_cached_list(&list_path, json_path).ok().or(cached);
+    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    let json_time = modified(&json_path);
+    let list_time = modified(&list_path);
+
+    let from_json = || {
+        let bytes =
+            remote_cache::read_limited(&json_path, remote_cache::MAX_RULESET_CACHE_BYTES).ok()?;
+        Some((read_ruleset_json(&bytes)?, json_time?))
+    };
+    let from_list = || {
+        let bytes = remote_cache::read_limited(&list_path, remote_cache::MAX_RULESET_BYTES).ok()?;
+        let parsed = parse_surge_ruleset_list(std::str::from_utf8(&bytes).ok()?);
+        (!parsed.is_empty()).then_some((parsed, list_time?))
+    };
+    if list_time > json_time {
+        from_list().or_else(from_json)
+    } else {
+        from_json().or_else(from_list)
     }
-    cached
 }
 
-/// Collect validated source paths and repair old JSON from cached lists, without network I/O.
+/// Collect validated source paths, including migrated legacy caches, without network I/O.
 pub fn load_cached_ruleset_json_map(
     config: &SurgeConfig,
     data_dir: &Path,
 ) -> BTreeMap<String, PathBuf> {
-    let mut map = BTreeMap::new();
-    for url in collect_remote_ruleset_urls(config) {
-        let json_path = ruleset_json_path(data_dir, &url);
-        if load_cached_ruleset(data_dir, &url, &json_path).is_some() {
-            map.insert(url, json_path);
-        }
-    }
-    map
+    remote_cache::ResolvedResources::from_resources(
+        config,
+        &remote_cache::load_resources(config, data_dir),
+        data_dir,
+    )
+    .remote_ruleset_paths
 }
 
 /// Parse a Surge `.list` or `DOMAIN-SET` text into structured rule vectors.
@@ -249,16 +197,29 @@ pub fn parse_surge_ruleset_list(raw: &str) -> ParsedRuleSet {
     let mut ip_cidrs = BTreeSet::new();
     let mut process_names = BTreeSet::new();
 
-    for line in raw.trim_start_matches('\u{feff}').lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed.starts_with(';')
-            || trimmed.starts_with("//")
-        {
-            continue;
-        }
-
+    let lines = raw
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with(['#', ';']) && !line.starts_with("//")
+        });
+    let leading = lines.clone().next().unwrap_or_default();
+    if leading.starts_with('{')
+        || (leading.starts_with('[') && !leading.eq_ignore_ascii_case("[Rule]"))
+        || lines.clone().any(|line| {
+            line.starts_with('<')
+                || line.split_once(':').is_some_and(|(key, _)| {
+                    matches!(
+                        key.trim().trim_matches(['"', '\'']),
+                        "proxies" | "proxy-groups" | "payload"
+                    )
+                })
+        })
+    {
+        return ParsedRuleSet::default();
+    }
+    for trimmed in lines {
         // Strip inline comments
         let clean = trimmed
             .split(" #")
@@ -287,16 +248,16 @@ pub fn parse_surge_ruleset_list(raw: &str) -> ParsedRuleSet {
             }
 
             match kind.as_str() {
-                "DOMAIN" => {
+                "DOMAIN" if valid_domain(pattern) => {
                     domains.insert(pattern.to_ascii_lowercase());
                 }
-                "DOMAIN-SUFFIX" => {
+                "DOMAIN-SUFFIX" if valid_domain(pattern.trim_start_matches('.')) => {
                     let s = pattern.trim_start_matches('.').to_ascii_lowercase();
                     if !s.is_empty() {
                         suffixes.insert(s);
                     }
                 }
-                "DOMAIN-KEYWORD" => {
+                "DOMAIN-KEYWORD" if !pattern.chars().any(char::is_control) => {
                     keywords.insert(pattern.to_ascii_lowercase());
                 }
                 "IP-CIDR" | "IP-CIDR6" => {
@@ -306,12 +267,12 @@ pub fn parse_surge_ruleset_list(raw: &str) -> ParsedRuleSet {
                         ip_cidrs.insert(IpNet::from(ip).to_string());
                     }
                 }
-                "PROCESS-NAME" => {
+                "PROCESS-NAME" if !pattern.chars().any(char::is_control) => {
                     process_names.insert(pattern.to_string());
                 }
                 _ => {}
             }
-        } else if !clean.contains(' ') && clean.contains('.') {
+        } else if clean.contains('.') && valid_domain(clean.strip_prefix('.').unwrap_or(clean)) {
             // DOMAIN-SET fallback syntax: `.example.com` or `example.com`
             if let Some(suf) = clean.strip_prefix('.') {
                 if !suf.is_empty() {
@@ -332,42 +293,30 @@ pub fn parse_surge_ruleset_list(raw: &str) -> ParsedRuleSet {
     }
 }
 
+fn valid_domain(value: &str) -> bool {
+    let value = value.strip_suffix('.').unwrap_or(value);
+    !value.is_empty()
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        })
+}
+
 /// Load the same validated rules used by sing-box for local rule tracing.
 pub fn load_cached_surge_rulesets(
     config: &SurgeConfig,
     data_dir: &Path,
 ) -> BTreeMap<String, CachedRuleSet> {
-    let mut map = BTreeMap::new();
-    for url in collect_remote_ruleset_urls(config) {
-        let json_path = ruleset_json_path(data_dir, &url);
-        if let Some(parsed) = load_cached_ruleset(data_dir, &url, &json_path) {
-            map.insert(url, parsed.into());
-        }
-    }
-    map
+    remote_cache::ResolvedResources::from_resources(
+        config,
+        &remote_cache::load_resources(config, data_dir),
+        data_dir,
+    )
+    .cached_rulesets
 }
-
-fn is_fresh(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    let Ok(modified) = meta.modified() else {
-        return false;
-    };
-    SystemTime::now()
-        .duration_since(modified)
-        .map(|age| age.as_secs() < CACHE_TTL_SECS)
-        .unwrap_or(false)
-}
-
-fn list_is_newer(list_path: &Path, json_path: &Path) -> bool {
-    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified());
-    match (modified(list_path), modified(json_path)) {
-        (Ok(list), Ok(json)) => list > json,
-        _ => false,
-    }
-}
-
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in bytes {
@@ -410,6 +359,37 @@ PROCESS-NAME,ChatGPT.exe
     }
 
     #[test]
+    fn rejects_non_domain_bare_lines_and_foreign_documents() {
+        for input in [
+            "# timestamp\n<!DOCTYPE html>\nDOMAIN,example.com",
+            "{\"url\": \"https://example.com/path\"}",
+            "payload:\nDOMAIN,example.com",
+            "'payload': |\n  DOMAIN,example.com",
+            "example.com/path\n\n<file.example>",
+            "foo.example:443\na.b;cc\n\"quoted.example\"\nquoted.example'\nvalue=example.com\nfoo.(example.com)",
+        ] {
+            assert!(parse_surge_ruleset_list(input).is_empty(), "{input}");
+        }
+        let parsed =
+            parse_surge_ruleset_list("\u{feff}Good.Example\n.suffix.example\nwrong.example/path");
+        assert_eq!(parsed.domains, ["good.example"]);
+        assert_eq!(parsed.domain_suffixes, ["suffix.example"]);
+    }
+
+    #[test]
+    fn rejects_control_characters_in_keywords_and_process_names() {
+        let parsed = parse_surge_ruleset_list(
+            "DOMAIN-KEYWORD,valid\nDOMAIN-KEYWORD,in\tvalid\nPROCESS-NAME,app.exe\nPROCESS-NAME,bad\u{7f}.exe",
+        );
+        assert_eq!(parsed.domain_keywords, ["valid"]);
+        assert_eq!(parsed.process_names, ["app.exe"]);
+        assert!(
+            read_ruleset_json(&serde_json::to_vec(&parsed.to_singbox_source_json()).unwrap())
+                .is_some()
+        );
+    }
+
+    #[test]
     fn migrates_fresh_legacy_json_and_repairs_invalid_or_missing_json() {
         let dir = tempfile::tempdir().unwrap();
         let url = "https://example.com/domains.list";
@@ -429,28 +409,33 @@ PROCESS-NAME,ChatGPT.exe
             "broken JSON",
         ] {
             fs::write(&json_path, bad_json).unwrap();
-            assert!(is_fresh(&json_path));
-            assert!(read_cached_ruleset(&json_path).is_none());
+            assert!(read_ruleset_json(bad_json.as_bytes()).is_none());
             assert!(load_cached_ruleset_json_map(&config, dir.path()).is_empty());
             fs::write(&list_path, "exact.example\n.suffix.example\n").unwrap();
-            assert_eq!(
-                load_cached_ruleset_json_map(&config, dir.path()).get(url),
-                Some(&json_path)
-            );
-            let migrated = read_cached_ruleset(&json_path).unwrap();
+            let paths = load_cached_ruleset_json_map(&config, dir.path());
+            let migrated_path = &paths[url];
+            assert_ne!(migrated_path, &json_path);
+            let migrated = read_ruleset_json(&fs::read(migrated_path).unwrap()).unwrap();
             assert_eq!(migrated.domains, ["exact.example"]);
             assert_eq!(migrated.domain_suffixes, ["suffix.example"]);
             fs::remove_file(&list_path).unwrap();
+            fs::remove_file(migrated_path).unwrap();
+            fs::remove_file(
+                remote_ruleset_dir(dir.path())
+                    .join(format!("{}.meta.json", ruleset_tag_for_url(url))),
+            )
+            .unwrap();
         }
         fs::remove_file(&json_path).unwrap();
         fs::write(&list_path, ".suffix.example\n").unwrap();
         let cached = load_cached_surge_rulesets(&config, dir.path());
         assert_eq!(cached[url].domain_suffixes, ["suffix.example"]);
-        assert!(json_path.is_file());
+        assert!(load_cached_ruleset_json_map(&config, dir.path())[url].is_file());
     }
 
     #[tokio::test]
     async fn sync_repairs_legacy_json_from_list_or_download() {
+        use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let dir = tempfile::tempdir().unwrap();
@@ -470,12 +455,6 @@ PROCESS-NAME,ChatGPT.exe
             ".cached.example\n",
         )
         .unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(ruleset_list_path(dir.path(), &cached_url))
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(CACHE_TTL_SECS + 60))
-            .unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();

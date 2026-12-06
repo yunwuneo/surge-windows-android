@@ -16,7 +16,7 @@
         "title": "Surge for Windows",
         "width": 1260,
         "height": 820,
-        "minWidth": 980,
+        "minWidth": 900,
         "minHeight": 640,
         "center": true,
         "resizable": true

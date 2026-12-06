@@ -1,15 +1,17 @@
 import { useMemo, useState } from "react";
 import { ChevronRight, Download, HardDriveDownload, Loader2, Sparkles } from "lucide-react";
-import { formatBytes, formatSpeed } from "../lib/format";
+import { formatBytes, formatExactTime, formatRelativeTime, formatSpeed } from "../lib/format";
 import { isReject } from "../lib/policy";
 import { splitBytes, splitSpeed } from "../lib/units";
 import type {
+  ExternalResourcesSnapshot,
   OutboundMode,
   ProfileSummary,
   RuntimeStatus,
   TelemetrySnapshot,
   TrackedRequest,
 } from "../types/surge";
+import { ResourceHealthTag, ResourceRefreshButton, type ExternalResourceActions } from "./ExternalResourceUi";
 import {
   Button,
   Card,
@@ -27,10 +29,14 @@ interface OverviewViewProps {
   status: RuntimeStatus;
   telemetry: TelemetrySnapshot;
   profile: ProfileSummary | null;
+  externalResources: ExternalResourcesSnapshot;
+  resourceActions: ExternalResourceActions;
+  onOpenExternalResources: () => void;
   installingKernel: boolean;
   onInstallKernel: () => void;
   onEnableDemo: () => void;
   onOpenRequests: () => void;
+  onOpenMitm: () => void;
 }
 
 const MODE_LABEL: Record<OutboundMode, string> = {
@@ -84,10 +90,14 @@ export function OverviewView({
   status,
   telemetry,
   profile,
+  externalResources,
+  resourceActions,
+  onOpenExternalResources,
   installingKernel,
   onInstallKernel,
   onEnableDemo,
   onOpenRequests,
+  onOpenMitm,
 }: OverviewViewProps) {
   const history = telemetry.history;
   const maxRate = Math.max(
@@ -113,6 +123,22 @@ export function OverviewView({
 
   const down = splitSpeed(telemetry.downloadBps);
   const up = splitSpeed(telemetry.uploadBps);
+  const resourcesSummary = externalResources.summary;
+  const config = profile?.parsed;
+  const mitmHosts = config?.mitm.hostnames.filter((hostname) => !hostname.startsWith("-")).length ?? 0;
+  const rewriteCount = (config?.urlRewrites.length ?? 0) + (config?.headerRewrites.length ?? 0) +
+    (config?.mapLocals.length ?? 0);
+  const scriptCount = config?.scripts.length ?? 0;
+  const needsTrust = status.mitm.enabled && status.mitm.ca.trustStatus !== "trusted";
+  const caExpired = status.mitm.ca.trustStatus === "expired";
+  const resourceCounts = [
+    `${resourcesSummary.policyPathCount} 个订阅`,
+    `${resourcesSummary.rulesetCount} 个规则集`,
+    resourcesSummary.scriptCount > 0 ? `${resourcesSummary.scriptCount} 个远程脚本` : "",
+  ].filter(Boolean).join(" · ");
+  const mostRecentSync = resourcesSummary.lastSyncAt
+    ? `最近同步 ${formatRelativeTime(resourcesSummary.lastSyncAt, resourceActions.nowMs)}`
+    : "尚未同步";
 
   return (
     <div className="flex h-full flex-col">
@@ -216,7 +242,7 @@ export function OverviewView({
           <TrafficOutline processes={processes} />
         </Section>
 
-        <div className="grid grid-cols-2 items-start gap-5">
+        <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-2">
           <Section title="状态">
             <GroupedList>
               <Row
@@ -244,10 +270,51 @@ export function OverviewView({
                 trailing={status.tunEnabled ? "WinTun" : "标准代理"}
               />
               <Row
+                label="HTTPS 解密"
+                sub={(status.mitm.enabled || mitmHosts > 0 || rewriteCount > 0 || scriptCount > 0) && (
+                  <span className="tabular-nums">{mitmHosts} 个主机名 · {rewriteCount} 条重写与映射 · {scriptCount} 个脚本</span>
+                )}
+                trailing={
+                  <>
+                    {needsTrust ? (
+                      <Tag tone={caExpired ? "red" : "orange"}>{caExpired ? "CA 已过期" : "CA 未信任"}</Tag>
+                    ) : status.mitm.enabled ? <Tag tone="green">已启用</Tag> : <span>未启用</span>}
+                    <Button variant="plain" onClick={onOpenMitm}>{caExpired ? "更新证书" : needsTrust ? "信任证书" : "管理"}</Button>
+                  </>
+                }
+              />
+              <Row
                 label="配置"
-                sub={`${profile?.parsed.rules.length ?? 0} 条规则 · ${profile?.parsed.proxies.length ?? 0} 个节点 · ${profile?.parsed.proxyGroups.length ?? 0} 个策略组`}
+                sub={<span className="tabular-nums">{profile?.parsed.rules.length ?? 0} 条规则 · {profile?.parsed.proxies.length ?? 0} 个节点 · {profile?.parsed.proxyGroups.length ?? 0} 个策略组</span>}
                 trailing={status.activeProfileName}
               />
+              {resourcesSummary.total > 0 && (
+                <Row
+                  label="外部资源"
+                  sub={
+                    <span
+                      className="tabular-nums"
+                      title={`${resourceCounts} · ${resourcesSummary.lastSyncAt ? formatExactTime(resourcesSummary.lastSyncAt) : mostRecentSync}`}
+                    >
+                      {resourceCounts} · {mostRecentSync}
+                    </span>
+                  }
+                  trailing={
+                    <>
+                      <ResourceHealthTag health={resourcesSummary} />
+                      <ResourceRefreshButton
+                        square
+                        variant="plain"
+                        aria-label="刷新全部外部资源"
+                        title="刷新全部外部资源"
+                        syncing={resourceActions.isAnySyncing}
+                        onClick={resourceActions.refreshAll}
+                      />
+                      <Button variant="plain" onClick={onOpenExternalResources}>查看</Button>
+                    </>
+                  }
+                />
+              )}
               <Row
                 label="本地混合代理"
                 trailing={<span className="font-mono text-xs">{status.mixedListen}</span>}
@@ -311,7 +378,7 @@ function ActivityCard({
     <Card className="flex min-w-0 flex-col px-4 pt-3 pb-3">
       <div className="text-xs text-secondary">{label}</div>
       <Metric className="mt-1" value={value} unit={unit} />
-      <div className="mt-0.5 truncate text-caption text-secondary">{sub}</div>
+      <div className="mt-0.5 truncate text-caption text-secondary tabular-nums">{sub}</div>
       {spark && <Sparkline className="mt-2 h-7 w-full" values={spark.values} color={spark.color} />}
     </Card>
   );
@@ -391,7 +458,7 @@ function TrafficOutline({ processes }: { processes: ProcessRow[] }) {
                     <span className="truncate" title={proc.name}>
                       {proc.name}
                     </span>
-                    <span className="shrink-0 text-caption text-secondary">{proc.hosts.length} 主机</span>
+                    <span className="shrink-0 text-caption text-secondary tabular-nums">{proc.hosts.length} 主机</span>
                   </span>
                   <NumCells t={proc} strong />
                 </button>

@@ -1,0 +1,48 @@
+[package]
+name = "surge-mitm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+surge-conf = { path = "../surge-conf" }
+anyhow.workspace = true
+base64.workspace = true
+brotli.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+lru.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+regex.workspace = true
+rquickjs.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { workspace = true, features = ["bindgen"] }
+
+[dev-dependencies]
+tokio-tungstenite.workspace = true
+futures-util.workspace = true

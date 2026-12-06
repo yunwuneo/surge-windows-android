@@ -10,6 +10,7 @@ import {
   Moon,
   Play,
   Radio,
+  Shield,
   Sparkles,
   Square,
   Sun,
@@ -18,19 +19,26 @@ import {
 import { useTheme, type ThemePreference } from "../lib/theme";
 import { splitBytes, splitSpeed } from "../lib/units";
 import type { NavTab, OutboundMode, RuntimeStatus, TelemetrySnapshot } from "../types/surge";
+import { ResourceIssueDot } from "./ExternalResourceUi";
 import { Button, cn, Metric, SegmentedControl, StatusDot, Switch, Tag } from "./ui";
+import type { Tone } from "./ui/Tag";
 
 interface SidebarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   status: RuntimeStatus;
   telemetry: TelemetrySnapshot;
+  resourceIssue?: "red" | "orange";
   busyAction: string | null;
+  mitmBusy: boolean;
+  mitmHostCount: number;
+  scriptErrorCount: number;
   onToggleEngine: () => void;
   onChangeMode: (mode: OutboundMode) => void;
   onToggleSystemProxy: () => void;
   onToggleTun: () => void;
   onToggleDemo: () => void;
+  onToggleMitm: () => void;
 }
 
 const MODE_OPTIONS: Array<{ value: OutboundMode; label: string }> = [
@@ -65,6 +73,7 @@ const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
     items: [
       { id: "policies", label: "策略组", icon: Layers, tint: "text-purple" },
       { id: "rules", label: "规则", icon: GitFork, tint: "text-orange" },
+      { id: "mitm", label: "解密与脚本", icon: Shield, tint: "text-teal" },
       { id: "profiles", label: "配置与模块", icon: FileCode2, tint: "text-teal" },
     ],
   },
@@ -79,20 +88,27 @@ export function Sidebar({
   onSelectTab,
   status,
   telemetry,
+  resourceIssue,
   busyAction,
+  mitmBusy,
+  mitmHostCount,
+  scriptErrorCount,
   onToggleEngine,
   onChangeMode,
   onToggleSystemProxy,
   onToggleTun,
   onToggleDemo,
+  onToggleMitm,
 }: SidebarProps) {
   const [theme, setTheme] = useTheme();
   const isRunning = status.engineRunning;
   const statusText = isRunning ? "sing-box 运行中" : status.demoMode ? "演示流量追踪中" : "引擎已就绪";
   const port = status.mixedListen.split(":")[1];
+  const needsTrust = status.mitm.enabled && status.mitm.ca.trustStatus !== "trusted";
+  const caExpired = status.mitm.ca.trustStatus === "expired";
 
   return (
-    <aside className="flex w-56 shrink-0 flex-col text-sidebar-title">
+    <aside className="flex w-56 shrink-0 flex-col text-sidebar-title tabular-nums">
       {/* Header: app, profile, engine control */}
       <div className="px-3.5 pt-4 pb-3">
         <div className="flex items-center gap-2.5">
@@ -126,7 +142,7 @@ export function Sidebar({
         </div>
       </div>
 
-      <div className="space-y-3 px-3.5 pb-3">
+      <div className="shrink-0 space-y-2.5 px-3.5 pb-2.5">
         {/* Outbound mode */}
         <div>
           <div className="mb-1 text-caption font-semibold text-sidebar-header">出站模式</div>
@@ -140,7 +156,7 @@ export function Sidebar({
         </div>
 
         {/* Takeover switches */}
-        <div className="space-y-2.5">
+        <div className="space-y-1.5">
           <SwitchRow
             label="系统代理"
             sub={status.systemProxy.enabled ? status.systemProxy.server : "WinInet 未接管"}
@@ -155,6 +171,15 @@ export function Sidebar({
             disabled={busyAction === "tun"}
             badge={status.isElevated ? "管理员" : undefined}
             onChange={onToggleTun}
+          />
+          <SwitchRow
+            label="HTTPS 解密"
+            sub={mitmHostCount ? `${mitmHostCount} 个匹配主机名` : "未配置解密主机名"}
+            checked={status.mitm.enabled}
+            disabled={mitmBusy}
+            badge={needsTrust ? caExpired ? "已过期" : "待信任" : undefined}
+            badgeTone={caExpired ? "red" : "orange"}
+            onChange={onToggleMitm}
           />
           {!isRunning && (
             <SwitchRow
@@ -199,6 +224,16 @@ export function Sidebar({
                   >
                     <Icon className={cn("size-4 shrink-0", item.tint)} strokeWidth={1.75} />
                     <span className={cn("flex-1 truncate", active && "font-medium")}>{item.label}</span>
+                    {item.id === "profiles" && <ResourceIssueDot tone={resourceIssue} />}
+                    {item.id === "mitm" && (needsTrust || scriptErrorCount > 0) && (
+                      <span
+                        className="inline-flex"
+                        role="img"
+                        aria-label={scriptErrorCount > 0 ? "存在脚本异常" : caExpired ? "CA 已过期" : "CA 待信任"}
+                      >
+                        <StatusDot tone={scriptErrorCount > 0 || caExpired ? "red" : "orange"} />
+                      </span>
+                    )}
                     {badge !== undefined && (
                       <span className="rounded-full bg-control px-1.5 text-caption leading-4 text-sidebar-header tabular-nums">
                         {badge}
@@ -271,6 +306,7 @@ function SwitchRow({
   checked,
   disabled,
   badge,
+  badgeTone = "green",
   icon,
   onChange,
 }: {
@@ -279,6 +315,7 @@ function SwitchRow({
   checked: boolean;
   disabled?: boolean;
   badge?: string;
+  badgeTone?: Tone;
   icon?: React.ReactNode;
   onChange: () => void;
 }) {
@@ -288,7 +325,7 @@ function SwitchRow({
         <div className="flex items-center gap-1.5 text-body leading-tight">
           {icon}
           <span className="truncate">{label}</span>
-          {badge && <Tag tone="green">{badge}</Tag>}
+          {badge && <Tag tone={badgeTone}>{badge}</Tag>}
         </div>
         <div className="truncate text-caption text-sidebar-header">{sub}</div>
       </div>

@@ -1,0 +1,243 @@
+import { useEffect, useRef, useState } from "react";
+import { ChevronRight, Copy, Loader2, Pause, Play, Trash2 } from "lucide-react";
+import { EMPTY_SCRIPT_LOGS, surgeBridge } from "../lib/bridge";
+import { formatDuration, formatScriptPhase, formatTimeClock, sanitizeInspectionText, sanitizeInspectionUrl } from "../lib/format";
+import type { ScriptEntry, ScriptLogEntry, ScriptRunOutcome, TrackedRequest } from "../types/surge";
+import { Banner, Button, cn, EmptyState, GroupedList, SearchField, SegmentedControl, Select, StatusDot, Tag } from "./ui";
+
+const OUTCOMES = {
+  ok: { label: "成功", tone: "green" },
+  timeout: { label: "超时", tone: "orange" },
+  error: { label: "异常", tone: "red" },
+} as const satisfies Record<ScriptRunOutcome, { label: string; tone: "green" | "orange" | "red" }>;
+
+type ResultFilter = "all" | "ok" | "failed";
+const RESULT_FILTERS: Array<{ value: ResultFilter; label: string }> = [
+  { value: "all", label: "全部" },
+  { value: "ok", label: "成功" },
+  { value: "failed", label: "异常" },
+];
+
+function logText(entry: ScriptLogEntry) {
+  return {
+    script: sanitizeInspectionText(entry.scriptName),
+    url: entry.sanitizedUrl ? sanitizeInspectionUrl(entry.sanitizedUrl) : null,
+    summary: entry.modificationSummary && sanitizeInspectionText(entry.modificationSummary),
+    console: entry.consoleLines.map(sanitizeInspectionText),
+    notifications: entry.notifications.map(({ title, subtitle, body }) => ({
+      title: sanitizeInspectionText(title),
+      subtitle: subtitle && sanitizeInspectionText(subtitle),
+      body: sanitizeInspectionText(body),
+    })),
+    error: entry.errorMessage && sanitizeInspectionText(entry.errorMessage),
+  };
+}
+
+export function ScriptLogsView({ scripts, requests, revision, scriptFilter, focusedLogId, onFilterChange, onOpenRequest }: {
+  scripts: ScriptEntry[];
+  requests: TrackedRequest[];
+  revision: number;
+  scriptFilter: string | null;
+  focusedLogId: string | null;
+  onFilterChange: (script: string | null) => void;
+  onOpenRequest: (id: string) => void;
+}) {
+  const [snapshot, setSnapshot] = useState(EMPTY_SCRIPT_LOGS);
+  const [paused, setPaused] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [clearing, setClearing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState(focusedLogId);
+  const [resultFilter, setResultFilter] = useState<ResultFilter>("all");
+  const [search, setSearch] = useState("");
+  const latestRevision = useRef(revision);
+  const focusedRow = useRef<HTMLDivElement>(null);
+  const inFlight = useRef(false);
+  const operation = useRef(0);
+  latestRevision.current = revision;
+
+  useEffect(() => {
+    if (paused || clearing) return;
+    const generation = ++operation.current;
+    let loadedRevision: number | null = null;
+    let retryAfter = 0;
+    const refresh = async () => {
+      if (inFlight.current || Date.now() < retryAfter ||
+        (loadedRevision !== null && loadedRevision >= latestRevision.current)) return;
+      inFlight.current = true;
+      try {
+        const next = await surgeBridge.getScriptLogs();
+        if (operation.current !== generation) return;
+        loadedRevision = next.revision;
+        setSnapshot(next);
+        setError(null);
+      } catch (err) {
+        if (operation.current !== generation) return;
+        retryAfter = Date.now() + 2000;
+        setError(sanitizeInspectionText(String(err)));
+      } finally {
+        inFlight.current = false;
+        if (operation.current === generation) setLoading(false);
+      }
+    };
+
+    void refresh();
+    const timer = window.setInterval(refresh, 300);
+    return () => {
+      operation.current += 1;
+      window.clearInterval(timer);
+    };
+  }, [paused, clearing]);
+
+  const clearLogs = async () => {
+    if (clearing) return;
+    operation.current += 1;
+    setClearing(true);
+    try {
+      await surgeBridge.clearScriptLogs();
+      setSnapshot(EMPTY_SCRIPT_LOGS);
+      setExpandedId(null);
+      setPaused(false);
+      setError(null);
+    } catch (err) {
+      setError(sanitizeInspectionText(String(err)));
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  const scriptNames = Array.from(new Set([
+    ...scripts.map((script) => script.name),
+    ...snapshot.entries.map((entry) => entry.scriptName),
+    ...(scriptFilter === null ? [] : [scriptFilter]),
+  ])).sort();
+  const filteredScriptName = scriptFilter === null ? null : sanitizeInspectionText(scriptFilter);
+  const query = search.trim().toLowerCase();
+  const filtered = snapshot.entries.flatMap((entry) => {
+    const text = logText(entry);
+    if (filteredScriptName !== null && text.script !== filteredScriptName && entry.id !== focusedLogId) return [];
+    if (resultFilter !== "all" && (entry.outcome === "ok") !== (resultFilter === "ok")) return [];
+    return !query || JSON.stringify(text).toLowerCase().includes(query) ? [{ entry, text }] : [];
+  });
+  const pending = Math.max(0, revision - snapshot.revision);
+  const requestIds = new Set(requests.map(({ id }) => id));
+  const hasFocusedLog = focusedLogId !== null && filtered.some(({ entry }) => entry.id === focusedLogId);
+
+  useEffect(() => {
+    if (hasFocusedLog) {
+      setExpandedId(focusedLogId);
+      focusedRow.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [focusedLogId, hasFocusedLog]);
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Select className="w-36 min-w-0" aria-label="按脚本筛选" value={scriptFilter ?? ""} onChange={(event) => onFilterChange(event.target.value || null)}>
+          <option value="">全部脚本</option>
+          {scriptNames.map((name) => <option key={name} value={name}>{sanitizeInspectionText(name)}</option>)}
+        </Select>
+        <SegmentedControl aria-label="日志结果" options={RESULT_FILTERS} value={resultFilter} onChange={setResultFilter} />
+        <SearchField className="min-w-28 flex-1" value={search} onChange={setSearch} placeholder="搜索日志" />
+        <Button onClick={() => setPaused(!paused)} disabled={loading || clearing} icon={paused ? <Play className="size-3" /> : <Pause className="size-3" />}>
+          {paused ? "继续" : "暂停"}
+        </Button>
+        <Button onClick={clearLogs} disabled={clearing || (snapshot.entries.length === 0 && !pending)}
+          icon={clearing ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" /> : <Trash2 className="size-3.5" />}>
+          清空
+        </Button>
+      </div>
+      {paused && <p role="status" className="text-xs text-secondary">已暂停更新 <span className="tabular-nums">· +{pending} 条新日志</span></p>}
+      {error && <Banner onDismiss={() => setError(null)}>{error}</Banner>}
+      {loading ? (
+        <div role="status" className="flex items-center gap-2 px-1 py-2 text-xs text-secondary">
+          <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" />正在读取脚本日志
+        </div>
+      ) : filtered.length === 0 ? (
+        <EmptyState title="暂无匹配的脚本日志" hint="HTTP 请求或响应触发脚本后，运行记录会显示在此处。" />
+      ) : (
+        <GroupedList>
+          {filtered.map(({ entry, text }) => {
+            const open = expandedId === entry.id;
+            const outcome = OUTCOMES[entry.outcome];
+            const summary = text.error || text.summary || text.console[0] || (entry.modified ? "已修改 HTTP 消息" : "—");
+            return (
+              <div key={entry.id} ref={entry.id === focusedLogId ? focusedRow : undefined}>
+                <button
+                  type="button"
+                  aria-expanded={open}
+                  className="grid w-full grid-cols-[12px_57px_47px_minmax(0,1fr)_52px_minmax(0,1.3fr)_53px] items-center gap-1.5 px-3 py-2 text-left text-xs tabular-nums hover:bg-hover"
+                  onClick={() => setExpandedId(open ? null : entry.id)}
+                >
+                  <ChevronRight className={cn("size-3 text-secondary transition-transform duration-120", open && "rotate-90")} />
+                  <time dateTime={entry.timestamp} className="text-secondary">{formatTimeClock(entry.timestamp)}</time>
+                  <span className="flex items-center gap-1"><StatusDot tone={outcome.tone} />{outcome.label}</span>
+                  <span className="truncate text-label" title={text.script}>{text.script}</span>
+                  <Tag mono title={formatScriptPhase(entry.hook)}>{formatScriptPhase(entry.hook)}</Tag>
+                  <span className="truncate text-secondary" title={summary}>{summary}</span>
+                  <span className="text-end text-secondary">{formatDuration(entry.durationMs)}</span>
+                </button>
+                {open && (
+                  <LogDetails entry={entry} text={text} onLocate={
+                    entry.requestId && requestIds.has(entry.requestId) ? () => onOpenRequest(entry.requestId!) : undefined
+                  } />
+                )}
+              </div>
+            );
+          })}
+        </GroupedList>
+      )}
+    </div>
+  );
+}
+
+function LogDetails({ entry, text, onLocate }: {
+  entry: ScriptLogEntry;
+  text: ReturnType<typeof logText>;
+  onLocate?: () => void;
+}) {
+  const [copyStatus, setCopyStatus] = useState<string | null>(null);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify({
+        timestamp: entry.timestamp,
+        ...text,
+        hook: entry.hook,
+        outcome: entry.outcome,
+        durationMs: entry.durationMs,
+      }, null, 2));
+      setCopyStatus("已复制");
+    } catch {
+      setCopyStatus("复制失败");
+    }
+  };
+
+  return (
+    <div className="space-y-2 border-t border-separator/60 bg-control/50 px-4 py-2.5 text-xs break-words select-text tabular-nums">
+      {text.url && <p className="font-mono break-all">{text.url}</p>}
+      {text.summary && <p>{text.summary}</p>}
+      {text.console.length > 0 && (
+        <div>
+          <div className="text-secondary">console.log</div>
+          <pre className="mt-1 font-mono whitespace-pre-wrap break-all">{text.console.join("\n")}</pre>
+        </div>
+      )}
+      {text.notifications.length > 0 && (
+        <div>
+          <div className="text-secondary">$notification</div>
+          <ul className="mt-1 space-y-1">
+            {text.notifications.map(({ title, subtitle, body }, index) => (
+              <li key={index}>{[title, subtitle, body].filter(Boolean).join(" · ")}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {text.error && <p className="text-red">{text.error}</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button onClick={copy} icon={<Copy className="size-3.5" />}>复制脱敏日志</Button>
+        {onLocate && <Button variant="plain" onClick={onLocate}>定位请求</Button>}
+        {copyStatus && <span role="status" className="text-secondary">{copyStatus}</span>}
+      </div>
+    </div>
+  );
+}

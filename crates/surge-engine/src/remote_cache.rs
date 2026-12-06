@@ -1,0 +1,2029 @@
+use crate::ruleset::{self, ParsedRuleSet};
+use crate::write_atomic;
+use chrono::{DateTime, TimeDelta, Utc};
+use futures_util::StreamExt;
+use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION};
+use reqwest::{Client, StatusCode, Url};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fs;
+use std::future::Future;
+use std::io::{self, Read};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use surge_conf::{
+    parse_proxy_list_text, resolve_surge_config, CachedRuleSet, ProxyNode, RuleKind, ScriptKind,
+    SurgeConfig,
+};
+
+pub(crate) const MAX_RULESET_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_RULESET_CACHE_BYTES: usize = MAX_RULESET_BYTES * 8;
+const MAX_POLICY_PATH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_UPDATE_INTERVAL: u64 = 43_200;
+pub(crate) const MAX_UPDATE_INTERVAL_SECS: u64 = 30 * 86_400;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExternalResourceKind {
+    RuleSet,
+    DomainSet,
+    PolicyPath,
+    Script,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExternalResourceSyncStatus {
+    #[default]
+    Uncached,
+    Syncing,
+    Updated,
+    NotModified,
+    Cached,
+    StaleFallback,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleSetEntryBreakdown {
+    pub domains: usize,
+    pub domain_suffixes: usize,
+    pub domain_keywords: usize,
+    pub ip_cidrs: usize,
+    pub process_names: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalResourceItem {
+    pub id: String,
+    pub kind: ExternalResourceKind,
+    pub display_label: String,
+    pub host: String,
+    pub associated_groups: Vec<String>,
+    pub associated_policies: Vec<String>,
+    pub reference_count: usize,
+    pub reference_lines: Vec<usize>,
+    pub entry_count: Option<usize>,
+    pub entry_breakdown: Option<RuleSetEntryBreakdown>,
+    pub update_interval_secs: u64,
+    pub status: ExternalResourceSyncStatus,
+    pub http_status: Option<u16>,
+    pub has_etag: bool,
+    pub etag_hint: Option<String>,
+    pub has_valid_cache: bool,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub last_updated_at: Option<DateTime<Utc>>,
+    pub next_check_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalResourcesSummary {
+    pub total: usize,
+    pub policy_path_count: usize,
+    pub ruleset_count: usize,
+    #[serde(default)]
+    pub script_count: usize,
+    pub updated_count: usize,
+    pub not_modified_count: usize,
+    pub fallback_count: usize,
+    pub error_count: usize,
+    pub uncached_count: usize,
+    pub syncing_count: usize,
+    pub last_sync_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalResourcesSnapshot {
+    pub revision: u64,
+    pub syncing: bool,
+    pub items: Vec<ExternalResourceItem>,
+    pub summary: ExternalResourcesSummary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExternalResourceRefreshTrigger {
+    ManualAll,
+    ManualKind,
+    ManualSingle,
+    Background,
+    Startup,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalResourceRefreshResult {
+    pub trigger: ExternalResourceRefreshTrigger,
+    pub profile_revision: u64,
+    pub checked_count: usize,
+    pub updated_count: usize,
+    pub not_modified_count: usize,
+    pub fallback_count: usize,
+    pub error_count: usize,
+    pub reloaded: bool,
+    pub reload_error: Option<String>,
+    pub snapshot: ExternalResourcesSnapshot,
+}
+
+#[derive(Debug, Clone)]
+pub enum RefreshFilter {
+    All,
+    Kinds(Vec<ExternalResourceKind>),
+    ResourceId(String),
+}
+
+#[derive(Clone)]
+pub(crate) struct ResourceSpec {
+    pub(crate) id: String,
+    pub(crate) kind: ExternalResourceKind,
+    kinds: BTreeSet<ExternalResourceKind>,
+    url: String,
+    groups: Vec<String>,
+    policies: Vec<String>,
+    lines: Vec<usize>,
+    interval: u64,
+}
+
+impl ResourceSpec {
+    pub(crate) fn matches(&self, filter: &RefreshFilter) -> bool {
+        match filter {
+            RefreshFilter::All => true,
+            RefreshFilter::Kinds(kinds) => kinds.iter().any(|kind| self.kinds.contains(kind)),
+            RefreshFilter::ResourceId(id) => *id == self.id,
+        }
+    }
+
+    fn is_policy_path(&self) -> bool {
+        self.kind == ExternalResourceKind::PolicyPath
+    }
+
+    fn is_script(&self) -> bool {
+        self.kind == ExternalResourceKind::Script
+    }
+
+    fn directory(&self, data_dir: &Path) -> PathBuf {
+        if self.is_script() {
+            data_dir.join("scripts").join("remote")
+        } else if self.is_policy_path() {
+            data_dir.join("subscriptions").join("policy-path")
+        } else {
+            ruleset::remote_ruleset_dir(data_dir)
+        }
+    }
+
+    fn extension(&self) -> &str {
+        if self.is_script() {
+            "js"
+        } else if self.is_policy_path() {
+            "list"
+        } else {
+            "json"
+        }
+    }
+
+    fn download_limit(&self) -> usize {
+        if self.is_script() {
+            MAX_SCRIPT_BYTES
+        } else if self.is_policy_path() {
+            MAX_POLICY_PATH_BYTES
+        } else {
+            MAX_RULESET_BYTES
+        }
+    }
+
+    fn cache_limit(&self) -> usize {
+        if self.is_script() {
+            MAX_SCRIPT_BYTES
+        } else if self.is_policy_path() {
+            MAX_POLICY_PATH_BYTES
+        } else {
+            MAX_RULESET_CACHE_BYTES
+        }
+    }
+
+    fn meta_path(&self, data_dir: &Path) -> PathBuf {
+        self.directory(data_dir)
+            .join(format!("{}.meta.json", self.id))
+    }
+
+    fn payload_path(&self, data_dir: &Path, hash: &str) -> PathBuf {
+        self.directory(data_dir)
+            .join(format!("{}.{}.{}", self.id, &hash[..12], self.extension()))
+    }
+}
+
+fn collect_specs(config: &SurgeConfig) -> BTreeMap<String, ResourceSpec> {
+    let mut specs = BTreeMap::new();
+    let mut add = |kind, url: &str, reference: &str, line, interval: Option<u64>| {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return;
+        }
+        let is_policy_path = kind == ExternalResourceKind::PolicyPath;
+        let id = if kind == ExternalResourceKind::Script {
+            format!("sc-{}", &sha256(url.as_bytes())[..16])
+        } else if is_policy_path {
+            format!("pp-{}", &sha256(url.as_bytes())[..16])
+        } else {
+            ruleset::ruleset_tag_for_url(url)
+        };
+        let interval = interval
+            .unwrap_or(DEFAULT_UPDATE_INTERVAL)
+            .clamp(60, MAX_UPDATE_INTERVAL_SECS);
+        let spec = specs.entry(id.clone()).or_insert_with(|| ResourceSpec {
+            id,
+            kind,
+            kinds: BTreeSet::new(),
+            url: url.to_string(),
+            groups: Vec::new(),
+            policies: Vec::new(),
+            lines: Vec::new(),
+            interval,
+        });
+        spec.kinds.insert(kind);
+        spec.interval = spec.interval.min(interval);
+        spec.lines.push(line);
+        let references = if is_policy_path {
+            &mut spec.groups
+        } else {
+            &mut spec.policies
+        };
+        let reference = redact_reference(reference, url);
+        if !references.contains(&reference) {
+            references.push(reference);
+        }
+    };
+    for group in &config.proxy_groups {
+        if let Some(url) = &group.policy_path {
+            add(
+                ExternalResourceKind::PolicyPath,
+                url,
+                &group.name,
+                group.line_number,
+                group.update_interval_secs,
+            );
+        }
+    }
+    for rule in &config.rules {
+        let kind = match rule.kind {
+            RuleKind::RuleSet => ExternalResourceKind::RuleSet,
+            RuleKind::DomainSet => ExternalResourceKind::DomainSet,
+            _ => continue,
+        };
+        add(
+            kind,
+            rule.pattern.trim(),
+            &rule.policy,
+            rule.line_number,
+            rule.update_interval_secs,
+        );
+    }
+    for script in config.scripts.iter().filter(|script| {
+        script.enabled
+            && matches!(
+                script.effective_kind(),
+                ScriptKind::HttpRequest | ScriptKind::HttpResponse
+            )
+    }) {
+        add(
+            ExternalResourceKind::Script,
+            &script.script_path,
+            &script.name,
+            script.line_number,
+            script.script_update_interval_secs,
+        );
+    }
+    specs
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn valid_hash(hash: &str, length: usize) -> bool {
+    hash.len() == length
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn sensitive_segment(segment: &str) -> bool {
+    let token = segment.rsplit_once('.').map_or(segment, |(stem, _)| stem);
+    let mixed = token.bytes().any(|byte| byte.is_ascii_alphabetic())
+        && token.bytes().any(|byte| byte.is_ascii_digit());
+    token.len() >= 16 || (token.len() >= 10 && mixed) || segment.contains(['%', '=', '@', ':', ';'])
+}
+
+fn display_segments(url: &Url) -> impl Iterator<Item = (&str, bool)> {
+    url.path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|segment| !segment.is_empty())
+        .scan(false, |after_secret_key, segment| {
+            let is_version = matches!(segment.as_bytes(), [b'v' | b'V', b'1'..=b'9']);
+            let sensitive = (!is_version && *after_secret_key) || sensitive_segment(segment);
+            if !is_version {
+                *after_secret_key =
+                    url::form_urlencoded::parse(segment.as_bytes()).any(|(key, value)| {
+                        value.is_empty()
+                            && matches!(
+                                key.to_ascii_lowercase().as_str(),
+                                "sub"
+                                    | "subscribe"
+                                    | "subscription"
+                                    | "link"
+                                    | "token"
+                                    | "api"
+                                    | "key"
+                                    | "secret"
+                                    | "auth"
+                                    | "pass"
+                                    | "password"
+                                    | "apikey"
+                                    | "api-key"
+                                    | "s"
+                                    | "u"
+                                    | "d"
+                                    | "feed"
+                                    | "profile"
+                                    | "download"
+                            )
+                    });
+            }
+            Some((segment, sensitive))
+        })
+}
+
+/// A display label for a remote subscription that excludes URL credentials.
+pub fn sanitize_url_label(raw: &str) -> String {
+    let Some(url) = Url::parse(raw)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+    else {
+        return "远程资源".to_string();
+    };
+    let mut label = url.host_str().unwrap_or("远程资源").to_string();
+    let segments: Vec<_> = display_segments(&url)
+        .map(|(segment, sensitive)| {
+            if sensitive || references_url_credentials(segment, &url) {
+                "•••"
+            } else {
+                segment
+            }
+        })
+        .collect();
+    if segments.len() > 3
+        || segments
+            .iter()
+            .map(|segment| segment.len() + 1)
+            .sum::<usize>()
+            > 64
+    {
+        if let Some(last) = segments.last() {
+            label.push_str("/.../");
+            label.push_str(last);
+        }
+    } else {
+        for segment in segments {
+            label.push('/');
+            label.push_str(segment);
+        }
+    }
+    label
+}
+
+fn contains_secret(value: &str, secret: &str) -> bool {
+    (!secret.is_empty() && value.contains(secret))
+        || (secret.contains(['%', '+'])
+            && url::form_urlencoded::parse(
+                format!("value={}", secret.replace('&', "%26")).as_bytes(),
+            )
+            .any(|(_, decoded)| !decoded.is_empty() && value.contains(decoded.as_ref())))
+}
+
+fn references_url_credentials(value: &str, url: &Url) -> bool {
+    let matches = |secret: &str| contains_secret(value, secret);
+    [
+        Some(url.username()),
+        url.password(),
+        url.fragment(),
+        url.query(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(matches)
+        || url.query_pairs().any(|(key, secret)| {
+            let key = key.to_ascii_lowercase();
+            let sensitive = [
+                "token", "key", "auth", "secret", "pass", "pwd", "sig", "code", "uuid", "access",
+                "ticket", "sid", "cookie",
+            ]
+            .iter()
+            .any(|keyword| key.contains(keyword));
+            let min_length = if sensitive { 4 } else { 8 };
+            secret.chars().count() >= min_length && matches(&secret)
+        })
+}
+
+fn references_url_secret(value: &str, url: &Url) -> bool {
+    references_url_credentials(value, url)
+        || display_segments(url)
+            .any(|(segment, sensitive)| sensitive && contains_secret(value, segment))
+}
+
+fn redact_reference(value: &str, raw_url: &str) -> String {
+    if value.contains("://")
+        || Url::parse(raw_url).is_ok_and(|url| references_url_secret(value, &url))
+    {
+        "•••".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum CacheError {
+    Network,
+    Redirect,
+    BadStatus,
+    InvalidContent,
+    TooLarge,
+    CacheWrite,
+    CheckFailed,
+    ReloadFailed,
+}
+
+impl CacheError {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Network => "远程资源连接或读取失败",
+            Self::Redirect => "远程资源重定向被拒绝",
+            Self::BadStatus => "远程服务器返回了意外的 HTTP 状态",
+            Self::InvalidContent => "远程资源未包含有效的 Surge 条目",
+            Self::TooLarge => "远程资源超过体积上限",
+            Self::CacheWrite => "远程资源缓存写入失败",
+            Self::CheckFailed => "sing-box 未通过候选配置校验",
+            Self::ReloadFailed => "sing-box 已通过校验，但重新启动失败",
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct CacheMeta {
+    active_canonical_sha256: Option<String>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    status: ExternalResourceSyncStatus,
+    http_status: Option<u16>,
+    last_checked_at: Option<DateTime<Utc>>,
+    last_updated_at: Option<DateTime<Utc>>,
+    consecutive_failures: u32,
+    last_error: Option<CacheError>,
+}
+
+enum PayloadData {
+    Rules(ParsedRuleSet),
+    Proxies(Vec<ProxyNode>),
+    Script,
+}
+
+struct CachePayload {
+    hash: String,
+    path: PathBuf,
+    bytes: Vec<u8>,
+    data: PayloadData,
+}
+
+impl CachePayload {
+    fn new(
+        spec: &ResourceSpec,
+        data_dir: &Path,
+        data: PayloadData,
+        mut bytes: Vec<u8>,
+    ) -> Option<Self> {
+        let canonical = match &data {
+            PayloadData::Rules(rules) => {
+                bytes = serde_json::to_vec(&rules.to_singbox_source_json()).ok()?;
+                &bytes
+            }
+            PayloadData::Proxies(proxies) => &serde_json::to_vec(
+                &proxies
+                    .iter()
+                    .map(|p| (&p.name, &p.protocol, &p.server, p.port, &p.params))
+                    .collect::<Vec<_>>(),
+            )
+            .ok()?,
+            PayloadData::Script => &bytes,
+        };
+        let hash = sha256(canonical);
+        let path = spec.payload_path(data_dir, &hash);
+        Some(Self {
+            hash,
+            path,
+            bytes,
+            data,
+        })
+    }
+
+    fn proxies(spec: &ResourceSpec, data_dir: &Path, bytes: Vec<u8>) -> Option<Self> {
+        let parsed = parse_proxy_list_text(
+            std::str::from_utf8(&bytes).ok()?,
+            &sanitize_url_label(&spec.url),
+        );
+        if parsed.proxies.is_empty() {
+            return None;
+        }
+        Self::new(spec, data_dir, PayloadData::Proxies(parsed.proxies), bytes)
+    }
+
+    fn download(spec: &ResourceSpec, data_dir: &Path, bytes: Vec<u8>) -> Option<Self> {
+        if spec.is_script() {
+            script_source(&bytes)?;
+            return Self::new(spec, data_dir, PayloadData::Script, bytes);
+        }
+        if spec.is_policy_path() {
+            return Self::proxies(spec, data_dir, bytes);
+        }
+        let rules = ruleset::parse_surge_ruleset_list(std::str::from_utf8(&bytes).ok()?);
+        if rules.is_empty() {
+            return None;
+        }
+        Self::new(spec, data_dir, PayloadData::Rules(rules), Vec::new())
+    }
+
+    fn read(spec: &ResourceSpec, data_dir: &Path, path: &Path) -> Option<Self> {
+        let bytes = read_limited(path, spec.cache_limit()).ok()?;
+        if spec.is_script() {
+            return Self::download(spec, data_dir, bytes);
+        }
+        if spec.is_policy_path() {
+            return Self::proxies(spec, data_dir, bytes);
+        }
+        let rules = ruleset::read_ruleset_json(&bytes)?;
+        Self::new(spec, data_dir, PayloadData::Rules(rules), Vec::new())
+    }
+}
+
+fn script_source(bytes: &[u8]) -> Option<&str> {
+    let source = std::str::from_utf8(bytes)
+        .ok()?
+        .trim_start_matches('\u{feff}');
+    let start = source.trim_start();
+    let prefix = start
+        .as_bytes()
+        .get(..start.len().min(9))?
+        .to_ascii_lowercase();
+    (!start.is_empty() && !prefix.starts_with(b"<!doctype") && !prefix.starts_with(b"<html"))
+        .then_some(source)
+}
+
+fn read_local_script(data_dir: &Path, raw: &str) -> Option<String> {
+    if raw.contains([':', '\0'])
+        || raw.split(['/', '\\']).any(|part| {
+            part.is_empty() || part == "." || part == ".." || part.ends_with(['.', ' '])
+        })
+    {
+        return None;
+    }
+    let path = Path::new(raw);
+    if path
+        .components()
+        .any(|piece| !matches!(piece, Component::Normal(_)))
+    {
+        return None;
+    }
+    let root = data_dir.canonicalize().ok()?;
+    let expected = root.join("scripts").join("local");
+    let local = expected.canonicalize().ok()?;
+    if local != expected {
+        return None;
+    }
+    let file = local.join(path).canonicalize().ok()?;
+    if !file.starts_with(&local) || !file.is_file() {
+        return None;
+    }
+    script_source(&read_limited(&file, MAX_SCRIPT_BYTES).ok()?).map(str::to_owned)
+}
+
+pub(crate) fn local_script_sources(
+    config: &SurgeConfig,
+    data_dir: &Path,
+) -> BTreeMap<String, String> {
+    config
+        .scripts
+        .iter()
+        .filter(|script| {
+            script.enabled
+                && matches!(
+                    script.effective_kind(),
+                    ScriptKind::HttpRequest | ScriptKind::HttpResponse
+                )
+        })
+        .filter_map(|script| {
+            read_local_script(data_dir, &script.script_path)
+                .map(|source| (script.script_path.clone(), source))
+        })
+        .collect()
+}
+
+pub(crate) fn read_limited(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cache payload exceeds limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[derive(Clone)]
+pub(crate) struct ResourceState {
+    pub(crate) spec: ResourceSpec,
+    meta: CacheMeta,
+    payload: Option<Arc<CachePayload>>,
+}
+
+impl ResourceState {
+    fn load(spec: ResourceSpec, data_dir: &Path) -> Self {
+        let meta: Option<CacheMeta> = read_limited(&spec.meta_path(data_dir), 8192)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let payload = meta.as_ref().and_then(|meta| {
+            let hash = meta
+                .active_canonical_sha256
+                .as_deref()
+                .filter(|hash| valid_hash(hash, 64))?;
+            CachePayload::read(&spec, data_dir, &spec.payload_path(data_dir, hash))
+                .filter(|payload| payload.hash == hash)
+        });
+        let migrate = meta
+            .as_ref()
+            .is_none_or(|meta| meta.active_canonical_sha256.is_none());
+        let mut resource = Self {
+            spec,
+            meta: meta.unwrap_or_default(),
+            payload: payload.map(Arc::new),
+        };
+        if migrate && !resource.spec.is_policy_path() && !resource.spec.is_script() {
+            resource.migrate_legacy(data_dir);
+        }
+        if matches!(
+            resource.meta.status,
+            ExternalResourceSyncStatus::Updated | ExternalResourceSyncStatus::NotModified
+        ) {
+            resource.meta.status = ExternalResourceSyncStatus::Cached;
+        }
+        resource
+    }
+
+    fn migrate_legacy(&mut self, data_dir: &Path) {
+        let Some((rules, modified)) = ruleset::load_legacy_ruleset(data_dir, &self.spec.url) else {
+            return;
+        };
+        let Some(payload) =
+            CachePayload::new(&self.spec, data_dir, PayloadData::Rules(rules), Vec::new())
+        else {
+            return;
+        };
+        let modified = DateTime::<Utc>::from(modified).min(Utc::now());
+        let meta = CacheMeta {
+            active_canonical_sha256: Some(payload.hash.clone()),
+            last_checked_at: Some(modified),
+            last_updated_at: Some(modified),
+            status: ExternalResourceSyncStatus::Cached,
+            ..Default::default()
+        };
+        if let Ok(file) = prepare_payload(&self.spec, data_dir, &payload) {
+            if persist_meta(&self.spec, data_dir, &meta).is_ok() {
+                if let Some(file) = file {
+                    file.keep();
+                }
+                self.meta = meta;
+                self.payload = Some(Arc::new(payload));
+                return;
+            }
+        }
+        // A read-only cache can still use an existing validated legacy JSON file.
+        let path = ruleset::ruleset_json_path(data_dir, &self.spec.url);
+        if let Some(mut legacy) = CachePayload::read(&self.spec, data_dir, &path) {
+            legacy.path = path;
+            self.meta = CacheMeta {
+                active_canonical_sha256: None,
+                ..meta
+            };
+            self.payload = Some(Arc::new(legacy));
+        }
+    }
+
+    pub(crate) fn has_cache(&self) -> bool {
+        self.payload
+            .as_ref()
+            .is_some_and(|payload| payload.path.is_file())
+    }
+
+    pub(crate) fn next_check_at(&self) -> Option<DateTime<Utc>> {
+        let interval = match self.meta.consecutive_failures {
+            0 => self.spec.interval,
+            1 => 60,
+            2 => 300,
+            3 => 900,
+            _ => 3600,
+        }
+        .min(self.spec.interval);
+        let seconds = interval.min(MAX_UPDATE_INTERVAL_SECS) as i64;
+        self.meta.last_checked_at.map(|checked| {
+            checked
+                .checked_add_signed(TimeDelta::seconds(seconds))
+                .unwrap_or(DateTime::<Utc>::MAX_UTC)
+        })
+    }
+
+    pub(crate) fn is_due(&self, now: DateTime<Utc>) -> bool {
+        (!self.has_cache() && self.meta.consecutive_failures == 0)
+            || self.next_check_at().is_none_or(|next| next <= now)
+    }
+
+    fn validated_disk_cache(&self, data_dir: &Path) -> bool {
+        let Some(active) = &self.payload else {
+            return false;
+        };
+        let Ok(bytes) = read_limited(&active.path, self.spec.cache_limit()) else {
+            return false;
+        };
+        bytes == active.bytes
+            || CachePayload::read(&self.spec, data_dir, &active.path)
+                .is_some_and(|cached| cached.hash == active.hash)
+    }
+
+    fn item(&self, syncing: bool) -> ExternalResourceItem {
+        use ExternalResourceSyncStatus::*;
+        let (entry_count, entry_breakdown) =
+            match self.payload.as_deref().map(|payload| &payload.data) {
+                Some(PayloadData::Rules(rules)) => {
+                    let breakdown = RuleSetEntryBreakdown {
+                        domains: rules.domains.len(),
+                        domain_suffixes: rules.domain_suffixes.len(),
+                        domain_keywords: rules.domain_keywords.len(),
+                        ip_cidrs: rules.ip_cidrs.len(),
+                        process_names: rules.process_names.len(),
+                    };
+                    let count = breakdown.domains
+                        + breakdown.domain_suffixes
+                        + breakdown.domain_keywords
+                        + breakdown.ip_cidrs
+                        + breakdown.process_names;
+                    (Some(count), Some(breakdown))
+                }
+                Some(PayloadData::Proxies(proxies)) => (Some(proxies.len()), None),
+                Some(PayloadData::Script) => (None, None),
+                None => (None, None),
+            };
+        let has_valid_cache = self.has_cache();
+        let status = if syncing {
+            Syncing
+        } else if !has_valid_cache {
+            if self.meta.last_error.is_some() {
+                Error
+            } else {
+                Uncached
+            }
+        } else {
+            self.meta.status
+        };
+        ExternalResourceItem {
+            id: self.spec.id.clone(),
+            kind: self.spec.kind,
+            display_label: sanitize_url_label(&self.spec.url),
+            host: Url::parse(&self.spec.url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_string))
+                .unwrap_or_default(),
+            associated_groups: self.spec.groups.clone(),
+            associated_policies: self.spec.policies.clone(),
+            reference_count: self.spec.lines.len(),
+            reference_lines: self.spec.lines.clone(),
+            entry_count,
+            entry_breakdown,
+            update_interval_secs: self.spec.interval,
+            status,
+            http_status: self.meta.http_status,
+            has_etag: self.meta.etag.is_some(),
+            etag_hint: self
+                .meta
+                .etag
+                .as_ref()
+                .map(|etag| sha256(etag.as_bytes())[..16].to_string()),
+            has_valid_cache,
+            last_checked_at: self.meta.last_checked_at,
+            last_updated_at: self.meta.last_updated_at,
+            next_check_at: self.next_check_at(),
+            last_error: self
+                .meta
+                .last_error
+                .map(|error| error.message().to_string()),
+        }
+    }
+
+    pub(crate) fn gc(&self, data_dir: &Path) {
+        let Some(active) = &self.payload else { return };
+        let prefix = format!("{}.", self.spec.id);
+        let suffix = format!(".{}", self.spec.extension());
+        if let Ok(entries) = fs::read_dir(self.spec.directory(data_dir)) {
+            for entry in entries.flatten() {
+                if entry.path() == active.path {
+                    continue;
+                }
+                let name = entry.file_name();
+                if name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(&prefix))
+                    .and_then(|name| name.strip_suffix(&suffix))
+                    .is_some_and(|sha| valid_hash(sha, 12))
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
+pub(crate) type Resources = BTreeMap<String, ResourceState>;
+
+pub(crate) fn load_resources(config: &SurgeConfig, data_dir: &Path) -> Resources {
+    collect_specs(config)
+        .into_iter()
+        .map(|(id, spec)| (id, ResourceState::load(spec, data_dir)))
+        .collect()
+}
+
+pub(crate) fn snapshot(
+    resources: &Resources,
+    revision: u64,
+    syncing: &BTreeSet<String>,
+) -> ExternalResourcesSnapshot {
+    use ExternalResourceSyncStatus::*;
+    let items: Vec<_> = resources
+        .values()
+        .map(|resource| resource.item(syncing.contains(&resource.spec.id)))
+        .collect();
+    let mut summary = ExternalResourcesSummary {
+        total: items.len(),
+        ..Default::default()
+    };
+    for item in &items {
+        match item.kind {
+            ExternalResourceKind::PolicyPath => summary.policy_path_count += 1,
+            ExternalResourceKind::Script => summary.script_count += 1,
+            _ => summary.ruleset_count += 1,
+        }
+        match item.status {
+            Updated => summary.updated_count += 1,
+            NotModified => summary.not_modified_count += 1,
+            StaleFallback => summary.fallback_count += 1,
+            Error => summary.error_count += 1,
+            Uncached => summary.uncached_count += 1,
+            Syncing => summary.syncing_count += 1,
+            Cached => {}
+        }
+        summary.last_sync_at = summary.last_sync_at.max(item.last_checked_at);
+    }
+    ExternalResourcesSnapshot {
+        revision,
+        syncing: !syncing.is_empty(),
+        items,
+        summary,
+    }
+}
+
+pub(crate) struct ResolvedResources {
+    pub(crate) config: SurgeConfig,
+    pub(crate) remote_ruleset_paths: BTreeMap<String, PathBuf>,
+    pub(crate) cached_rulesets: BTreeMap<String, CachedRuleSet>,
+    pub(crate) resolved_scripts: BTreeMap<String, String>,
+}
+
+impl ResolvedResources {
+    pub(crate) fn from_resources(
+        base: &SurgeConfig,
+        resources: &Resources,
+        data_dir: &Path,
+    ) -> Self {
+        let mut remote_ruleset_paths = BTreeMap::new();
+        let mut cached_rulesets = BTreeMap::new();
+        let mut external_proxies = BTreeMap::new();
+        let mut resolved_scripts = BTreeMap::new();
+        for resource in resources.values() {
+            let Some(payload) = &resource.payload else {
+                continue;
+            };
+            match &payload.data {
+                PayloadData::Rules(rules) => {
+                    remote_ruleset_paths.insert(resource.spec.url.clone(), payload.path.clone());
+                    cached_rulesets.insert(resource.spec.url.clone(), rules.clone().into());
+                }
+                PayloadData::Proxies(proxies) => {
+                    external_proxies.insert(resource.spec.url.clone(), proxies.clone());
+                }
+                PayloadData::Script => {
+                    if let Some(source) = script_source(&payload.bytes) {
+                        resolved_scripts.insert(resource.spec.url.clone(), source.to_owned());
+                    }
+                }
+            }
+        }
+        let config = resolve_surge_config(base, &external_proxies);
+        resolved_scripts.extend(local_script_sources(&config, data_dir));
+        Self {
+            config,
+            remote_ruleset_paths,
+            cached_rulesets,
+            resolved_scripts,
+        }
+    }
+}
+
+fn persist_meta(spec: &ResourceSpec, data_dir: &Path, meta: &CacheMeta) -> io::Result<()> {
+    fs::create_dir_all(spec.directory(data_dir))?;
+    write_atomic(&spec.meta_path(data_dir), &serde_json::to_vec(meta)?)
+}
+
+struct StagedFile {
+    path: Option<PathBuf>,
+    meta_path: PathBuf,
+    hash: String,
+}
+
+impl StagedFile {
+    fn keep(mut self) {
+        self.path.take();
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let active = read_limited(&self.meta_path, 8192)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<CacheMeta>(&bytes).ok())
+                .and_then(|meta| meta.active_canonical_sha256);
+            if active.as_deref() != Some(&self.hash) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn prepare_payload(
+    spec: &ResourceSpec,
+    data_dir: &Path,
+    payload: &CachePayload,
+) -> io::Result<Option<StagedFile>> {
+    if let Some(existing) = CachePayload::read(spec, data_dir, &payload.path) {
+        if existing.hash == payload.hash {
+            return Ok(None);
+        }
+        if existing.path == payload.path {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cache hash prefix collision",
+            ));
+        }
+    }
+    fs::create_dir_all(spec.directory(data_dir))?;
+    write_atomic(&payload.path, &payload.bytes)?;
+    Ok(Some(StagedFile {
+        path: Some(payload.path.clone()),
+        meta_path: spec.meta_path(data_dir),
+        hash: payload.hash.clone(),
+    }))
+}
+
+pub(crate) struct StagedResource {
+    previous: ResourceState,
+    pub(crate) next: ResourceState,
+    pub(crate) content_changed: bool,
+    file: Option<StagedFile>,
+}
+
+impl StagedResource {
+    pub(crate) fn needs_resolution(&self) -> bool {
+        self.content_changed
+            || self.previous.payload.as_ref().map(|payload| &payload.path)
+                != self.next.payload.as_ref().map(|payload| &payload.path)
+    }
+
+    pub(crate) fn status(&self) -> ExternalResourceSyncStatus {
+        self.next.meta.status
+    }
+
+    pub(crate) fn persist(&self, data_dir: &Path) -> io::Result<()> {
+        persist_meta(&self.next.spec, data_dir, &self.next.meta)
+    }
+
+    pub(crate) fn rollback(&self, data_dir: &Path) -> io::Result<()> {
+        persist_meta(&self.previous.spec, data_dir, &self.previous.meta)
+    }
+
+    pub(crate) fn keep_file(&mut self) {
+        if let Some(file) = self.file.take() {
+            file.keep();
+        }
+    }
+
+    pub(crate) fn reject(&mut self, error: CacheError) {
+        let status = self.next.meta.http_status;
+        self.next = self.previous.clone();
+        self.next.meta.last_checked_at = Some(Utc::now());
+        self.next.meta.http_status = status;
+        self.next.meta.consecutive_failures = self.next.meta.consecutive_failures.saturating_add(1);
+        self.next.meta.last_error = Some(error);
+        self.next.meta.status = if self.next.has_cache() {
+            ExternalResourceSyncStatus::StaleFallback
+        } else {
+            ExternalResourceSyncStatus::Error
+        };
+        self.content_changed = false;
+        self.file.take();
+    }
+}
+
+fn private_addr(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(addr) => {
+            let [first, second, ..] = addr.octets();
+            addr.is_private()
+                || addr.is_loopback()
+                || addr.is_link_local()
+                || addr.is_multicast()
+                || addr.is_broadcast()
+                || first == 0
+                || (first == 100 && (64..=127).contains(&second))
+        }
+        IpAddr::V6(addr) => addr.to_ipv4_mapped().map_or_else(
+            || {
+                addr.is_loopback()
+                    || addr.is_unspecified()
+                    || addr.is_unicast_link_local()
+                    || addr.is_unique_local()
+                    || addr.is_multicast()
+            },
+            |addr| private_addr(addr.into()),
+        ),
+    }
+}
+
+fn host_ip(url: &Url) -> Option<IpAddr> {
+    match url.host()? {
+        url::Host::Ipv4(addr) => Some(addr.into()),
+        url::Host::Ipv6(addr) => Some(addr.into()),
+        url::Host::Domain(_) => None,
+    }
+}
+
+fn localhost_name(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        let host = host.trim_end_matches('.');
+        host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost")
+    })
+}
+
+fn is_public_origin(url: &Url) -> bool {
+    !localhost_name(url) && !host_ip(url).is_some_and(private_addr)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("remote hostname resolved to a private address")]
+struct BlockedAddressError;
+
+fn public_addresses(
+    addresses: impl Iterator<Item = SocketAddr>,
+) -> Result<reqwest::dns::Addrs, Box<dyn Error + Send + Sync>> {
+    let addresses: Vec<_> = addresses.collect();
+    if addresses.iter().any(|addr| private_addr(addr.ip())) {
+        return Err(BlockedAddressError.into());
+    }
+    Ok(Box::new(addresses.into_iter()))
+}
+
+#[derive(Debug)]
+struct PublicDns;
+
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(
+            async move { public_addresses(tokio::net::lookup_host((name.as_str(), 0)).await?) },
+        )
+    }
+}
+
+#[derive(Debug)]
+struct ScriptDns;
+
+impl reqwest::dns::Resolve for ScriptDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            if addresses
+                .iter()
+                .any(|addr| !surge_mitm::script::is_public_http_ip(addr.ip()))
+            {
+                return Err(Box::new(BlockedAddressError) as Box<dyn Error + Send + Sync>);
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn script_origin_permitted(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.port_or_known_default().is_some_and(|port| port != 0)
+        && match url.host() {
+            Some(url::Host::Domain(host)) => {
+                host.trim_end_matches('.').contains('.') && !localhost_name(url)
+            }
+            Some(_) => host_ip(url).is_some_and(surge_mitm::script::is_public_http_ip),
+            None => false,
+        }
+}
+
+fn redirect_permitted(public_origin: bool, previous: &[Url], next: &Url) -> bool {
+    previous.len() <= 5
+        && matches!(next.scheme(), "http" | "https")
+        && !(next.scheme() == "http" && previous.last().is_some_and(|url| url.scheme() == "https"))
+        && (!public_origin || is_public_origin(next))
+}
+
+fn http_client(initial: &Url, mixed_port: Option<u16>) -> Result<Client, CacheError> {
+    http_client_with_policy(initial, mixed_port, false)
+}
+
+fn http_client_with_policy(
+    initial: &Url,
+    mixed_port: Option<u16>,
+    script: bool,
+) -> Result<Client, CacheError> {
+    let mut builder = Client::builder()
+        .no_proxy()
+        .user_agent("Surge/5.0 surge-windows/0.1.0")
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(port) = mixed_port {
+        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|err| {
+            let _ = err.without_url();
+            CacheError::Network
+        })?;
+        builder = builder.proxy(proxy);
+    } else if script {
+        builder = builder.dns_resolver(Arc::new(ScriptDns));
+    } else if is_public_origin(initial) {
+        builder = builder.dns_resolver(Arc::new(PublicDns));
+    }
+    builder.build().map_err(|err| {
+        let _ = err.without_url();
+        CacheError::Network
+    })
+}
+
+async fn send(
+    client: &Client,
+    url: &Url,
+    etag: Option<&str>,
+    modified: Option<&str>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut request = client.get(url.clone());
+    if let Some(etag) = etag {
+        request = request.header(IF_NONE_MATCH, etag);
+    }
+    if let Some(modified) = modified {
+        request = request.header(IF_MODIFIED_SINCE, modified);
+    }
+    request.send().await.map_err(reqwest::Error::without_url)
+}
+
+struct RemoteReply {
+    status: StatusCode,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    body: Result<Vec<u8>, CacheError>,
+}
+
+async fn download_once(
+    spec: &ResourceSpec,
+    url: Url,
+    client: &Client,
+    etag: Option<&str>,
+    modified: Option<&str>,
+    via_mixed: bool,
+) -> Result<RemoteReply, CacheError> {
+    let deadline = tokio::time::Instant::now() + HTTP_TIMEOUT;
+    let first = tokio::time::timeout_at(deadline, send(client, &url, etag, modified))
+        .await
+        .map_err(|_| CacheError::Network)?
+        .map_err(|error| {
+            let mut source: Option<&dyn Error> = Some(&error);
+            while let Some(cause) = source {
+                if cause.is::<BlockedAddressError>() {
+                    return CacheError::Redirect;
+                }
+                source = cause.source();
+            }
+            if error.is_builder() {
+                CacheError::InvalidContent
+            } else {
+                CacheError::Network
+            }
+        })?;
+    // Once an HTTP response arrives, follow only its permitted redirects on the same path.
+    // Distinguish a failure before any response from errors after headers.
+    let response = tokio::time::timeout_at(
+        deadline,
+        follow_redirects(
+            client,
+            url,
+            first,
+            etag,
+            modified,
+            via_mixed,
+            spec.is_script(),
+        ),
+    )
+    .await
+    .map_err(|_| CacheError::Redirect)?
+    .map_err(|error| match error {
+        CacheError::Network => CacheError::Redirect,
+        other => other,
+    })?;
+    let status = response.status();
+    let headers = response.headers();
+    let etag = headers
+        .get(ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let last_modified = headers
+        .get(LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            let date = DateTime::parse_from_rfc2822(value).ok()?;
+            Some(
+                date.with_timezone(&Utc)
+                    .format("%a, %d %b %Y %H:%M:%S GMT")
+                    .to_string(),
+            )
+        });
+    let html = spec.is_script()
+        && headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|mime| {
+                mime.split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+            });
+    let body = if html && status == StatusCode::OK {
+        Err(CacheError::InvalidContent)
+    } else if status == StatusCode::OK {
+        tokio::time::timeout_at(deadline, response_body(response, spec.download_limit()))
+            .await
+            .unwrap_or(Err(CacheError::Network))
+    } else {
+        Ok(Vec::new())
+    };
+    Ok(RemoteReply {
+        status,
+        etag,
+        last_modified,
+        body,
+    })
+}
+
+async fn download(
+    spec: &ResourceSpec,
+    etag: Option<&str>,
+    modified: Option<&str>,
+    mixed_port: impl Future<Output = Option<u16>>,
+) -> Result<RemoteReply, CacheError> {
+    let url = Url::parse(&spec.url).map_err(|_| CacheError::Network)?;
+    if spec.is_script() && !script_origin_permitted(&url) {
+        return Err(CacheError::Redirect);
+    }
+    let client = http_client_with_policy(&url, None, spec.is_script())?;
+    download_with_client(spec, url, &client, etag, modified, mixed_port).await
+}
+
+async fn download_with_client(
+    spec: &ResourceSpec,
+    url: Url,
+    client: &Client,
+    etag: Option<&str>,
+    modified: Option<&str>,
+    mixed_port: impl Future<Output = Option<u16>>,
+) -> Result<RemoteReply, CacheError> {
+    let direct = download_once(spec, url.clone(), client, etag, modified, false).await;
+    let transport_failed = match &direct {
+        Err(CacheError::Network) => true,
+        Ok(reply) => matches!(reply.body, Err(CacheError::Network)),
+        Err(_) => false,
+    };
+    if transport_failed && !spec.is_script() && is_public_origin(&url) {
+        if let Some(port) = mixed_port.await {
+            let client = http_client(&url, Some(port))?;
+            return download_once(spec, url, &client, etag, modified, true).await;
+        }
+    }
+    direct
+}
+
+async fn follow_redirects(
+    client: &Client,
+    initial: Url,
+    mut response: reqwest::Response,
+    etag: Option<&str>,
+    modified: Option<&str>,
+    via_mixed: bool,
+    script: bool,
+) -> Result<reqwest::Response, CacheError> {
+    let public_origin = is_public_origin(&initial);
+    let mut previous = vec![initial];
+    while matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        let current = previous.last().expect("initial resource URL");
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or(CacheError::Redirect)?;
+        let next = current.join(location).map_err(|_| CacheError::Redirect)?;
+        if !redirect_permitted(public_origin, &previous, &next)
+            || (script && !script_origin_permitted(&next))
+        {
+            return Err(CacheError::Redirect);
+        }
+        if let (true, true, Some(url::Host::Domain(host))) = (via_mixed, public_origin, next.host())
+        {
+            // An HTTP proxy resolves hostnames itself. Reject redirects that resolve locally
+            // before forwarding them to the mixed listener.
+            let addresses =
+                tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host, 0)))
+                    .await
+                    .map_err(|_| CacheError::Redirect)?
+                    .map_err(|_| CacheError::Redirect)?;
+            let _ = public_addresses(addresses).map_err(|_| CacheError::Redirect)?;
+        }
+        response = send(client, &next, etag, modified)
+            .await
+            .map_err(|_| CacheError::Network)?;
+        previous.push(next);
+    }
+    Ok(response)
+}
+
+async fn response_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, CacheError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(CacheError::TooLarge);
+    }
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| {
+            let _ = err.without_url();
+            CacheError::Network
+        })?;
+        if chunk.len() > limit - bytes.len() {
+            return Err(CacheError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn safe_etag(etag: &str, url: &str, data: &PayloadData) -> bool {
+    let candidate = etag.strip_prefix("W/").unwrap_or(etag);
+    let Some(value) = candidate
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
+        return false;
+    };
+    if value.len() > 128
+        || !value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'+')
+        })
+    {
+        return false;
+    }
+    if Url::parse(url).is_ok_and(|url| references_url_secret(value, &url)) {
+        return false;
+    }
+    if let PayloadData::Proxies(proxies) = data {
+        return !proxies.iter().any(|proxy| {
+            proxy.params.iter().any(|(key, param)| {
+                [
+                    "password", "username", "uuid", "psk", "key", "token", "auth", "secret",
+                ]
+                .iter()
+                .any(|part| key.contains(part))
+                    && !param.is_empty()
+                    && value.contains(param)
+            })
+        });
+    }
+    true
+}
+
+pub(crate) async fn fetch(
+    data_dir: &Path,
+    previous: ResourceState,
+    force: bool,
+    mixed_port: impl Future<Output = Option<u16>>,
+) -> StagedResource {
+    let valid = previous.validated_disk_cache(data_dir);
+    let conditional = !force && valid;
+    let etag = previous.meta.etag.as_deref().filter(|etag| {
+        conditional
+            && previous
+                .payload
+                .as_ref()
+                .is_some_and(|payload| safe_etag(etag, &previous.spec.url, &payload.data))
+    });
+    let modified = previous
+        .meta
+        .last_modified
+        .as_deref()
+        .filter(|value| conditional && DateTime::parse_from_rfc2822(value).is_ok());
+    let response = download(&previous.spec, etag, modified, mixed_port).await;
+    let sent_validator = etag.is_some() || modified.is_some();
+    let mut staged = StagedResource {
+        next: previous.clone(),
+        previous,
+        content_changed: false,
+        file: None,
+    };
+    if let Err(error) = apply_response(data_dir, &mut staged, response, sent_validator) {
+        staged.reject(error);
+        if !valid {
+            if let Some(payload) = &staged.next.payload {
+                // Recreate a deleted active file from the verified in-memory copy, if available.
+                if let Ok(file) = prepare_payload(&staged.next.spec, data_dir, payload) {
+                    staged.file = file;
+                    staged.next.meta.status = ExternalResourceSyncStatus::StaleFallback;
+                }
+            }
+        }
+    }
+    staged
+}
+
+fn apply_response(
+    data_dir: &Path,
+    staged: &mut StagedResource,
+    response: Result<RemoteReply, CacheError>,
+    sent_validator: bool,
+) -> Result<(), CacheError> {
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            staged.next.meta.http_status = None;
+            return Err(error);
+        }
+    };
+    let status = response.status;
+    let next = &mut staged.next;
+    next.meta.http_status = Some(status.as_u16());
+    if status == StatusCode::NOT_MODIFIED && sent_validator && next.validated_disk_cache(data_dir) {
+        if let Some(etag) = response.etag.filter(|etag| {
+            next.payload
+                .as_ref()
+                .is_some_and(|payload| safe_etag(etag, &next.spec.url, &payload.data))
+        }) {
+            next.meta.etag = Some(etag);
+        }
+        if response.last_modified.is_some() {
+            next.meta.last_modified = response.last_modified;
+        }
+        next.meta.status = ExternalResourceSyncStatus::NotModified;
+    } else if status == StatusCode::OK {
+        let payload = CachePayload::download(&next.spec, data_dir, response.body?)
+            .ok_or(CacheError::InvalidContent)?;
+        staged.content_changed = next
+            .payload
+            .as_ref()
+            .is_none_or(|active| active.hash != payload.hash);
+        let active = next
+            .payload
+            .as_ref()
+            .filter(|active| active.path == payload.path && active.hash == payload.hash);
+        let to_store = active.map_or(&payload, Arc::as_ref);
+        staged.file =
+            prepare_payload(&next.spec, data_dir, to_store).map_err(|_| CacheError::CacheWrite)?;
+        next.meta.etag = response
+            .etag
+            .filter(|etag| safe_etag(etag, &next.spec.url, &payload.data));
+        next.meta.last_modified = response.last_modified;
+        if staged.content_changed || next.meta.active_canonical_sha256.is_none() {
+            next.meta.active_canonical_sha256 = Some(payload.hash.clone());
+            next.meta.last_updated_at = Some(Utc::now());
+        }
+        if active.is_none() {
+            next.payload = Some(Arc::new(payload));
+        }
+        next.meta.status = ExternalResourceSyncStatus::Updated;
+    } else {
+        return Err(CacheError::BadStatus);
+    }
+    next.meta.last_checked_at = Some(Utc::now());
+    next.meta.last_error = None;
+    next.meta.consecutive_failures = 0;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    pub(crate) async fn listener() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        (listener, origin)
+    }
+
+    pub(crate) async fn request(listener: &TcpListener) -> (TcpStream, String) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            (
+                stream,
+                String::from_utf8(headers).unwrap().to_ascii_lowercase(),
+            )
+        })
+        .await
+        .expect("HTTP request should arrive")
+    }
+
+    pub(crate) async fn reply(mut stream: TcpStream, status: &str, headers: &str, body: &str) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn caches_scripts_conditionally_and_keeps_valid_source_after_html() {
+        let root = tempfile::tempdir().unwrap();
+        let (listener, _) = listener().await;
+        let address = listener.local_addr().unwrap();
+        let initial = Url::parse(&format!(
+            "http://fixture.example:{}/script.js",
+            address.port()
+        ))
+        .unwrap();
+        let profile = surge_conf::parse_surge_conf_raw(&format!(
+            "[Script]\nremote = type=http-request, pattern=example, script-path={initial}"
+        ));
+        let mut resources = load_resources(&profile, root.path());
+        let spec = resources.values().next().unwrap().spec.clone();
+        assert!(spec.id.starts_with("sc-"));
+        assert_eq!(spec.id.len(), 19);
+        let client = Client::builder()
+            .no_proxy()
+            .resolve("fixture.example", address)
+            .build()
+            .unwrap();
+        let source = "$done({body: 'remote script'});";
+        let server = tokio::spawn(async move {
+            let (stream, request_headers) = request(&listener).await;
+            assert!(!request_headers.contains("if-none-match"));
+            reply(
+                stream,
+                "200 OK",
+                "ETag: \"test-v1\"\r\nContent-Type: text/javascript\r\n",
+                source,
+            )
+            .await;
+            let (stream, request_headers) = request(&listener).await;
+            assert!(request_headers.contains("if-none-match: \"test-v1\""));
+            reply(stream, "304 Not Modified", "", "").await;
+            let (stream, _) = request(&listener).await;
+            reply(
+                stream,
+                "200 OK",
+                "",
+                "\u{feff}  <!DOCTYPE html><html>oops</html>",
+            )
+            .await;
+        });
+        for expected in [
+            ExternalResourceSyncStatus::Updated,
+            ExternalResourceSyncStatus::NotModified,
+            ExternalResourceSyncStatus::StaleFallback,
+        ] {
+            let previous = resources.remove(&spec.id).unwrap();
+            let validator = previous.meta.etag.clone();
+            let response = download_with_client(
+                &spec,
+                initial.clone(),
+                &client,
+                validator.as_deref(),
+                None,
+                async { None },
+            )
+            .await;
+            let mut staged = StagedResource {
+                next: previous.clone(),
+                previous,
+                content_changed: false,
+                file: None,
+            };
+            if let Err(error) =
+                apply_response(root.path(), &mut staged, response, validator.is_some())
+            {
+                staged.reject(error);
+            }
+            staged.persist(root.path()).unwrap();
+            staged.keep_file();
+            assert_eq!(staged.next.meta.status, expected);
+            resources.insert(spec.id.clone(), staged.next);
+            let result = ResolvedResources::from_resources(&profile, &resources, root.path());
+            assert_eq!(result.resolved_scripts[initial.as_str()], source);
+            let stats = snapshot(&resources, 1, &BTreeSet::new()).summary;
+            assert_eq!(
+                (stats.total, stats.script_count, stats.ruleset_count),
+                (1, 1, 0)
+            );
+        }
+        server.await.unwrap();
+        let resource = ResourceState::load(spec.clone(), root.path());
+        assert!(resource.validated_disk_cache(root.path()));
+        let payload = resource.payload.unwrap();
+        assert_eq!(payload.path.extension().unwrap(), "js");
+        assert!(payload.path.starts_with(root.path().join("scripts/remote")));
+        assert!(spec.meta_path(root.path()).is_file());
+
+        let mut blocked = spec;
+        blocked.url = format!("http://{address}/must-not-connect");
+        let response = download(&blocked, None, None, async {
+            panic!("script fell back to a mixed proxy")
+        })
+        .await;
+        assert!(matches!(response, Err(CacheError::Redirect)));
+    }
+
+    #[test]
+    fn local_script_sources_refuse_traversal_absolute_paths_and_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let local = root.path().join("scripts/local");
+        fs::create_dir_all(local.join("child")).unwrap();
+        fs::write(local.join("child/ok.js"), "$done();").unwrap();
+        let outside = root.path().join("outside.js");
+        fs::write(&outside, "$done();").unwrap();
+        fs::write(local.join("large.js"), vec![b'x'; MAX_SCRIPT_BYTES + 1]).unwrap();
+        assert_eq!(
+            read_local_script(root.path(), "child/ok.js").as_deref(),
+            Some("$done();")
+        );
+        for raw in [
+            "large.js",
+            "../outside.js",
+            "child/../ok.js",
+            r"..\outside.js",
+            r"C:outside.js",
+            r"\\host\folder\outside.js",
+            "file:///outside.js",
+            "/outside.js",
+            outside.to_str().unwrap(),
+        ] {
+            assert!(read_local_script(root.path(), raw).is_none(), "{raw}");
+        }
+        let link = local.join("link.js");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        {
+            // Windows can deny file symlink creation outside Developer Mode.
+            let _ = std::os::windows::fs::symlink_file(&outside, &link);
+        }
+        assert!(read_local_script(root.path(), "link.js").is_none());
+    }
+
+    #[tokio::test]
+    async fn blocks_public_origin_redirect_to_local_address() {
+        for address in ["192.168.1.1", "10.0.0.1", "127.0.0.1"] {
+            let (listener, _) = listener().await;
+            let initial = Url::parse(&format!(
+                "http://fixture.example:{}/remote.list",
+                listener.local_addr().unwrap().port()
+            ))
+            .unwrap();
+            let client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve("fixture.example", listener.local_addr().unwrap())
+                .build()
+                .unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = request(&listener).await;
+                let location = format!("Location: http://{address}/redirect-target\r\n");
+                reply(stream, "302 Found", &location, "").await;
+            });
+            let response = send(&client, &initial, None, None).await.unwrap();
+            assert!(
+                matches!(
+                    follow_redirects(&client, initial, response, None, None, false, false).await,
+                    Err(CacheError::Redirect)
+                ),
+                "{address}"
+            );
+            server.await.unwrap();
+        }
+
+        let source = Url::parse("https://fixture.example/rules").unwrap();
+        for target in [
+            "https://[::ffff:127.0.0.1]/",
+            "https://[::ffff:192.168.1.1]/",
+            "https://[::1]/",
+            "https://[::]/",
+            "https://[fc00::1]/",
+            "https://[fe80::1]/",
+            "https://[ff02::1]/",
+            "https://172.16.0.1/",
+            "https://100.64.0.1/",
+            "https://224.0.0.1/",
+            "https://255.255.255.255/",
+            "https://169.254.1.1/",
+            "https://0.12.34.56/",
+            "https://localhost./",
+            "https://child.localhost/",
+            "http://fixture.example/",
+            "file:///tmp/file",
+        ] {
+            assert!(
+                !redirect_permitted(
+                    true,
+                    std::slice::from_ref(&source),
+                    &Url::parse(target).unwrap()
+                ),
+                "{target}"
+            );
+        }
+        assert!(!redirect_permitted(
+            true,
+            &[
+                source.clone(),
+                source.clone(),
+                source.clone(),
+                source.clone(),
+                source.clone(),
+                source.clone()
+            ],
+            &source
+        ));
+        assert!(redirect_permitted(
+            false,
+            &[Url::parse("https://10.0.0.1/").unwrap()],
+            &Url::parse("https://localhost/").unwrap()
+        ));
+    }
+
+    struct FixtureDns(Option<SocketAddr>);
+
+    impl reqwest::dns::Resolve for FixtureDns {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let address = self.0;
+            Box::pin(async move {
+                let address = address.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                public_addresses(std::iter::once(address))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_policy_error_never_uses_available_mixed_proxy() {
+        let (mixed, _) = listener().await;
+        let port = mixed.local_addr().unwrap().port();
+        let url = Url::parse("http://fixture.example/rules.list").unwrap();
+        let profile = surge_conf::parse_surge_conf_raw(&format!("[Rule]\nRULE-SET,{url},DIRECT"));
+        let spec = collect_specs(&profile).into_values().next().unwrap();
+        for address in ["127.0.0.1:0", "169.254.169.254:0"] {
+            let client = Client::builder()
+                .no_proxy()
+                .dns_resolver(Arc::new(FixtureDns(Some(address.parse().unwrap()))))
+                .build()
+                .unwrap();
+            let mut attempted_mixed = false;
+            let result = tokio::time::timeout(
+                Duration::from_millis(500),
+                download_with_client(&spec, url.clone(), &client, None, None, async {
+                    attempted_mixed = true;
+                    Some(port)
+                }),
+            )
+            .await;
+            assert!(!attempted_mixed, "{address}");
+            assert!(matches!(result, Ok(Err(CacheError::Redirect))), "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn uses_mixed_only_after_transport_failure() {
+        let (mixed, _) = listener().await;
+        let mixed_port = mixed.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, headers) = request(&mixed).await;
+            assert!(headers.starts_with("get http://fixture.example/transport-only "));
+            reply(stream, "200 OK", "", "DOMAIN,through-mixed.example").await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let url = Url::parse("http://fixture.example/transport-only").unwrap();
+        let config = surge_conf::parse_surge_conf_raw(&format!("[Rule]\nRULE-SET,{url},DIRECT"));
+        let spec = collect_specs(&config).into_values().next().unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(FixtureDns(None)))
+            .build()
+            .unwrap();
+        let response =
+            download_with_client(&spec, url, &client, None, None, async { Some(mixed_port) })
+                .await
+                .unwrap();
+        assert_eq!(response.body.unwrap(), b"DOMAIN,through-mixed.example");
+        server.await.unwrap();
+
+        let (origin, url) = listener().await;
+        let server = tokio::spawn(async move {
+            let (stream, _) = request(&origin).await;
+            reply(stream, "503 Service Unavailable", "", "").await;
+        });
+        let config =
+            surge_conf::parse_surge_conf_raw(&format!("[Rule]\nRULE-SET,{url}/status,DIRECT"));
+        let resource = load_resources(&config, dir.path())
+            .into_values()
+            .next()
+            .unwrap();
+        let update = fetch(dir.path(), resource, false, async {
+            panic!("an HTTP error cannot use mixed fallback");
+        })
+        .await;
+        assert_eq!(update.status(), ExternalResourceSyncStatus::Error);
+        assert_eq!(update.next.meta.http_status, Some(503));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn masks_subscription_tokens_without_masking_short_query_values() {
+        let config = surge_conf::parse_surge_conf_raw(
+            "[Proxy Group]\nHK-01 = select, policy-path=https://example.com/nodes.list?target=surge&ver=4&udp=1",
+        );
+        let spec = collect_specs(&config).into_values().next().unwrap();
+        assert_eq!(spec.groups, ["HK-01"]);
+        assert_eq!(sanitize_url_label(&spec.url), "example.com/nodes.list");
+
+        for (path, secret, label) in [
+            (
+                "subscribe/a1b2c3d4e5f6/nodes.list",
+                "a1b2c3d4e5f6",
+                "example.com/subscribe/•••/nodes.list",
+            ),
+            (
+                "api/v1/shorttok/nodes.list",
+                "shorttok",
+                "example.com/.../nodes.list",
+            ),
+            (
+                "rules/a1b2c3d4e5f6/nodes.list",
+                "a1b2c3d4e5f6",
+                "example.com/rules/•••/nodes.list",
+            ),
+        ] {
+            let url = format!("https://example.com/{path}");
+            assert_eq!(sanitize_url_label(&url), label);
+            assert_eq!(redact_reference(secret, &url), "•••");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_chunked_payloads_over_both_resource_limits() {
+        for (kind, max) in [
+            (ExternalResourceKind::PolicyPath, MAX_POLICY_PATH_BYTES),
+            (ExternalResourceKind::RuleSet, MAX_RULESET_BYTES),
+        ] {
+            let (listener, origin) = listener().await;
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = request(&listener).await;
+                stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                    .await.unwrap();
+                let chunk = vec![b'x'; 64 * 1024];
+                for _ in 0..max / chunk.len() {
+                    stream.write_all(b"10000\r\n").await.unwrap();
+                    stream.write_all(&chunk).await.unwrap();
+                    stream.write_all(b"\r\n").await.unwrap();
+                }
+                let _ = stream.write_all(b"1\r\nx\r\n0\r\n\r\n").await;
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let profile = if kind == ExternalResourceKind::PolicyPath {
+                format!("[Proxy Group]\nRemote = select, policy-path={origin}/large")
+            } else {
+                format!("[Rule]\nRULE-SET,{origin}/large,DIRECT")
+            };
+            let state = load_resources(&surge_conf::parse_surge_conf_raw(&profile), dir.path())
+                .into_values()
+                .next()
+                .unwrap();
+            let update = fetch(dir.path(), state, false, async { None }).await;
+            assert_eq!(update.status(), ExternalResourceSyncStatus::Error);
+            assert!(matches!(
+                update.next.meta.last_error,
+                Some(CacheError::TooLarge)
+            ));
+            assert!(update.next.payload.is_none());
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn deduplicates_references_and_clamps_schedule_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://example.org/a.list";
+        let conf = surge_conf::parse_surge_conf_raw(&format!(
+            "[Rule]\nDOMAIN-SET,{url},First,update-interval=10\nRULE-SET,{url},Second,update-interval=650\nRULE-SET,{url},First"
+        ));
+        let mut resource = load_resources(&conf, dir.path())
+            .into_values()
+            .next()
+            .unwrap();
+        assert!(resource
+            .spec
+            .matches(&RefreshFilter::Kinds(vec![ExternalResourceKind::RuleSet])));
+        let item = resource.item(false);
+        assert_eq!(item.id, ruleset::ruleset_tag_for_url(url));
+        assert_eq!(item.reference_count, 3);
+        assert_eq!(item.reference_lines, [2, 3, 4]);
+        assert_eq!(item.associated_policies, ["First", "Second"]);
+        assert_eq!(item.update_interval_secs, 60);
+        resource.spec.interval = 1_200;
+        let now = Utc::now();
+        resource.meta.last_checked_at = Some(now);
+        for (failures, seconds) in [
+            (0, 1_200),
+            (1, 60),
+            (2, 300),
+            (3, 900),
+            (4, 1_200),
+            (20, 1_200),
+        ] {
+            resource.meta.consecutive_failures = failures;
+            assert_eq!(
+                resource.next_check_at(),
+                Some(now + TimeDelta::seconds(seconds))
+            );
+        }
+
+        let conf = surge_conf::parse_surge_conf_raw(&format!(
+            "[Rule]\nRULE-SET,{url},First,update-interval={}",
+            u64::MAX
+        ));
+        let mut resource = load_resources(&conf, dir.path())
+            .into_values()
+            .next()
+            .unwrap();
+        resource.meta.last_checked_at = Some(now);
+        assert_eq!(
+            resource.item(false).update_interval_secs,
+            MAX_UPDATE_INTERVAL_SECS
+        );
+        assert_eq!(
+            resource.next_check_at(),
+            Some(now + TimeDelta::seconds(30 * 86_400))
+        );
+    }
+}

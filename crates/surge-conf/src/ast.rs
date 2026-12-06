@@ -16,6 +16,8 @@ pub struct SgModuleMeta {
     pub desc: String,
     pub category: Option<String>,
     pub default_arguments: BTreeMap<String, String>,
+    #[serde(default)]
+    pub arguments_desc: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +139,14 @@ pub struct ProxyGroup {
     pub include_other_groups: Vec<String>,
     pub policy_path: Option<String>,
     pub policy_regex_filter: Option<String>,
+    #[serde(default)]
+    pub include_all_proxies: bool,
+    #[serde(default)]
+    pub update_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub no_alert: bool,
     pub test_url: Option<String>,
     pub interval_secs: Option<u64>,
     pub tolerance_ms: Option<u64>,
@@ -179,6 +189,8 @@ pub struct SurgeRule {
     pub policy: String,
     pub no_resolve: bool,
     pub options: Vec<String>,
+    #[serde(default)]
+    pub update_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,16 +212,191 @@ pub struct UrlRewriteEntry {
     pub source: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct MitmConfig {
-    pub skip_server_cert_verify: bool,
-    pub tcp_connection: bool,
-    pub hostnames: Vec<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UrlRewriteMode {
+    Header,
+    #[serde(rename = "302")]
+    Redirect302,
+    #[serde(rename = "307")]
+    Redirect307,
+    Reject,
+    #[serde(rename = "reject-200")]
+    Reject200,
+    RejectImg,
+    RejectDict,
+    RejectArray,
+    RejectTinygif,
+}
+
+impl UrlRewriteMode {
+    pub fn from_keyword(value: &str) -> Option<Self> {
+        Some(match value.to_ascii_lowercase().as_str() {
+            "header" => Self::Header,
+            "302" => Self::Redirect302,
+            "307" => Self::Redirect307,
+            "reject" => Self::Reject,
+            "reject-200" => Self::Reject200,
+            "reject-img" => Self::RejectImg,
+            "reject-dict" => Self::RejectDict,
+            "reject-array" => Self::RejectArray,
+            "reject-tinygif" => Self::RejectTinygif,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Redirect302 => "302",
+            Self::Redirect307 => "307",
+            Self::Reject => "reject",
+            Self::Reject200 => "reject-200",
+            Self::RejectImg => "reject-img",
+            Self::RejectDict => "reject-dict",
+            Self::RejectArray => "reject-array",
+            Self::RejectTinygif => "reject-tinygif",
+        }
+    }
+
+    pub fn is_reject(self) -> bool {
+        !matches!(self, Self::Header | Self::Redirect302 | Self::Redirect307)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeaderRewriteScope {
+    HttpRequest,
+    HttpResponse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeaderRewriteAction {
+    HeaderAdd,
+    HeaderDel,
+    HeaderReplace,
+    HeaderReplaceRegex,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HeaderRewriteEntry {
+    pub scope: HeaderRewriteScope,
+    pub pattern: String,
+    pub action: HeaderRewriteAction,
+    pub header_name: String,
+    pub value_regex: Option<String>,
+    pub value: Option<String>,
+    pub line_number: usize,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MapLocalDataType {
+    Text,
+    Base64,
+    TinyGif,
+    File,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapLocalEntry {
+    pub pattern: String,
+    pub data_type: MapLocalDataType,
+    pub data: String,
+    pub status_code: u16,
+    pub headers: Vec<(String, String)>,
+    pub line_number: usize,
+    pub source: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MitmConfig {
+    pub enable: bool,
+    pub skip_server_cert_verify: bool,
+    pub tcp_connection: bool,
+    pub h2: bool,
+    pub has_ca_p12: bool,
+    pub has_ca_passphrase: bool,
+    #[serde(default, skip_serializing)]
+    pub ca_p12: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub ca_passphrase: Option<String>,
+    pub hostnames: Vec<String>,
+}
+
+impl Default for MitmConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            skip_server_cert_verify: false,
+            tcp_connection: false,
+            h2: false,
+            has_ca_p12: false,
+            has_ca_passphrase: false,
+            ca_p12: None,
+            ca_passphrase: None,
+            hostnames: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for MitmConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MitmConfig")
+            .field("enable", &self.enable)
+            .field("skip_server_cert_verify", &self.skip_server_cert_verify)
+            .field("tcp_connection", &self.tcp_connection)
+            .field("h2", &self.h2)
+            .field("has_ca_p12", &self.has_ca_p12)
+            .field("has_ca_passphrase", &self.has_ca_passphrase)
+            .field("hostnames", &self.hostnames)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScriptKind {
+    HttpRequest,
+    HttpResponse,
+    Generic,
+    Cron,
+    Event,
+    Dns,
+    Rule,
+    #[serde(untagged)]
+    Unsupported(String),
+}
+
+impl ScriptKind {
+    pub fn from_keyword(value: &str) -> Self {
+        match value.to_ascii_lowercase().as_str() {
+            "http-request" => Self::HttpRequest,
+            "http-response" => Self::HttpResponse,
+            "generic" => Self::Generic,
+            "cron" => Self::Cron,
+            "event" => Self::Event,
+            "dns" => Self::Dns,
+            "rule" => Self::Rule,
+            _ => Self::Unsupported(value.to_string()),
+        }
+    }
+}
+
+impl Default for ScriptKind {
+    fn default() -> Self {
+        Self::Unsupported(String::new())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ScriptEntry {
     pub name: String,
     pub script_type: String,
@@ -218,6 +405,51 @@ pub struct ScriptEntry {
     pub requires_body: bool,
     pub line_number: usize,
     pub source: String,
+    pub kind: ScriptKind,
+    pub max_size: Option<usize>,
+    pub timeout_secs: Option<u64>,
+    pub argument: Option<String>,
+    pub debug: bool,
+    pub binary_body_mode: bool,
+    pub script_update_interval_secs: Option<u64>,
+    pub enabled: bool,
+}
+
+impl Default for ScriptEntry {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            script_type: String::new(),
+            pattern: None,
+            script_path: String::new(),
+            requires_body: false,
+            line_number: 0,
+            source: String::new(),
+            kind: ScriptKind::default(),
+            max_size: None,
+            timeout_secs: None,
+            argument: None,
+            debug: false,
+            binary_body_mode: false,
+            script_update_interval_secs: None,
+            enabled: true,
+        }
+    }
+}
+
+impl ScriptEntry {
+    pub fn effective_kind(&self) -> ScriptKind {
+        if self.kind == ScriptKind::default() {
+            // Earlier snapshots stored the kind only in scriptType.
+            let keyword = self
+                .script_type
+                .strip_prefix("type=")
+                .unwrap_or(&self.script_type);
+            ScriptKind::from_keyword(keyword.trim())
+        } else {
+            self.kind.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +469,13 @@ pub struct ParseDiagnostic {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedProxyList {
+    pub proxies: Vec<ProxyNode>,
+    pub diagnostics: Vec<ParseDiagnostic>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SurgeConfig {
@@ -247,8 +486,16 @@ pub struct SurgeConfig {
     pub rules: Vec<SurgeRule>,
     pub hosts: Vec<HostEntry>,
     pub url_rewrites: Vec<UrlRewriteEntry>,
+    #[serde(default)]
+    pub header_rewrites: Vec<HeaderRewriteEntry>,
+    #[serde(default)]
+    pub map_locals: Vec<MapLocalEntry>,
     pub mitm: MitmConfig,
     pub scripts: Vec<ScriptEntry>,
     pub applied_modules: Vec<SgModuleMeta>,
     pub diagnostics: Vec<ParseDiagnostic>,
+    /// Retain declarations for repeated resolution and the legacy resolved module API.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub resolution_base: Option<std::sync::Arc<SurgeConfig>>,
 }

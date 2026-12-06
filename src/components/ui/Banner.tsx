@@ -2,11 +2,13 @@ import type { ReactNode } from "react";
 import { X } from "lucide-react";
 import { cn } from "./cn";
 
-type BannerTone = "red" | "orange";
+type BannerTone = "red" | "orange" | "green" | "gray";
 
 const TONES: Record<BannerTone, string> = {
   red: "bg-red/10 text-red",
   orange: "bg-orange/10 text-orange",
+  green: "bg-green/10 text-green",
+  gray: "bg-control text-secondary",
 };
 
 interface BannerProps {

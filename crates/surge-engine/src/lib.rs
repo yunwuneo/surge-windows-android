@@ -1,17 +1,33 @@
 pub mod compiler;
 pub mod installer;
 pub mod platform;
+pub mod remote_cache;
 pub mod ruleset;
 pub mod runtime;
 pub mod telemetry;
 
-pub use compiler::{compile_to_singbox, CompileOptions, CompiledSingBoxPlan, OutboundMode};
+pub use compiler::{
+    compile_to_singbox, CompileOptions, CompiledSingBoxPlan, MitmCompileBridge, OutboundMode,
+};
 pub use installer::{locate_singbox_binary, probe_kernel_status, KernelStatus};
 pub use platform::{
-    default_platform_hooks, AndroidPlatformHooks, AndroidVpnBridge, PlatformNetworkHooks,
-    SystemProxyState, TunDescriptor, TunPreparation,
+    default_platform_hooks, AndroidPlatformHooks, AndroidVpnBridge, CaTrustStatus,
+    PlatformNetworkHooks, SystemProxyState, TunDescriptor, TunPreparation,
 };
-pub use runtime::{ProfileSummary, RuntimeStatus, SurgeRuntime};
+pub use remote_cache::{
+    sanitize_url_label, ExternalResourceItem, ExternalResourceKind, ExternalResourceRefreshResult,
+    ExternalResourceRefreshTrigger, ExternalResourceSyncStatus, ExternalResourcesSnapshot,
+    ExternalResourcesSummary, RefreshFilter, RuleSetEntryBreakdown,
+};
+pub use runtime::{
+    CaExportPayload, MitmCaInfo, MitmRuntimeStatus, ProfileSummary, RuntimeEvent, RuntimeStatus,
+    SurgeRuntime,
+};
+pub use surge_mitm::{
+    HttpHeaderSummary, HttpInspectionInfo, HttpPipelineStep, HttpPipelineStepKind,
+    HttpPipelineStepOutcome, PersistentStoreEntrySummary, RawHeaderEntry, ScriptHookKind,
+    ScriptLogEntry, ScriptLogsSnapshot, ScriptNotificationRecord, ScriptRunOutcome,
+};
 pub use telemetry::{
     RequestStatus, TelemetrySnapshot, TelemetryStore, TrackedRequest, TrafficPoint,
 };
@@ -144,6 +160,90 @@ FINAL,Proxies
             let remote_dns = &plan.config_json["dns"]["servers"][1];
             assert_eq!(remote_dns["tag"], "dns-remote");
             assert!(remote_dns.get("detour").is_none());
+        }
+    }
+
+    #[test]
+    fn drops_nested_groups_without_outbounds_and_keeps_unique_tags() {
+        let profile = "[Proxy]\nGroup = socks5, node.example, 1080\n\
+            [Proxy Group]\nFirst = select, Second\nSecond = select, Third\nThird = select, REJECT\n\
+            Group = select, DIRECT\nSupported = select, Group, First\n\
+            [Rule]\nFINAL,Supported\n";
+        let plan = compile_to_singbox(&parse_surge_conf(profile), &CompileOptions::default());
+        let outbounds = plan.config_json["outbounds"].as_array().unwrap();
+        assert_eq!(
+            outbounds
+                .iter()
+                .filter(|outbound| outbound["tag"] == "Group")
+                .count(),
+            1
+        );
+        assert_eq!(
+            outbounds
+                .iter()
+                .find(|outbound| outbound["tag"] == "Group")
+                .unwrap()["type"],
+            "selector"
+        );
+        assert!(!outbounds.iter().any(|outbound| matches!(
+            outbound["tag"].as_str(),
+            Some("First" | "Second" | "Third")
+        )));
+        let supported = outbounds
+            .iter()
+            .find(|outbound| outbound["tag"] == "Supported")
+            .unwrap();
+        assert_eq!(supported["outbounds"], serde_json::json!(["Group"]));
+    }
+
+    #[test]
+    fn compiles_direct_members_and_selections_case_insensitively() {
+        let config = parse_surge_conf(
+            "[Proxy]\nNode = socks5, node.example, 1080\n\
+             [Proxy Group]\nGroup = select, Node, direct, DiReCt\n\
+             [Rule]\nFINAL,Group",
+        );
+        let plan = compile_to_singbox(
+            &config,
+            &CompileOptions {
+                selected_policies: BTreeMap::from([
+                    ("Group".into(), "DiReCt".into()),
+                    ("GLOBAL".into(), "direct".into()),
+                ]),
+                ..Default::default()
+            },
+        );
+        let outbounds = plan.config_json["outbounds"].as_array().unwrap();
+        let group = outbounds
+            .iter()
+            .find(|outbound| outbound["tag"] == "Group")
+            .unwrap();
+        let global = outbounds
+            .iter()
+            .find(|outbound| outbound["tag"] == "GLOBAL")
+            .unwrap();
+        assert_eq!(group["outbounds"], serde_json::json!(["Node", "DIRECT"]));
+        assert_eq!(group["default"], "DIRECT");
+        assert_eq!(global["default"], "DIRECT");
+    }
+
+    #[test]
+    fn redacts_uncached_remote_rule_diagnostics() {
+        let profile = "[Rule]\nRULE-SET,https://alice:secret@example.com/T9br2zJCQ85q4hJZhz3f3/remote.list?token=subscription-secret,DIRECT\n\
+             DOMAIN-SET,https://example.com/sub/minitok/remote.list,DIRECT\n\
+             DOMAIN-SET,https://example.com/%41pi/shortkey,DIRECT";
+        let plan = compile_to_singbox(&parse_surge_conf(profile), &CompileOptions::default());
+        let warning = plan.warnings.join("\n");
+        assert!(warning.contains("example.com/•••/remote.list"));
+        assert!(warning.contains("example.com/sub/•••/remote.list"));
+        for secret in [
+            "alice",
+            "secret",
+            "T9br2zJCQ85q4hJZhz3f3",
+            "minitok",
+            "shortkey",
+        ] {
+            assert!(!warning.contains(secret));
         }
     }
 

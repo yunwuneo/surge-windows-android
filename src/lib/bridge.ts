@@ -1,17 +1,52 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
+  CaExportPayload,
+  ExternalResourceKind,
+  ExternalResourceRefreshResult,
+  ExternalResourceRefreshTrigger,
+  ExternalResourcesSnapshot,
+  HttpHeaderPhase,
   KernelStatus,
+  MitmCaInfo,
+  MitmRuntimeStatus,
   OutboundMode,
+  PersistentStoreEntrySummary,
   ProfileSummary,
+  RawHeaderEntry,
   RuleEvalInput,
   RuleTraceResult,
+  RuntimeEvent,
   RuntimeStatus,
+  ScriptLogsSnapshot,
   TelemetrySnapshot,
 } from "../types/surge";
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
+
+export const EMPTY_MITM_STATUS: MitmRuntimeStatus = {
+  enabled: false,
+  active: false,
+  listenPort: null,
+  reinjectPort: null,
+  ca: {
+    exists: false,
+    commonName: null,
+    sha256Fingerprint: null,
+    notBefore: null,
+    notAfter: null,
+    remainingDays: null,
+    keyAlgorithm: "ECDSA P-256",
+    certPemPath: "",
+    trustStatus: "missing",
+    trustStoreLocation: null,
+  },
+};
+
+export const EMPTY_SCRIPT_LOGS: ScriptLogsSnapshot = { revision: 0, entries: [], errorCount: 0 };
+let browserLogsRevision = 0;
 
 // Lightweight browser-only fallback so `pnpm dev` works in Chrome too if opened directly
 const browserMockStatus: RuntimeStatus = {
@@ -28,12 +63,140 @@ const browserMockStatus: RuntimeStatus = {
   kernel: { installed: false, binaryPath: null, version: null, geoipSrsInstalled: false },
   lastError: null,
   selectedPolicies: { Proxy: "DIRECT", AdGuard: "REJECT" },
+  profileRevision: 0,
+  externalResourcesRevision: 0,
+  mitm: EMPTY_MITM_STATUS,
 };
+
+export const EMPTY_EXTERNAL_RESOURCES: ExternalResourcesSnapshot = {
+  revision: 0,
+  syncing: false,
+  items: [],
+  summary: {
+    total: 0,
+    policyPathCount: 0,
+    rulesetCount: 0,
+    scriptCount: 0,
+    updatedCount: 0,
+    notModifiedCount: 0,
+    fallbackCount: 0,
+    errorCount: 0,
+    uncachedCount: 0,
+    syncingCount: 0,
+    lastSyncAt: null,
+  },
+};
+
+function emptyRefreshResult(trigger: ExternalResourceRefreshTrigger): ExternalResourceRefreshResult {
+  return {
+    trigger,
+    profileRevision: 0,
+    checkedCount: 0,
+    updatedCount: 0,
+    notModifiedCount: 0,
+    fallbackCount: 0,
+    errorCount: 0,
+    reloaded: false,
+    reloadError: null,
+    snapshot: EMPTY_EXTERNAL_RESOURCES,
+  };
+}
 
 export const surgeBridge = {
   async getRuntimeStatus(): Promise<RuntimeStatus> {
-    if (!isTauriRuntime()) return browserMockStatus;
+    if (!isTauriRuntime()) return { ...browserMockStatus };
     return invoke<RuntimeStatus>("get_runtime_status");
+  },
+
+  async setMitmEnabled(enabled: boolean): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) {
+      browserMockStatus.mitm = { ...browserMockStatus.mitm, enabled };
+      return { ...browserMockStatus };
+    }
+    return invoke<RuntimeStatus>("set_mitm_enabled", { enabled });
+  },
+
+  async getMitmCaStatus(): Promise<MitmCaInfo> {
+    if (!isTauriRuntime()) return browserMockStatus.mitm.ca;
+    return invoke<MitmCaInfo>("get_mitm_ca_status");
+  },
+
+  async generateMitmCa(forceReset?: boolean): Promise<MitmCaInfo> {
+    if (!isTauriRuntime()) return browserMockStatus.mitm.ca;
+    return invoke<MitmCaInfo>("generate_mitm_ca", { forceReset });
+  },
+
+  async installMitmCaTrust(): Promise<MitmCaInfo> {
+    if (!isTauriRuntime()) return browserMockStatus.mitm.ca;
+    return invoke<MitmCaInfo>("install_mitm_ca_trust");
+  },
+
+  async uninstallMitmCaTrust(): Promise<MitmCaInfo> {
+    if (!isTauriRuntime()) return browserMockStatus.mitm.ca;
+    return invoke<MitmCaInfo>("uninstall_mitm_ca_trust");
+  },
+
+  async exportMitmCaPem(destinationPath?: string): Promise<CaExportPayload> {
+    if (!isTauriRuntime()) return { path: "" };
+    return invoke<CaExportPayload>("export_mitm_ca_pem", { destinationPath });
+  },
+
+  async getScriptLogs(scriptName?: string): Promise<ScriptLogsSnapshot> {
+    if (!isTauriRuntime()) return { ...EMPTY_SCRIPT_LOGS, revision: browserLogsRevision };
+    return invoke<ScriptLogsSnapshot>("get_script_logs", { scriptName });
+  },
+
+  async clearScriptLogs(): Promise<void> {
+    if (!isTauriRuntime()) {
+      browserLogsRevision += 1;
+      return;
+    }
+    await invoke<null>("clear_script_logs");
+  },
+
+  async listPersistentStoreEntries(): Promise<PersistentStoreEntrySummary[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<PersistentStoreEntrySummary[]>("list_persistent_store_entries");
+  },
+
+  async deletePersistentStoreKey(key: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>("delete_persistent_store_key", { key });
+  },
+
+  async clearPersistentStore(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<null>("clear_persistent_store");
+  },
+
+  async revealRequestHeader(requestId: string, phase: HttpHeaderPhase, headerIndex: number): Promise<RawHeaderEntry | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<RawHeaderEntry | null>("reveal_request_header", { requestId, phase, headerIndex });
+  },
+
+  async getExternalResourcesStatus(): Promise<ExternalResourcesSnapshot> {
+    if (!isTauriRuntime()) return EMPTY_EXTERNAL_RESOURCES;
+    return invoke<ExternalResourcesSnapshot>("get_external_resources_status");
+  },
+
+  async refreshAllExternalResources(force?: boolean): Promise<ExternalResourceRefreshResult> {
+    if (!isTauriRuntime()) return emptyRefreshResult("manual-all");
+    return invoke<ExternalResourceRefreshResult>("refresh_all_external_resources", { force });
+  },
+
+  async refreshExternalResourcesByKind(kinds: ExternalResourceKind[], force?: boolean): Promise<ExternalResourceRefreshResult> {
+    if (!isTauriRuntime()) return emptyRefreshResult("manual-kind");
+    return invoke<ExternalResourceRefreshResult>("refresh_external_resources_by_kind", { kinds, force });
+  },
+
+  async refreshExternalResource(resourceId: string, force?: boolean): Promise<ExternalResourceRefreshResult> {
+    if (!isTauriRuntime()) return emptyRefreshResult("manual-single");
+    return invoke<ExternalResourceRefreshResult>("refresh_external_resource", { resourceId, force });
+  },
+
+  async subscribeRuntimeEvents(handler: (event: RuntimeEvent) => void): Promise<() => void> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<RuntimeEvent>("surge://runtime-event", ({ payload }) => handler(payload));
   },
 
   async getTelemetrySnapshot(): Promise<TelemetrySnapshot> {

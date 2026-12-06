@@ -1,9 +1,16 @@
 pub mod ast;
+pub mod mitm;
 pub mod parser;
 pub mod rule_engine;
 
 pub use ast::*;
-pub use parser::{parse_sgmodule_meta, parse_surge_conf, split_surge_csv};
+pub use mitm::{
+    expand_surge_captures, MitmHostAtom, MitmHostRule, MitmHostnameMatcher, MitmPortSpec,
+};
+pub use parser::{
+    parse_proxy_list_text, parse_sgmodule_meta, parse_surge_conf, parse_surge_conf_raw,
+    redact_mitm_ca_values, resolve_surge_config, restore_mitm_ca_values, split_surge_csv,
+};
 pub use rule_engine::{
     evaluate_rules, evaluate_rules_with_rulesets, normalize_eval_target, resolve_policy_chain,
     CachedRuleSet, RuleEvalInput, RuleTraceResult,
@@ -84,6 +91,255 @@ hostname = %APPEND% {{{extra_host}}}
             cfg.mitm.hostnames,
             vec!["*.example.com".to_string(), "*.googlevideo.com".to_string()]
         );
+    }
+
+    #[test]
+    fn parses_remote_options_and_keeps_modules_raw_until_resolution() {
+        let mut raw = parse_surge_conf_raw(
+            "\u{feff}[Proxy Group]\nMain = select, include-all-proxies=1, hidden=true, no-alert=1, update-interval=0\n\
+             [Rule]\nRULE-SET,https://example.com/a.list,Main,no-resolve,UPDATE-INTERVAL=\"90\"\n\
+             DOMAIN-SET,https://example.com/b.list,Main,update-interval=0\nFINAL,Main\n",
+        );
+        assert!(raw.proxy_groups[0].proxies.is_empty());
+        assert!(raw.proxy_groups[0].include_all_proxies);
+        assert!(raw.proxy_groups[0].hidden);
+        assert!(raw.proxy_groups[0].no_alert);
+        assert_eq!(raw.proxy_groups[0].update_interval_secs, None);
+        assert!(raw.rules[0].no_resolve);
+        assert_eq!(
+            raw.rules[0].options,
+            ["no-resolve", "UPDATE-INTERVAL=\"90\""]
+        );
+        assert_eq!(raw.rules[0].update_interval_secs, Some(90));
+        assert_eq!(raw.rules[1].update_interval_secs, None);
+        assert_eq!(raw.diagnostics.len(), 2);
+        assert!(raw
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity == DiagnosticSeverity::Warning));
+        raw.apply_sgmodule_raw(
+            "\u{feff}#!name=Imported\n[Proxy]\nNode = socks5, example.org, 1080\n",
+            &BTreeMap::new(),
+        );
+        assert_eq!(raw.applied_modules[0].name, "Imported");
+        assert!(raw.proxy_groups[0].proxies.is_empty());
+        let resolved = resolve_surge_config(&raw, &BTreeMap::new());
+        assert_eq!(resolved.proxy_groups[0].proxies, ["Node"]);
+
+        let mut older = serde_json::to_value(&raw).unwrap();
+        let group = older["proxyGroups"][0].as_object_mut().unwrap();
+        for field in [
+            "includeAllProxies",
+            "hidden",
+            "noAlert",
+            "updateIntervalSecs",
+        ] {
+            group.remove(field);
+        }
+        older["rules"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("updateIntervalSecs");
+        let older: SurgeConfig = serde_json::from_value(older).unwrap();
+        assert!(!older.proxy_groups[0].include_all_proxies);
+        assert_eq!(older.rules[0].update_interval_secs, None);
+    }
+
+    #[test]
+    fn resolves_dynamic_members_by_original_name_and_does_not_import_fallbacks() {
+        let first = "https://example.com/first?token=secret";
+        let later = "https://example.com/later";
+        let raw = parse_surge_conf_raw(&format!(
+            "[Proxy]\nNode = direct\nNode [First] = direct\n[Proxy Group]\n\
+             First = select, Explicit, Explicit, policy-path={first}, policy-regex-filter=^Node$\n\
+             Shared = select, policy-path={first}, policy-regex-filter=^Node$\n\
+             Parent = select, include-other-group=Shared, policy-regex-filter=^Node$\n\
+             Later = select, policy-path={later}, include-all-proxies=true\n\
+             Invalid = select, Explicit, policy-path={later}, policy-regex-filter=[\n\
+             NoSource = select, policy-regex-filter=Node\n\
+             LocalPath = select, policy-path=/private/path\n\
+             CycleA = select, Explicit, include-other-group=CycleB\n\
+             CycleB = select, include-other-group=CycleA\n\
+             Missing = select, include-other-group=Unknown\n"
+        ));
+        let external = BTreeMap::from([
+            (first.to_string(), parse_proxy_list_text("Node = socks5, first.example, 1080\nNode = socks5, ignored.example, 1080\nGLOBAL = direct\nShared = direct", "first").proxies),
+            (later.to_string(), parse_proxy_list_text("Node = socks5, later.example, 1080", "later").proxies),
+        ]);
+        let result = resolve_surge_config(&raw, &external);
+        let members = |name| {
+            result
+                .proxy_groups
+                .iter()
+                .find(|group| group.name == name)
+                .unwrap()
+                .proxies
+                .as_slice()
+        };
+        assert_eq!(members("First"), ["Explicit", "Node [First] #2"]);
+        assert_eq!(members("Shared"), ["Node [First] #2"]);
+        assert_eq!(members("Parent"), ["Node [First] #2"]);
+        assert_eq!(members("Later"), ["Node [Later]", "Node", "Node [First]"]);
+        assert_eq!(members("Invalid"), ["Explicit"]);
+        assert_eq!(members("NoSource"), ["DIRECT"]);
+        assert_eq!(members("LocalPath"), ["DIRECT"]);
+        assert_eq!(members("CycleA"), ["Explicit"]);
+        assert_eq!(members("CycleB"), ["DIRECT"]);
+        assert_eq!(members("Missing"), ["DIRECT"]);
+        assert_eq!(result.proxies.len(), 5);
+        assert_eq!(result.proxies[2].server, "first.example");
+        assert_eq!(result.proxies[3].name, "Shared [First]");
+        let diagnostics = serde_json::to_string(&result.diagnostics).unwrap();
+        for warning in [
+            "重名",
+            "保留名称",
+            "别名",
+            "循环",
+            "不存在",
+            "HTTP(S)",
+            "无效",
+            "未配置动态",
+        ] {
+            assert!(diagnostics.contains(warning), "{warning}");
+        }
+        assert!(!diagnostics.contains("secret"));
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            serde_json::to_value(resolve_surge_config(&result, &external)).unwrap()
+        );
+    }
+
+    #[test]
+    fn reresolves_external_members_without_retaining_old_members_or_fallbacks() {
+        let url = "https://example.com/nodes";
+        let raw = parse_surge_conf_raw(&format!(
+            "[Proxy Group]\nOuter = select, include-other-group=Middle\n\
+             Middle = select, include-other-group=Inner\n\
+             Inner = select, policy-path={url}"
+        ));
+        let mut resolved = raw.clone();
+        for (body, names, member) in [
+            ("", vec![], "DIRECT"),
+            ("A = socks5, a.example, 1080", vec!["A"], "A"),
+            ("B = socks5, b.example, 1080", vec!["B"], "B"),
+            ("", vec![], "DIRECT"),
+        ] {
+            let nodes = parse_proxy_list_text(body, "subscription").proxies;
+            let sources = BTreeMap::from([(url.to_owned(), nodes)]);
+            resolved = resolve_surge_config(&resolved, &sources);
+            assert_eq!(
+                resolved
+                    .proxies
+                    .iter()
+                    .map(|node| node.name.as_str())
+                    .collect::<Vec<_>>(),
+                names
+            );
+            assert!(resolved
+                .proxy_groups
+                .iter()
+                .all(|group| group.proxies == [member]));
+            assert_eq!(
+                serde_json::to_value(&resolved).unwrap(),
+                serde_json::to_value(resolve_surge_config(&raw, &sources)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn parses_plain_proxy_lists_with_bom_and_inline_comments() {
+        let result = parse_proxy_list_text(
+            concat!(
+                "\u{feff}// heading\r\n",
+                r#"Edge = trojan, edge.example, 443, password="a\" # inside" # outside"#,
+                "\r\n",
+                "Office = socks5, office.example, 1080 ; comment\r\n",
+                "Home = direct // comment\r\n"
+            ),
+            "subscription",
+        );
+        assert!(result.diagnostics.is_empty());
+        assert_eq!(result.proxies[0].params["password"], r#"a\" # inside"#);
+        assert_eq!(result.proxies[1].port, 1080);
+        assert_eq!(result.proxies[2].protocol, ProxyProtocol::Direct);
+    }
+
+    #[test]
+    fn proxy_list_rejects_foreign_formats_and_redacts_invalid_lines() {
+        for (body, expected) in [
+            (
+                "<!DOCTYPE html>\n<html>\nFake = socks5, example.org, 1080",
+                "HTML",
+            ),
+            ("Fake = direct\n<?xml version=\"1.0\"?>", "XML"),
+            ("<catalog>\nFake = direct", "XML"),
+            ("[{\"Simulated\":\"socks5, example.org, 1080\"}]", "JSON"),
+            ("{}\nFake = direct", "JSON"),
+            ("---\nproxies:\nFake = direct", "Clash YAML"),
+            ("\"proxies\": |\n  Fake = direct", "Clash YAML"),
+            ("payload: |\n  Fake = direct", "Clash YAML"),
+            ("dG9rZW4=\n", "Base64"),
+        ] {
+            let result = parse_proxy_list_text(body, "subscription");
+            assert!(result.proxies.is_empty());
+            assert_eq!(result.diagnostics[0].severity, DiagnosticSeverity::Error);
+            assert!(result.diagnostics[0].message.contains(expected));
+        }
+        let result = parse_proxy_list_text(
+            "\u{feff}[General]\nFake = direct\n[Proxy]\n\
+             Valid = socks5, example.org, 1080, password=node-credential\n\
+             Legacy = ssh, example.org, 22, password=private-credential\n\
+             Garbage = unknown, example.org, 1080, uuid=private-uuid\n\
+             Empty = trojan, , 443, password=private-password\n\
+             = ss, example.org, 1\nZero = http, example.org, 0\n\
+             source-secret-without-equals\n[Rule]\nOther = direct\n",
+            "subscription",
+        );
+        assert_eq!(
+            result
+                .proxies
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Valid", "Legacy"]
+        );
+        assert!(matches!(
+            result.proxies[1].protocol,
+            ProxyProtocol::Unsupported(_)
+        ));
+        let diagnostics = serde_json::to_string(&result.diagnostics).unwrap();
+        for secret in [
+            "private-credential",
+            "private-uuid",
+            "private-password",
+            "source-secret",
+        ] {
+            assert!(!diagnostics.contains(secret));
+        }
+    }
+
+    #[test]
+    fn malformed_profile_diagnostics_omit_original_lines() {
+        let config = parse_surge_conf_raw(
+            "[Proxy]\nproxy-private\n[Proxy Group]\ngroup-private\n[Rule]\nrule-private\nRULE-SET,https://example.com/rules?token=subscription-private",
+        );
+        assert_eq!(
+            config
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.line_number)
+                .collect::<Vec<_>>(),
+            [2, 4, 6, 7]
+        );
+        let diagnostics = serde_json::to_string(&config.diagnostics).unwrap();
+        for secret in [
+            "proxy-private",
+            "group-private",
+            "rule-private",
+            "subscription-private",
+        ] {
+            assert!(!diagnostics.contains(secret));
+        }
     }
 
     #[test]
