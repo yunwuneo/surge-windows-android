@@ -1,0 +1,303 @@
+name: Windows and Android builds
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+      - ci/github-release-build
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  metadata:
+    name: Check build version
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the four version declarations and the release tag
+        id: version
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          def read(path):
+              return Path(path).read_text(encoding="utf-8")
+
+          android = re.search(r'^\s*versionName\s*=\s*"([^"]+)"\s*$', read("android/app/build.gradle.kts"), re.M)
+          versions = {
+              "package.json": json.loads(read("package.json"))["version"],
+              "src-tauri/tauri.conf.json": json.loads(read("src-tauri/tauri.conf.json"))["version"],
+              "Cargo.toml": tomllib.loads(read("Cargo.toml"))["workspace"]["package"]["version"],
+              "android/app/build.gradle.kts": android[1] if android else None,
+          }
+          version = versions["package.json"]
+          if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version) or any(
+              declared != version for declared in versions.values()
+          ):
+              raise SystemExit(f"Expected the same X.Y.Z version in all four files: {versions}")
+
+          if os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_TYPE"] == "tag":
+              if os.environ["GITHUB_REF_NAME"] != f"v{version}":
+                  raise SystemExit(f"Release tag must be v{version}")
+
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\ncommit={commit}\n")
+          PY
+
+  windows:
+    name: Build Windows x64 installers (unsigned)
+    needs: metadata
+    runs-on: windows-2022
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      BUILD_VERSION: ${{ needs.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: '12.26.0'
+      - name: Build NSIS and MSI with Tauri
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm install failed.' }
+          pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis,msi
+          if ($LASTEXITCODE -ne 0) { throw 'Tauri failed to build the Windows installers.' }
+
+          $product = (Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).productName
+          $name = "${product}_$($env:BUILD_VERSION)_x64"
+          $bundle = 'target/x86_64-pc-windows-msvc/release/bundle'
+          $stage = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'surge-windows-installers')
+          $installers = @{
+            "$bundle/nsis/$name-setup.exe" = "surge-$env:BUILD_VERSION-windows-x64-setup.exe"
+            "$bundle/msi/${name}_en-US.msi" = "surge-$env:BUILD_VERSION-windows-x64.msi"
+          }
+          foreach ($source in $installers.Keys) {
+            $installer = Get-Item -LiteralPath $source
+            if ($installer.PSIsContainer -or $installer.Length -eq 0) { throw "Invalid installer: $source" }
+            Copy-Item -LiteralPath $source -Destination (Join-Path $stage.FullName $installers[$source])
+          }
+      - name: Upload unsigned installers
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-unsigned
+          path: ${{ runner.temp }}/surge-windows-installers/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+          overwrite: true
+
+  android:
+    name: Build Android universal APK
+    needs: metadata
+    runs-on: windows-2022
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      signing: ${{ steps.package.outputs.signing }}
+    env:
+      BUILD_VERSION: ${{ needs.metadata.outputs.version }}
+      ANDROID_BUILD_TOOLS: '35.0.0'
+      ANDROID_NDK_VERSION: '28.2.13676358'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.24.13'
+          cache: false
+      - name: Set up Android SDK, NDK, LLVM and Rust targets
+        shell: pwsh
+        run: |
+          # The hosted image includes SDK licenses and x64 LLVM, but uses a different default NDK.
+          $sdkManager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
+          & $sdkManager "--sdk_root=$env:ANDROID_HOME" --install 'platforms;android-35' "build-tools;$env:ANDROID_BUILD_TOOLS" "ndk;$env:ANDROID_NDK_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'Installing Android SDK packages failed.' }
+
+          $ndk = Join-Path $env:ANDROID_HOME "ndk/$env:ANDROID_NDK_VERSION"
+          $ndkBin = Join-Path $ndk 'toolchains/llvm/prebuilt/windows-x86_64/bin'
+          $hostClang = Join-Path $env:ProgramFiles 'LLVM/bin'
+          if (!(Test-Path -LiteralPath (Join-Path $hostClang 'libclang.dll') -PathType Leaf)) {
+            throw "The hosted LLVM installation is missing libclang.dll: $hostClang"
+          }
+          if (!(Test-Path -LiteralPath (Join-Path $ndkBin 'llvm-readelf.exe') -PathType Leaf)) {
+            throw "The Android NDK installation is incomplete: $ndk"
+          }
+          "ANDROID_NDK_HOME=$ndk", "ANDROID_NDK_ROOT=$ndk", "LIBCLANG_PATH=$hostClang" >> $env:GITHUB_ENV
+
+          rustup target add aarch64-linux-android x86_64-linux-android
+          if ($LASTEXITCODE -ne 0) { throw 'Installing Rust Android targets failed.' }
+          cargo install --locked cargo-ndk --version 4.1.2
+          if ($LASTEXITCODE -ne 0) { throw 'Installing cargo-ndk failed.' }
+      - name: Build libbox and align the universal APK
+        shell: pwsh
+        run: |
+          ./scripts/android/Build-Libbox.ps1 -NdkPath $env:ANDROID_NDK_HOME
+          ./scripts/android/Build-Android.ps1 -Release -NdkPath $env:ANDROID_NDK_HOME
+
+          $zipalign = Join-Path $env:ANDROID_HOME "build-tools/$env:ANDROID_BUILD_TOOLS/zipalign.exe"
+          $apk = 'android/app/build/outputs/apk/release/app-release-unsigned.apk'
+          $aligned = Join-Path $env:RUNNER_TEMP "surge-$env:BUILD_VERSION-android-universal-unsigned.apk"
+          & $zipalign -f -P 16 4 $apk $aligned
+          if ($LASTEXITCODE -ne 0) { throw 'Aligning the universal APK failed.' }
+          & $zipalign -c -P 16 4 $aligned
+          if ($LASTEXITCODE -ne 0) { throw 'The universal APK ZIP alignment check failed.' }
+      - name: Sign and verify the universal APK
+        id: sign
+        # Pull requests never receive signing credentials.
+        if: >-
+          (github.event_name == 'push' && github.ref_type == 'tag') ||
+          ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+          (github.event_name == 'push' && github.ref == 'refs/heads/ci/github-release-build')
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+        shell: pwsh
+        run: |
+          if (!$env:ANDROID_RELEASE_KEYSTORE_BASE64 -or !$env:ANDROID_RELEASE_KEYSTORE_PASSWORD) {
+            if ($env:GITHUB_EVENT_NAME -eq 'push' -and ($env:GITHUB_REF_TYPE -eq 'tag' -or $env:GITHUB_REF -eq 'refs/heads/ci/github-release-build')) {
+              throw 'A release tag or signing test requires both Android signing secrets.'
+            }
+            Write-Host 'Android signing secrets are unavailable. The APK will be uploaded unsigned.'
+            return
+          }
+
+          $tools = Join-Path $env:ANDROID_HOME "build-tools/$env:ANDROID_BUILD_TOOLS"
+          $apksigner = Join-Path $tools 'apksigner.bat'
+          $zipalign = Join-Path $tools 'zipalign.exe'
+          $aligned = Join-Path $env:RUNNER_TEMP "surge-$env:BUILD_VERSION-android-universal-unsigned.apk"
+          $signed = Join-Path $env:RUNNER_TEMP "surge-$env:BUILD_VERSION-android-universal.apk"
+          $keystore = Join-Path $env:RUNNER_TEMP "surge-android-$([guid]::NewGuid()).p12"
+          try {
+            try {
+              $keystoreBytes = [Convert]::FromBase64String($env:ANDROID_RELEASE_KEYSTORE_BASE64)
+            } catch {
+              throw 'ANDROID_RELEASE_KEYSTORE_BASE64 is not valid base64.'
+            }
+            [IO.File]::WriteAllBytes($keystore, $keystoreBytes)
+            Remove-Item Env:ANDROID_RELEASE_KEYSTORE_BASE64
+            & $apksigner sign --ks $keystore --ks-type PKCS12 --ks-key-alias surge-android-release `
+              --ks-pass env:ANDROID_RELEASE_KEYSTORE_PASSWORD --v4-signing-enabled false --out $signed $aligned
+            if ($LASTEXITCODE -ne 0) { throw 'Android APK signing failed.' }
+          } finally {
+            if (Test-Path -LiteralPath $keystore) { Remove-Item -LiteralPath $keystore -Force }
+            Remove-Item Env:ANDROID_RELEASE_KEYSTORE_PASSWORD
+          }
+
+          & $apksigner verify --verbose $signed
+          if ($LASTEXITCODE -ne 0) { throw 'Android APK signature verification failed.' }
+          & $zipalign -c -P 16 4 $signed
+          if ($LASTEXITCODE -ne 0) { throw 'The signed APK ZIP alignment check failed.' }
+          'signed=true' >> $env:GITHUB_OUTPUT
+      - name: Select the APK for upload
+        id: package
+        env:
+          SIGNED: ${{ steps.sign.outputs.signed }}
+        shell: pwsh
+        run: |
+          $suffix = if ($env:SIGNED -eq 'true') { '' } else { '-unsigned' }
+          $signing = if ($env:SIGNED -eq 'true') { 'signed' } else { 'unsigned' }
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'tag' -and $signing -ne 'signed') {
+            throw 'A release tag requires a verified signed APK.'
+          }
+          $apk = Get-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "surge-$env:BUILD_VERSION-android-universal$suffix.apk")
+          if ($apk.PSIsContainer -or $apk.Length -eq 0) { throw 'The Android APK is missing or empty.' }
+          "path=$($apk.FullName)", "signing=$signing" >> $env:GITHUB_OUTPUT
+          "Android APK: **$signing**" >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload Android APK
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-universal-${{ steps.package.outputs.signing }}
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+          overwrite: true
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [metadata, windows, android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: github-release-${{ github.ref }}
+    steps:
+      - name: Download Windows and Android build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.windows.outputs.artifact-id }},${{ needs.android.outputs.artifact-id }}
+          path: release-assets
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Validate release assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_VERSION: ${{ needs.metadata.outputs.version }}
+          BUILD_COMMIT: ${{ needs.metadata.outputs.commit }}
+          ANDROID_SIGNING: ${{ needs.android.outputs.signing }}
+        shell: bash
+        run: |
+          tag="v$BUILD_VERSION"
+          if [[ "$GITHUB_REF" != "refs/tags/$tag" || "$ANDROID_SIGNING" != signed ]]; then
+            echo 'The release requires a matching version tag and a verified signed APK.' >&2
+            exit 1
+          fi
+
+          assets=(
+            "release-assets/surge-$BUILD_VERSION-windows-x64-setup.exe"
+            "release-assets/surge-$BUILD_VERSION-windows-x64.msi"
+            "release-assets/surge-$BUILD_VERSION-android-universal.apk"
+          )
+          shopt -s nullglob dotglob
+          downloaded=(release-assets/*)
+          if [[ ${#downloaded[@]} -ne ${#assets[@]} ]]; then
+            echo 'The release must contain exactly three assets.' >&2
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            if [[ ! -f "$asset" || ! -s "$asset" ]]; then
+              echo "Missing or empty release asset: $asset" >&2
+              exit 1
+            fi
+          done
+
+          tag_commit=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)
+          if [[ "$tag_commit" != "$BUILD_COMMIT" ]]; then
+            echo "Release tag $tag does not point to the built commit." >&2
+            exit 1
+          fi
+          gh release create "$tag" "${assets[@]}" --verify-tag --generate-notes
