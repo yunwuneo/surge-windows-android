@@ -1,5 +1,25 @@
 import { useId } from "react";
 
+/** Monotone cubic Hermite interpolation, with control points bounded by each segment. */
+export function monotonePath(points: Array<{ x: number; y: number }>): string {
+  if (!points.length) return "";
+  const slopes = points.slice(1).map((point, i) => (point.y - points[i].y) / (point.x - points[i].x));
+  const tangent = (i: number) => {
+    if (i === 0) return slopes[0];
+    if (i === slopes.length) return slopes[i - 1];
+    const [left, right] = [slopes[i - 1], slopes[i]];
+    return left * right > 0 ? 2 * left * right / (left + right) : 0;
+  };
+  let path = `M ${points[0].x},${points[0].y}`;
+  points.slice(1).forEach((end, i) => {
+    const start = points[i];
+    const dx = (end.x - start.x) / 3;
+    const clamp = (y: number) => Math.max(Math.min(start.y, end.y), Math.min(Math.max(start.y, end.y), y));
+    path += ` C ${start.x + dx},${clamp(start.y + tangent(i) * dx)} ${end.x - dx},${clamp(end.y - tangent(i + 1) * dx)} ${end.x},${end.y}`;
+  });
+  return path;
+}
+
 interface SparklineProps {
   values: number[];
   /** CSS colour, e.g. "var(--download)". */
@@ -18,15 +38,12 @@ export function Sparkline({ values, color, className }: SparklineProps) {
   const gid = useId();
   const max = Math.max(MIN_SCALE, ...values);
   const idle = values.every((v) => v <= 0);
-  const n = Math.max(2, values.length);
-
-  const coords = values.map((v, i) => {
-    const x = (i / (n - 1)) * W;
-    const y = H - PAD - Math.min(1, v / max) * (H - PAD * 2);
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  });
-  const line = coords.length ? `M ${coords.join(" L ")}` : "";
-  const area = line ? `${line} L ${W},${H} L 0,${H} Z` : "";
+  const coords = values.map((v, i) => ({
+    x: values.length < 2 ? W : i / (values.length - 1) * W,
+    y: H - PAD - Math.max(0, Math.min(1, v / max)) * (H - PAD * 2),
+  }));
+  const line = monotonePath(coords);
+  const area = line ? `${line} L ${W},${H - PAD} L ${coords[0].x},${H - PAD} Z` : "";
 
   return (
     <svg

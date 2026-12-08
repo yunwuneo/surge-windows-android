@@ -1,6 +1,8 @@
+use crate::{CapturedBodyData, MAX_CAPTURED_BODY_BYTES};
 use bytes::{Bytes, BytesMut};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
+use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
     io::{self, Read},
@@ -177,18 +179,58 @@ fn over_limit() -> io::Error {
     )
 }
 
+#[derive(Default)]
+pub(super) struct BodyCapture {
+    bytes: Vec<u8>,
+    complete: bool,
+}
+
+impl BodyCapture {
+    fn extend(&mut self, data: &[u8]) {
+        let length = data.len().min(MAX_CAPTURED_BODY_BYTES - self.bytes.len());
+        let needed = self.bytes.len() + length;
+        if needed > self.bytes.capacity() {
+            let capacity = needed
+                .max(self.bytes.capacity() * 2)
+                .min(MAX_CAPTURED_BODY_BYTES);
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(&data[..length]);
+    }
+
+    pub(super) fn take(
+        &mut self,
+        total_bytes: u64,
+        content_type: &Option<String>,
+        content_encoding: &Option<String>,
+    ) -> Option<CapturedBodyData> {
+        let bytes = std::mem::take(&mut self.bytes);
+        (!bytes.is_empty()).then(|| CapturedBodyData {
+            truncated: !self.complete || total_bytes > bytes.len() as u64,
+            bytes,
+            total_bytes,
+            content_type: content_type.clone(),
+            content_encoding: content_encoding.clone(),
+        })
+    }
+}
+
+pub(super) type Capture = Arc<Mutex<BodyCapture>>;
+
 pub(super) fn track_body(
     body: ProxyBody,
     bytes: Arc<AtomicU64>,
+    capture: Option<Capture>,
     on_complete: Option<Box<dyn FnOnce() + Send>>,
 ) -> ProxyBody {
     let mut tracked = TrackedBody {
         body,
         bytes,
+        capture,
         on_complete,
     };
     if tracked.body.is_end_stream() {
-        tracked.complete();
+        tracked.complete(true);
     }
     tracked.boxed_unsync()
 }
@@ -196,11 +238,15 @@ pub(super) fn track_body(
 struct TrackedBody {
     body: ProxyBody,
     bytes: Arc<AtomicU64>,
+    capture: Option<Capture>,
     on_complete: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl TrackedBody {
-    fn complete(&mut self) {
+    fn complete(&mut self, eof: bool) {
+        if let Some(capture) = self.capture.take() {
+            capture.lock().complete = eof;
+        }
         if let Some(complete) = self.on_complete.take() {
             complete();
         }
@@ -209,7 +255,7 @@ impl TrackedBody {
 
 impl Drop for TrackedBody {
     fn drop(&mut self) {
-        self.complete();
+        self.complete(false);
     }
 }
 
@@ -224,11 +270,14 @@ impl Body for TrackedBody {
         let frame = ready!(Pin::new(&mut self.body).poll_frame(cx));
         if let Some(Ok(frame)) = &frame {
             if let Some(bytes) = frame.data_ref() {
+                if let Some(capture) = &self.capture {
+                    capture.lock().extend(bytes);
+                }
                 self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             }
         }
         if !matches!(frame, Some(Ok(_))) || self.body.is_end_stream() {
-            self.complete();
+            self.complete(!matches!(frame, Some(Err(_))));
         }
         Poll::Ready(frame)
     }

@@ -1,7 +1,14 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  AppliedModuleRecord,
+  AppUpdateCheckResult,
+  AppUpdateDownloadProgress,
   CaExportPayload,
+  CapturedBodyPayload,
+  DesktopPreferences,
+  DownloadedUpdateInfo,
   ExternalResourceKind,
   ExternalResourceRefreshResult,
   ExternalResourceRefreshTrigger,
@@ -22,9 +29,24 @@ import type {
   TelemetrySnapshot,
 } from "../types/surge";
 
-function isTauriRuntime(): boolean {
+export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
+
+export const UPDATE_PORTAL_URL = "https://updates.neo7.cn/";
+const PREVIEW_UPDATE_ERROR = "请在 Windows 桌面应用中检查和安装更新。";
+const DESKTOP_ONLY = "此操作需要在 Windows 桌面应用中进行。";
+
+const DEFAULT_PREVIEW_PREFERENCES: DesktopPreferences = {
+  closeToTray: true,
+  startMinimized: false,
+  autoStartEngine: false,
+  launchAtLogin: false,
+  autoCheckUpdates: true,
+  autoEnableSystemProxy: false,
+  autoSyncOnStartup: false,
+};
+let previewPreferences = DEFAULT_PREVIEW_PREFERENCES;
 
 export const EMPTY_MITM_STATUS: MitmRuntimeStatus = {
   enabled: false,
@@ -66,6 +88,7 @@ const browserMockStatus: RuntimeStatus = {
   profileRevision: 0,
   externalResourcesRevision: 0,
   mitm: EMPTY_MITM_STATUS,
+  httpCaptureEnabled: false,
 };
 
 export const EMPTY_EXTERNAL_RESOURCES: ExternalResourcesSnapshot = {
@@ -103,6 +126,40 @@ function emptyRefreshResult(trigger: ExternalResourceRefreshTrigger): ExternalRe
 }
 
 export const surgeBridge = {
+  async getAppVersion(): Promise<string | null> {
+    return isTauriRuntime() ? getVersion() : null;
+  },
+
+  async checkAppUpdate(): Promise<AppUpdateCheckResult> {
+    if (!isTauriRuntime()) throw new Error(PREVIEW_UPDATE_ERROR);
+    return invoke<AppUpdateCheckResult>("check_app_update");
+  },
+
+  async subscribeToUpdateDownload(handler: (progress: AppUpdateDownloadProgress) => void) {
+    if (!isTauriRuntime()) return () => {};
+    return listen<AppUpdateDownloadProgress>("surge://update-download-progress", ({ payload }) => handler(payload));
+  },
+
+  async downloadAppUpdate(): Promise<DownloadedUpdateInfo | null> {
+    if (!isTauriRuntime()) throw new Error(PREVIEW_UPDATE_ERROR);
+    return invoke<DownloadedUpdateInfo | null>("download_app_update");
+  },
+
+  async cancelAppUpdateDownload(): Promise<void> {
+    if (!isTauriRuntime()) throw new Error(PREVIEW_UPDATE_ERROR);
+    return invoke<void>("cancel_app_update_download");
+  },
+
+  async installDownloadedUpdate(filePath: string): Promise<void> {
+    if (!isTauriRuntime()) throw new Error(PREVIEW_UPDATE_ERROR);
+    return invoke<void>("install_downloaded_update", { filePath });
+  },
+
+  async openUpdatePortal(): Promise<void> {
+    if (!isTauriRuntime()) throw new Error(PREVIEW_UPDATE_ERROR);
+    return invoke<void>("open_update_portal");
+  },
+
   async getRuntimeStatus(): Promise<RuntimeStatus> {
     if (!isTauriRuntime()) return { ...browserMockStatus };
     return invoke<RuntimeStatus>("get_runtime_status");
@@ -114,6 +171,29 @@ export const surgeBridge = {
       return { ...browserMockStatus };
     }
     return invoke<RuntimeStatus>("set_mitm_enabled", { enabled });
+  },
+
+  async setHttpCaptureEnabled(enabled: boolean): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) {
+      browserMockStatus.httpCaptureEnabled = enabled;
+      return { ...browserMockStatus };
+    }
+    return invoke<RuntimeStatus>("set_http_capture_enabled", { enabled });
+  },
+
+  async getRequestBody(requestId: string, phase: HttpHeaderPhase): Promise<CapturedBodyPayload | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<CapturedBodyPayload | null>("get_request_body", { requestId, phase });
+  },
+
+  async addMitmHostname(hostname: string): Promise<ProfileSummary> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
+    return invoke<ProfileSummary>("add_mitm_hostname", { hostname });
+  },
+
+  async openDataDir(): Promise<string> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
+    return invoke<string>("open_data_dir");
   },
 
   async getMitmCaStatus(): Promise<MitmCaInfo> {
@@ -242,58 +322,134 @@ export const surgeBridge = {
   },
 
   async saveProfile(profileName: string, rawContent: string): Promise<ProfileSummary> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
     return invoke<ProfileSummary>("save_profile", { profileName, rawContent });
   },
 
   async switchProfile(profileName: string): Promise<ProfileSummary> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
     return invoke<ProfileSummary>("switch_profile", { profileName });
   },
 
   async applySgmodule(moduleText: string, args: Record<string, string>): Promise<ProfileSummary> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
     return invoke<ProfileSummary>("apply_sgmodule", { moduleText, args });
   },
 
   async evaluateRuleTrace(input: RuleEvalInput): Promise<RuleTraceResult> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
     return invoke<RuleTraceResult>("evaluate_rule_trace", { input });
   },
 
   async startEngine(): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
     return invoke<RuntimeStatus>("start_engine");
   },
 
   async stopEngine(): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
     return invoke<RuntimeStatus>("stop_engine");
   },
 
   async restartEngine(): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
     return invoke<RuntimeStatus>("restart_engine");
   },
 
   async setSystemProxy(enabled: boolean): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
     return invoke<RuntimeStatus>("set_system_proxy", { enabled });
   },
 
   async setTunMode(enabled: boolean): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
     return invoke<RuntimeStatus>("set_tun_mode", { enabled });
   },
 
   async setOutboundMode(mode: OutboundMode): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) {
+      browserMockStatus.outboundMode = mode;
+      return { ...browserMockStatus };
+    }
     return invoke<RuntimeStatus>("set_outbound_mode", { mode });
   },
 
   async setDemoMode(enabled: boolean): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) {
+      browserMockStatus.demoMode = enabled;
+      return { ...browserMockStatus };
+    }
     return invoke<RuntimeStatus>("set_demo_mode", { enabled });
   },
 
   async selectPolicyGroup(groupName: string, policyName: string): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
     return invoke<RuntimeStatus>("select_policy_group", { groupName, policyName });
   },
 
   async testGroupLatencies(groupName: string): Promise<Record<string, number | null>> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
     return invoke<Record<string, number | null>>("test_group_latencies", { groupName });
   },
 
   async installSingboxKernel(): Promise<KernelStatus> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
     return invoke<KernelStatus>("install_singbox_kernel");
+  },
+
+  async clearLastError(): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) {
+      browserMockStatus.lastError = null;
+      return { ...browserMockStatus };
+    }
+    return invoke<RuntimeStatus>("clear_last_error");
+  },
+
+  async getDesktopPreferences(): Promise<DesktopPreferences> {
+    if (!isTauriRuntime()) return { ...previewPreferences };
+    return invoke<DesktopPreferences>("get_desktop_preferences");
+  },
+
+  async updateDesktopPreferences(prefs: DesktopPreferences): Promise<DesktopPreferences> {
+    if (!isTauriRuntime()) {
+      previewPreferences = { ...prefs };
+      return { ...previewPreferences };
+    }
+    return invoke<DesktopPreferences>("update_desktop_preferences", { prefs });
+  },
+
+  async relaunchAsAdmin(): Promise<void> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
+    return invoke<void>("relaunch_as_admin");
+  },
+
+  async deleteProfile(profileName: string): Promise<string[]> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
+    return invoke<string[]>("delete_profile", { profileName });
+  },
+
+  async importProfileFromUrl(url: string, profileName?: string | null): Promise<ProfileSummary> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
+    return invoke<ProfileSummary>("import_profile_from_url", { url, profileName: profileName ?? null });
+  },
+
+  async updateManagedProfile(): Promise<ProfileSummary> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
+    return invoke<ProfileSummary>("update_managed_profile");
+  },
+
+  async listAppliedModules(): Promise<AppliedModuleRecord[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<AppliedModuleRecord[]>("list_applied_modules");
+  },
+
+  async toggleAppliedModule(moduleId: string, enabled: boolean): Promise<ProfileSummary> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
+    return invoke<ProfileSummary>("toggle_applied_module", { moduleId, enabled });
+  },
+
+  async removeAppliedModule(moduleId: string): Promise<ProfileSummary> {
+    if (!isTauriRuntime()) throw new Error(DESKTOP_ONLY);
+    return invoke<ProfileSummary>("remove_applied_module", { moduleId });
   },
 };

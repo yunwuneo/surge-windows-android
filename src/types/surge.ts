@@ -1,6 +1,63 @@
 export type OutboundMode = "rule" | "global" | "direct";
 export type RequestStatus = "active" | "completed" | "rejected";
-export type NavTab = "overview" | "requests" | "policies" | "rules" | "mitm" | "profiles";
+export type NavTab = "overview" | "requests" | "policies" | "rules" | "mitm" | "profiles" | "settings";
+
+export interface DesktopPreferences {
+  closeToTray: boolean;
+  startMinimized: boolean;
+  autoStartEngine: boolean;
+  launchAtLogin: boolean;
+  autoCheckUpdates: boolean;
+  autoEnableSystemProxy: boolean;
+  autoSyncOnStartup: boolean;
+}
+
+export interface AppliedModuleRecord {
+  id: string;
+  name: string;
+  desc: string;
+  category: string | null;
+  enabled: boolean;
+  args: Record<string, string>;
+  defaultArguments: Record<string, string>;
+  argumentsDesc: string | null;
+  installedAt: string;
+  source: string;
+}
+
+export type UpdatePackageKind = "exe" | "msi";
+
+export interface InstallUpdateError {
+  message: string;
+  installerInvalid?: boolean;
+}
+
+export interface AppUpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string | null;
+  channel: "beta";
+  updateAvailable: boolean;
+  critical: boolean;
+  changelog: string | null;
+  tokenConfigured: boolean;
+  portalUrl: string;
+}
+
+export interface AppUpdateDownloadProgress {
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+}
+
+export interface DownloadedUpdateInfo {
+  filePath: string;
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  md5: string;
+  verifiedIntegrity: boolean;
+  packageKind: UpdatePackageKind;
+}
 
 export interface SystemProxyState {
   enabled: boolean;
@@ -59,6 +116,7 @@ export interface RuntimeStatus {
   profileRevision: number;
   externalResourcesRevision: number;
   mitm: MitmRuntimeStatus;
+  httpCaptureEnabled?: boolean;
 }
 
 export interface TrafficPoint {
@@ -75,6 +133,13 @@ export interface TrackedRequest {
   network: string;
   processName: string;
   processPath: string | null;
+  packageName?: string | null;
+  sourceIp?: string | null;
+  sourcePort?: number | null;
+  inboundType?: string | null;
+  dnsMode?: string | null;
+  kernelRule?: string | null;
+  kernelRulePayload?: string | null;
   policyChain: string[];
   finalNode: string;
   matchedRuleRaw: string;
@@ -137,6 +202,27 @@ export interface HttpInspectionInfo {
   hasMapLocal: boolean;
   hasScript: boolean;
   scriptFailed: boolean;
+  requestContentType?: string | null;
+  requestContentEncoding?: string | null;
+  responseContentEncoding?: string | null;
+  requestBodySize?: number | null;
+  responseBodySize?: number | null;
+  hasCapturedRequestBody?: boolean;
+  hasCapturedResponseBody?: boolean;
+  timingTtfbMs?: number | null;
+}
+
+export interface CapturedBodyPayload {
+  requestId: string;
+  phase: HttpHeaderPhase;
+  contentType: string | null;
+  contentEncoding: string | null;
+  totalBytes: number;
+  capturedBytes: number;
+  truncated: boolean;
+  isBinary: boolean;
+  textPreview: string | null;
+  bytesBase64: string;
 }
 
 export interface TelemetrySnapshot {
@@ -219,6 +305,7 @@ export interface GeneralConfig {
   testTimeoutSecs: number;
   tunIncludedRoutes: string[];
   tunExcludedRoutes: string[];
+  extra?: Record<string, string>;
 }
 
 export interface UrlRewriteEntry {
@@ -360,6 +447,7 @@ export interface RuleSetEntryBreakdown {
   domainKeywords: number;
   ipCidrs: number;
   processNames: number;
+  packageNames?: number;
 }
 
 export interface ExternalResourceItem {
@@ -433,6 +521,7 @@ export interface RuleEvalInput {
   protocol?: string | null;
   processName?: string | null;
   processPath?: string | null;
+  packageName?: string | null;
   srcIp?: string | null;
 }
 

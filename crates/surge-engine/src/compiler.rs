@@ -1,13 +1,19 @@
-use crate::{remote_cache::sanitize_url_label, ruleset::ruleset_tag_for_url};
+use crate::{
+    platform::TunDescriptor, remote_cache::sanitize_url_label, ruleset::ruleset_tag_for_url,
+};
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
+use surge_conf::parser::parse_logical_rule_clauses;
 use surge_conf::{
-    resolve_policy_chain, MitmHostAtom, MitmHostRule, MitmPortSpec, ProxyGroup, ProxyGroupKind,
-    ProxyNode, ProxyProtocol, RuleKind, SurgeConfig, SurgeRule,
+    is_valid_android_package_name, resolve_policy_chain, split_surge_csv, GeneralConfig,
+    MitmHostAtom, MitmHostRule, MitmPortSpec, ProxyGroup, ProxyGroupKind, ProxyNode, ProxyProtocol,
+    RuleKind, SurgeConfig, SurgeRule,
 };
+use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -23,8 +29,53 @@ impl Default for OutboundMode {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CompileTarget {
+    #[default]
+    Desktop,
+    AndroidLibbox {
+        tun_stack: String,
+        tun_mtu: u16,
+        strict_route: bool,
+        enable_http_proxy: bool,
+        find_process: bool,
+        exclude_packages: Vec<String>,
+        include_packages: Vec<String>,
+    },
+}
+
+impl CompileTarget {
+    pub fn android_libbox() -> Self {
+        Self::AndroidLibbox {
+            tun_stack: "gvisor".to_owned(),
+            tun_mtu: 9000,
+            strict_route: false,
+            enable_http_proxy: false,
+            find_process: false,
+            exclude_packages: Vec::new(),
+            include_packages: Vec::new(),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        if let Self::AndroidLibbox {
+            include_packages,
+            exclude_packages,
+            ..
+        } = self
+        {
+            anyhow::ensure!(
+                include_packages.is_empty() || exclude_packages.is_empty(),
+                "Android TUN include_packages and exclude_packages are mutually exclusive"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
+    pub target: CompileTarget,
     pub outbound_mode: OutboundMode,
     pub tun_enabled: bool,
     pub tun_file_descriptor: Option<i32>,
@@ -32,6 +83,7 @@ pub struct CompileOptions {
     pub socks_port: Option<u16>,
     pub controller_addr: String,
     pub controller_secret: String,
+    pub redact_controller_secret_for_preview: bool,
     pub selected_policies: BTreeMap<String, String>,
     pub local_geoip_cn_srs: Option<PathBuf>,
     pub remote_rule_sets: BTreeMap<String, PathBuf>,
@@ -61,6 +113,7 @@ impl std::fmt::Debug for MitmCompileBridge {
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
+            target: CompileTarget::default(),
             outbound_mode: OutboundMode::Rule,
             tun_enabled: false,
             tun_file_descriptor: None,
@@ -68,6 +121,7 @@ impl Default for CompileOptions {
             socks_port: Some(6153),
             controller_addr: "127.0.0.1:19090".to_string(),
             controller_secret: String::new(),
+            redact_controller_secret_for_preview: false,
             selected_policies: BTreeMap::new(),
             local_geoip_cn_srs: None,
             remote_rule_sets: BTreeMap::new(),
@@ -87,11 +141,16 @@ pub struct CompiledSingBoxPlan {
 }
 
 pub fn parse_listen_port(spec: &str, fallback: u16) -> u16 {
+    listen_port_value(spec)
+        .filter(|port| *port != 0)
+        .unwrap_or(fallback)
+}
+
+fn listen_port_value(spec: &str) -> Option<u16> {
     spec.trim()
         .rsplit_once(':')
         .and_then(|(_, p)| p.parse::<u16>().ok())
         .or_else(|| spec.trim().parse::<u16>().ok())
-        .unwrap_or(fallback)
 }
 
 pub(crate) fn is_reject_policy(name: &str) -> bool {
@@ -120,6 +179,16 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
             .then_some((bridge, plan))
     });
     let mut warnings = Vec::new();
+    for (key, spec, fallback) in [
+        ("http-listen", &config.general.http_listen, 6152),
+        ("socks5-listen", &config.general.socks5_listen, 6153),
+    ] {
+        if listen_port_value(spec) == Some(0) {
+            warnings.push(format!(
+                "[General] {key} 端口 0 无效，回退至默认端口 {fallback}。"
+            ));
+        }
+    }
     let mut valid_tags: BTreeSet<String> = BTreeSet::new();
     valid_tags.insert("DIRECT".to_string());
     let domain_resolver = if config.general.ipv6 {
@@ -146,6 +215,7 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         .iter()
         .map(|group| group.name.as_str())
         .collect();
+    let mut compiled_nodes = Vec::new();
     for node in &config.proxies {
         if group_names.contains(node.name.as_str())
             || reserved(&node.name)
@@ -155,6 +225,7 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         }
         match compile_proxy_node(node, &domain_resolver) {
             Ok(Some(val)) => {
+                compiled_nodes.push(node);
                 valid_tags.insert(node.name.clone());
                 outbounds.push(val);
             }
@@ -210,6 +281,8 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         outbounds.push(group_json);
     }
 
+    apply_node_detours(&compiled_nodes, &mut outbounds, &valid_tags, &mut warnings);
+
     // Add a synthetic `GLOBAL` selector so OutboundMode::Global can route cleanly
     let mut global_members = vec!["DIRECT".to_string()];
     for g in &config.proxy_groups {
@@ -240,7 +313,7 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         "type": "selector",
         "tag": "GLOBAL",
         "outbounds": global_members,
-        "default": global_default,
+        "default": &global_default,
         "interrupt_exist_connections": false
     }));
     valid_tags.insert("GLOBAL".to_string());
@@ -268,32 +341,54 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         })
     };
 
-    let primary_detour = config
-        .proxy_groups
+    let primary_detour = primary_dns_detour(config, opts, &valid_tags, &global_default);
+    let encrypted = config
+        .general
+        .encrypted_dns_servers
         .iter()
-        .find(|g| {
-            valid_tags.contains(&g.name)
-                && g.proxies.iter().any(|p| {
-                    !p.eq_ignore_ascii_case("DIRECT")
-                        && !is_reject_policy(p)
-                        && valid_tags.contains(p)
-                })
+        .find_map(|server| encrypted_dns(server));
+    if encrypted.is_none() && !config.general.encrypted_dns_servers.is_empty() {
+        warnings.push("[General] encrypted-dns-server 没有受支持的服务器地址。".into());
+    }
+    let mut remote_dns = encrypted.unwrap_or_else(|| {
+        json!({
+            "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "server_port": 443,
+            "domain_resolver": "dns-local"
         })
-        .map(|g| g.name.as_str());
-
-    let mut remote_dns = json!({
-        "type": "https",
-        "tag": "dns-remote",
-        "server": "1.1.1.1",
-        "server_port": 443,
-        "domain_resolver": "dns-local"
     });
-    // sing-box rejects a DNS detour to an unconfigured direct outbound.
     if let Some(detour) = primary_detour {
         remote_dns["detour"] = json!(detour);
     }
-
-    let dns_servers = vec![local_dns, remote_dns];
+    let mut dns_servers = vec![local_dns, remote_dns];
+    let mut dns_rules = Vec::new();
+    let mut static_domains = Vec::new();
+    let mut static_suffixes = Vec::new();
+    if opts.outbound_mode != OutboundMode::Direct {
+        let (hosts, wildcard_hosts) = static_dns_hosts(config, &mut warnings);
+        if !hosts.is_empty() {
+            static_domains.extend(hosts.keys().cloned());
+            dns_rules.push(json!({
+                "domain": hosts.keys().collect::<Vec<_>>(), "action": "route", "server": "dns-hosts"
+            }));
+            dns_servers.push(json!({
+                "type": "hosts", "tag": "dns-hosts", "predefined": hosts
+            }));
+        }
+        for (suffix, addresses) in wildcard_hosts {
+            let records: Vec<_> = addresses
+                .iter()
+                .map(|ip| {
+                    let record_type = if ip.is_ipv4() { "A" } else { "AAAA" };
+                    format!("*{suffix}. 60 IN {record_type} {ip}")
+                })
+                .collect();
+            dns_rules.push(json!({
+                "domain_suffix": [&suffix], "action": "predefined", "rcode": "NOERROR",
+                "answer": records
+            }));
+            static_suffixes.push(suffix);
+        }
+    }
 
     // 4. Inbounds (`mixed` HTTP+SOCKS5 + optional `socks` + optional `tun`)
     let mut inbounds = vec![json!({
@@ -315,9 +410,15 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         }
     }
 
-    if opts.tun_enabled {
-        if let Some(fd) = opts.tun_file_descriptor {
-            // Android VpnService path
+    let target_validation = opts.target.validate();
+    if let Err(error) = &target_validation {
+        warnings.push(error.to_string());
+    }
+    if opts.tun_enabled && target_validation.is_ok() {
+        if matches!(opts.target, CompileTarget::AndroidLibbox { .. }) {
+            inbounds.push(compile_android_tun(&config.general, opts));
+        } else if let Some(fd) = opts.tun_file_descriptor {
+            // Legacy platform-provided TUN.
             inbounds.push(json!({
                 "type": "tun",
                 "tag": "tun-in",
@@ -325,21 +426,29 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
                 "stack": "gvisor"
             }));
         } else {
-            // Windows WinTun path
-            let mut addresses = vec!["172.19.0.1/30"];
-            if config.general.ipv6 {
-                addresses.push("fdfe:dcba:9876::1/126");
-            }
-            inbounds.push(json!({
+            let descriptor =
+                TunDescriptor::from_general(&config.general, &opts.target, opts.mixed_port);
+            let addresses: Vec<_> = std::iter::once(descriptor.ipv4_cidr)
+                .chain(descriptor.ipv6_cidr)
+                .collect();
+            let mut inbound = json!({
                 "type": "tun",
                 "tag": "tun-in",
-                "interface_name": "SurgeTun",
+                "interface_name": descriptor.interface_name,
                 "address": addresses,
-                "mtu": 9000,
+                "mtu": descriptor.mtu,
                 "auto_route": true,
                 "strict_route": false,
                 "stack": "system"
-            }));
+            });
+            if !descriptor.included_routes.is_empty() && descriptor.included_routes != ["0.0.0.0/0"]
+            {
+                inbound["route_address"] = json!(descriptor.included_routes);
+            }
+            if !descriptor.excluded_routes.is_empty() {
+                inbound["route_exclude_address"] = json!(descriptor.excluded_routes);
+            }
+            inbounds.push(inbound);
         }
     }
 
@@ -378,6 +487,34 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         route_rules.extend(compile_mitm_rules(plan));
     }
 
+    if !static_domains.is_empty() {
+        let mut exact = json!({
+            "domain": &static_domains, "action": "resolve", "server": "dns-hosts"
+        });
+        if !config.general.ipv6 {
+            exact["strategy"] = json!("ipv4_only");
+        }
+        route_rules.push(exact);
+    }
+    if !static_suffixes.is_empty() {
+        // Wildcard answers come from predefined DNS rules. The hosts transport uses exact keys.
+        let mut wildcard = if static_domains.is_empty() {
+            json!({ "domain_suffix": &static_suffixes, "action": "resolve" })
+        } else {
+            json!({
+                "type": "logical", "mode": "and", "action": "resolve",
+                "rules": [
+                    { "domain_suffix": &static_suffixes },
+                    { "domain": &static_domains, "invert": true }
+                ]
+            })
+        };
+        if !config.general.ipv6 {
+            wildcard["strategy"] = json!("ipv4_only");
+        }
+        route_rules.push(wildcard);
+    }
+
     let mut rule_sets: Vec<Value> = Vec::new();
     let mut registered_rule_sets: BTreeSet<String> = BTreeSet::new();
     let mut dns_resolve_inserted = false;
@@ -389,10 +526,23 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         }
         OutboundMode::Global => {
             final_outbound = "GLOBAL".to_string();
+            if resolve_policy_chain(config, &global_default, &opts.selected_policies)
+                .last()
+                .is_some_and(|leaf| is_reject_policy(leaf))
+            {
+                route_rules.push(json!({"network": ["tcp", "udp"], "action": "reject"}));
+            }
         }
         OutboundMode::Rule => {
             for rule in &config.rules {
                 if rule.kind == RuleKind::Final {
+                    if resolve_policy_chain(config, &rule.policy, &opts.selected_policies)
+                        .last()
+                        .is_some_and(|leaf| is_reject_policy(leaf))
+                    {
+                        route_rules.push(json!({"network": ["tcp", "udp"], "action": "reject"}));
+                        break;
+                    }
                     final_outbound = resolve_outbound_or_direct(
                         &rule.policy,
                         config,
@@ -430,20 +580,23 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
                     &mut rule_sets,
                     &mut warnings,
                 ) {
-                    let needs_dns_resolve = rule.kind == RuleKind::GeoIp
-                        || (matches!(rule.kind, RuleKind::IpCidr | RuleKind::IpCidr6)
-                            && !rule.no_resolve);
-                    if needs_dns_resolve && !dns_resolve_inserted {
+                    if !dns_resolve_inserted && rule_needs_dns_resolve(rule, 0) {
                         // In sing-box 1.12+, IP/GEOIP rules only match domain connections after
                         // an explicit `action: "resolve"` rule runs. Inserting it right before
                         // the first GEOIP / resolving IP-CIDR preserves Surge's domain-first
                         // evaluation with zero DNS pollution for domain rules above.
-                        let mut resolve = json!({
-                            "action": "resolve",
-                            "server": "dns-local"
-                        });
+                        let mut resolve = json!({ "action": "resolve", "server": "dns-local" });
                         if !config.general.ipv6 {
                             resolve["strategy"] = json!("ipv4_only");
+                        }
+                        if !static_domains.is_empty() {
+                            resolve["domain"] = json!(static_domains);
+                        }
+                        if !static_suffixes.is_empty() {
+                            resolve["domain_suffix"] = json!(static_suffixes);
+                        }
+                        if !static_domains.is_empty() || !static_suffixes.is_empty() {
+                            resolve["invert"] = json!(true);
                         }
                         route_rules.push(resolve);
                         dns_resolve_inserted = true;
@@ -454,9 +607,53 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         }
     }
 
+    let dns_final = if opts.outbound_mode != OutboundMode::Direct && primary_detour.is_some() {
+        for rule in config
+            .rules
+            .iter()
+            .filter(|_| opts.outbound_mode == OutboundMode::Rule)
+        {
+            let direct = rule.policy.eq_ignore_ascii_case("DIRECT");
+            let is_domain = matches!(
+                rule.kind,
+                RuleKind::Domain
+                    | RuleKind::DomainSuffix
+                    | RuleKind::DomainKeyword
+                    | RuleKind::DomainSet
+            );
+            let is_cn =
+                direct && rule.kind == RuleKind::GeoIp && rule.pattern.eq_ignore_ascii_case("CN");
+            if !is_domain && !is_cn {
+                continue;
+            }
+            if let Some(mut matcher) = compile_rule_matcher(
+                rule,
+                opts,
+                &mut registered_rule_sets,
+                &mut rule_sets,
+                &mut Vec::new(),
+                0,
+            ) {
+                matcher["action"] = json!("route");
+                matcher["server"] = json!(if direct { "dns-local" } else { "dns-remote" });
+                dns_rules.push(matcher);
+            }
+        }
+        "dns-remote"
+    } else {
+        "dns-local"
+    };
+
     let mut route_obj = Map::new();
-    route_obj.insert("auto_detect_interface".to_string(), json!(true));
-    route_obj.insert("find_process".to_string(), json!(true));
+    let (auto_detect_interface, find_process) = match &opts.target {
+        CompileTarget::Desktop => (true, true),
+        CompileTarget::AndroidLibbox { find_process, .. } => (false, *find_process),
+    };
+    route_obj.insert(
+        "auto_detect_interface".to_string(),
+        json!(auto_detect_interface),
+    );
+    route_obj.insert("find_process".to_string(), json!(find_process));
     route_obj.insert("default_domain_resolver".to_string(), domain_resolver);
     route_obj.insert("rules".to_string(), Value::Array(route_rules));
     if !rule_sets.is_empty() {
@@ -479,7 +676,11 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         "experimental": {
             "clash_api": {
                 "external_controller": opts.controller_addr,
-                "secret": opts.controller_secret,
+                "secret": if opts.redact_controller_secret_for_preview && !opts.controller_secret.is_empty() {
+                    "<redacted>"
+                } else {
+                    &opts.controller_secret
+                },
                 "default_mode": match opts.outbound_mode {
                     OutboundMode::Rule => "rule",
                     OutboundMode::Global => "global",
@@ -489,7 +690,8 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         },
         "dns": {
             "servers": dns_servers,
-            "final": "dns-local"
+            "rules": dns_rules,
+            "final": dns_final
         },
         "inbounds": inbounds,
         "outbounds": outbounds,
@@ -502,6 +704,350 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         controller_addr: opts.controller_addr.clone(),
         active_outbound_tags: valid_tags.into_iter().collect(),
         warnings,
+    }
+}
+
+fn encrypted_dns(server: &str) -> Option<Value> {
+    let url = Url::parse(server.trim()).ok()?;
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    let (port, uses_path) = match url.scheme() {
+        "https" | "h3" => (443, true),
+        "tls" | "quic" => (853, false),
+        _ => return None,
+    };
+    let host = url.host_str()?.trim_matches(['[', ']']);
+    let port = url.port().unwrap_or(port);
+    if host.is_empty()
+        || port == 0
+        || (!uses_path && (!matches!(url.path(), "" | "/") || url.query().is_some()))
+    {
+        return None;
+    }
+    let mut dns = json!({
+        "type": url.scheme(), "tag": "dns-remote",
+        "server": host, "server_port": port, "domain_resolver": "dns-local"
+    });
+    if uses_path {
+        let mut path = if matches!(url.path(), "" | "/") {
+            "/dns-query".to_owned()
+        } else {
+            url.path().to_owned()
+        };
+        if let Some(query) = url.query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        dns["path"] = json!(path);
+    }
+    Some(dns)
+}
+
+fn primary_dns_detour<'a>(
+    config: &'a SurgeConfig,
+    opts: &CompileOptions,
+    valid_tags: &BTreeSet<String>,
+    global_default: &'a str,
+) -> Option<&'a str> {
+    let is_proxy = |policy: &str| {
+        valid_tags.contains(policy)
+            && policy != "GLOBAL"
+            && !policy.eq_ignore_ascii_case("DIRECT")
+            && !is_reject_policy(policy)
+    };
+    let group_has_proxy = |policy: &'a str| {
+        let mut pending = vec![policy];
+        let mut visited = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !is_proxy(name) || !visited.insert(name) {
+                continue;
+            }
+            if let Some(group) = config.proxy_groups.iter().find(|group| group.name == name) {
+                pending.extend(group.proxies.iter().map(String::as_str));
+            } else {
+                return true;
+            }
+        }
+        false
+    };
+    let usable_proxy = |policy: &'a str| {
+        group_has_proxy(policy)
+            && !resolve_policy_chain(config, policy, &opts.selected_policies)
+                .last()
+                .is_some_and(|leaf| is_reject_policy(leaf))
+    };
+    if opts.outbound_mode == OutboundMode::Global && usable_proxy(global_default) {
+        return Some(global_default);
+    }
+    let last_final = config
+        .rules
+        .iter()
+        .rev()
+        .find(|rule| rule.kind == RuleKind::Final);
+    if let Some(rule) = last_final {
+        if usable_proxy(&rule.policy) {
+            return Some(&rule.policy);
+        }
+    }
+    config
+        .proxy_groups
+        .iter()
+        .find(|group| usable_proxy(&group.name))
+        .map(|group| group.name.as_str())
+        .or_else(|| {
+            config
+                .proxies
+                .iter()
+                .map(|node| node.name.as_str())
+                .find(|tag| is_proxy(tag))
+        })
+}
+
+type DnsHostMap = BTreeMap<String, Vec<IpAddr>>;
+
+fn static_dns_hosts(
+    config: &SurgeConfig,
+    warnings: &mut Vec<String>,
+) -> (DnsHostMap, Vec<(String, Vec<IpAddr>)>) {
+    let mut hosts = BTreeMap::new();
+    let mut wildcards = BTreeMap::new();
+    for host in &config.hosts {
+        let name = host.pattern.trim_end_matches('.').to_ascii_lowercase();
+        let addresses: Vec<IpAddr> = split_surge_csv(&host.value)
+            .iter()
+            .filter_map(|address| address.parse().ok())
+            .collect();
+        let name = name
+            .strip_prefix('*')
+            .filter(|suffix| suffix.starts_with('.'))
+            .map_or((name.as_str(), false), |suffix| (suffix, true));
+        if name.0.trim_start_matches('.').is_empty() || name.0.contains('*') || addresses.is_empty()
+        {
+            warnings.push(format!(
+                "L{}: [Host] requires an exact or wildcard hostname and a static IP.",
+                host.line_number
+            ));
+            continue;
+        }
+        if name.1 {
+            wildcards.insert(name.0.to_owned(), addresses);
+        } else {
+            hosts.insert(name.0.to_owned(), addresses);
+        }
+    }
+    // Surge treats the apex as part of a wildcard host mapping.
+    for (suffix, addresses) in &wildcards {
+        hosts
+            .entry(suffix.trim_start_matches('.').to_owned())
+            .or_insert_with(|| addresses.clone());
+    }
+    let mut wildcards: Vec<_> = wildcards.into_iter().collect();
+    wildcards.sort_by_key(|(suffix, _)| std::cmp::Reverse(suffix.len()));
+    (hosts, wildcards)
+}
+
+fn compile_android_tun(general: &GeneralConfig, opts: &CompileOptions) -> Value {
+    let CompileTarget::AndroidLibbox {
+        tun_stack,
+        strict_route,
+        exclude_packages,
+        include_packages,
+        ..
+    } = &opts.target
+    else {
+        unreachable!("Android TUN requires the libbox target");
+    };
+    let descriptor = TunDescriptor::from_general(general, &opts.target, opts.mixed_port);
+    let addresses: Vec<_> = std::iter::once(descriptor.ipv4_cidr)
+        .chain(descriptor.ipv6_cidr)
+        .collect();
+    let mut tun = json!({
+        "type": "tun",
+        "tag": "tun-in",
+        "address": addresses,
+        "mtu": descriptor.mtu,
+        "stack": if tun_stack.is_empty() { "gvisor" } else { tun_stack },
+        "auto_route": true,
+        "strict_route": strict_route,
+    });
+    if !descriptor.included_routes.is_empty() && descriptor.included_routes != ["0.0.0.0/0"] {
+        tun["route_address"] = json!(descriptor.included_routes);
+    }
+    if !descriptor.excluded_routes.is_empty() {
+        tun["route_exclude_address"] = json!(descriptor.excluded_routes);
+    }
+    if let Some(port) = descriptor.http_proxy_port {
+        tun["platform"] = json!({
+            "http_proxy": {
+                "enabled": true,
+                "server": "127.0.0.1",
+                "server_port": port,
+                "bypass_domain": descriptor.http_proxy_bypass_domains,
+            }
+        });
+    }
+    if !include_packages.is_empty() {
+        tun["include_package"] = json!(include_packages);
+    }
+    if !exclude_packages.is_empty() {
+        tun["exclude_package"] = json!(exclude_packages);
+    }
+    tun
+}
+
+#[cfg(test)]
+mod android_tests {
+    use super::*;
+
+    #[test]
+    fn libbox_compiles_modern_tun_routes_packages_and_preview() {
+        let config = surge_conf::parse_surge_conf(
+            "[General]\nipv6 = true\nskip-proxy = localhost, *.local, 10.0.0.0/8, ::1/128\n\
+             tun-excluded-routes = 198.51.100.0/24, 2001:db8::/32, invalid\n\
+             [Rule]\nPACKAGE-NAME,android,REJECT\nPACKAGE-NAME,com.Exact,DIRECT\n\
+             PACKAGE-NAME,com.*,REJECT\nPACKAGE-NAME,com.?,REJECT\nFINAL,DIRECT",
+        );
+        let mut target = CompileTarget::android_libbox();
+        if let CompileTarget::AndroidLibbox {
+            tun_mtu,
+            tun_stack,
+            strict_route,
+            enable_http_proxy,
+            exclude_packages,
+            ..
+        } = &mut target
+        {
+            *tun_mtu = 500;
+            tun_stack.clear();
+            *strict_route = true;
+            *enable_http_proxy = true;
+            exclude_packages.push("com.Excluded".into());
+        }
+        let mut opts = CompileOptions {
+            target,
+            tun_enabled: true,
+            tun_file_descriptor: Some(73),
+            mixed_port: 6723,
+            controller_secret: "fixture-secret".into(),
+            redact_controller_secret_for_preview: true,
+            ..Default::default()
+        };
+        let plan = compile_to_singbox(&config, &opts);
+        let root = &plan.config_json;
+        let tun = root["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["type"] == "tun")
+            .unwrap();
+        assert_eq!(
+            *tun,
+            json!({
+                "type": "tun",
+                "tag": "tun-in",
+                "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                "mtu": 1280,
+                "stack": "gvisor",
+                "auto_route": true,
+                "strict_route": true,
+                "route_exclude_address": ["198.51.100.0/24", "2001:db8::/32"],
+                "exclude_package": ["com.Excluded"],
+                "platform": {
+                    "http_proxy": {
+                        "enabled": true,
+                        "server": "127.0.0.1",
+                        "server_port": 6723,
+                        "bypass_domain": ["localhost", "*.local"],
+                    },
+                },
+            })
+        );
+        assert_eq!(root["route"]["auto_detect_interface"], false);
+        assert_eq!(root["route"]["find_process"], false);
+        assert_eq!(
+            &root["route"]["rules"].as_array().unwrap()[3..],
+            [
+                json!({"package_name": ["android"], "action": "reject"}),
+                json!({"package_name": ["com.Exact"], "outbound": "DIRECT"}),
+            ]
+        );
+        assert_eq!(
+            plan.warnings
+                .iter()
+                .filter(|warning| warning.contains("PACKAGE-NAME"))
+                .count(),
+            2
+        );
+        assert_eq!(root["experimental"]["clash_api"]["secret"], "<redacted>");
+        opts.redact_controller_secret_for_preview = false;
+        assert_eq!(
+            compile_to_singbox(&config, &opts).config_json["experimental"]["clash_api"]["secret"],
+            "fixture-secret",
+        );
+
+        let desktop = compile_to_singbox(&config, &CompileOptions::default());
+        assert_eq!(desktop.config_json["route"]["auto_detect_interface"], true);
+        assert_eq!(desktop.config_json["route"]["find_process"], true);
+        assert_eq!(
+            desktop.config_json["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            desktop
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("PACKAGE-NAME"))
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn libbox_filters_disabled_ipv6_and_rejects_conflicting_package_lists() {
+        let config = surge_conf::parse_surge_conf(
+            "[General]\ntun-included-routes = 198.51.100.0/24, 2001:db8::/32, invalid\n\
+             tun-excluded-routes = 2001:db8::/32\n[Rule]\nFINAL,DIRECT",
+        );
+        let mut opts = CompileOptions {
+            target: CompileTarget::AndroidLibbox {
+                tun_stack: "system".into(),
+                tun_mtu: u16::MAX,
+                strict_route: false,
+                enable_http_proxy: false,
+                find_process: true,
+                include_packages: vec!["com.Included".into()],
+                exclude_packages: Vec::new(),
+            },
+            tun_enabled: true,
+            socks_port: None,
+            ..Default::default()
+        };
+        let plan = compile_to_singbox(&config, &opts);
+        assert_eq!(plan.config_json["route"]["find_process"], true);
+        assert_eq!(
+            plan.config_json["inbounds"][1],
+            json!({
+                "type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "mtu": 9000,
+                "stack": "system", "auto_route": true, "strict_route": false,
+                "route_address": ["198.51.100.0/24"], "include_package": ["com.Included"],
+            })
+        );
+        if let CompileTarget::AndroidLibbox {
+            exclude_packages, ..
+        } = &mut opts.target
+        {
+            exclude_packages.push("com.Excluded".into());
+        }
+        let plan = compile_to_singbox(&config, &opts);
+        assert!(plan.config_json["inbounds"].get(1).is_none());
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("mutually exclusive")));
     }
 }
 
@@ -838,18 +1384,7 @@ fn compile_proxy_node(node: &ProxyNode, domain_resolver: &Value) -> Result<Optio
                 }),
             );
             if bool_param("ws", false) {
-                let ws_path = node
-                    .params
-                    .get("ws-path")
-                    .cloned()
-                    .unwrap_or_else(|| "/".to_string());
-                obj.insert(
-                    "transport".to_string(),
-                    json!({
-                        "type": "ws",
-                        "path": ws_path
-                    }),
-                );
+                obj.insert("transport".to_string(), websocket_transport(node));
             }
         }
         ProxyProtocol::VMess => {
@@ -868,7 +1403,29 @@ fn compile_proxy_node(node: &ProxyNode, domain_resolver: &Value) -> Result<Optio
             obj.insert("server_port".to_string(), json!(node.port));
             obj.insert("uuid".to_string(), json!(uuid));
             obj.insert("alter_id".to_string(), json!(alter_id));
-            obj.insert("security".to_string(), json!("auto"));
+            let security = node
+                .params
+                .get("encrypt-method")
+                .or_else(|| node.params.get("cipher"))
+                .or_else(|| node.params.get("security"))
+                .map(String::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let security = match security.as_str() {
+                "" => "auto",
+                "chacha20-ietf-poly1305" => "chacha20-poly1305",
+                "auto" | "none" | "zero" | "aes-128-gcm" | "chacha20-poly1305" | "aes-128-ctr" => {
+                    &security
+                }
+                _ => {
+                    return Err(format!(
+                        "VMess node '{}' uses an unsupported cipher.",
+                        node.name
+                    ))
+                }
+            };
+            obj.insert("security".to_string(), json!(security));
             if tls_enabled {
                 obj.insert(
                     "tls".to_string(),
@@ -880,18 +1437,7 @@ fn compile_proxy_node(node: &ProxyNode, domain_resolver: &Value) -> Result<Optio
                 );
             }
             if bool_param("ws", false) {
-                let ws_path = node
-                    .params
-                    .get("ws-path")
-                    .cloned()
-                    .unwrap_or_else(|| "/".to_string());
-                obj.insert(
-                    "transport".to_string(),
-                    json!({
-                        "type": "ws",
-                        "path": ws_path
-                    }),
-                );
+                obj.insert("transport".to_string(), websocket_transport(node));
             }
         }
         ProxyProtocol::Hysteria2 => {
@@ -913,6 +1459,42 @@ fn compile_proxy_node(node: &ProxyNode, domain_resolver: &Value) -> Result<Optio
                 .and_then(|v| v.parse::<u64>().ok())
             {
                 obj.insert("down_mbps".to_string(), json!(dl));
+            }
+            if let Some(up) = node
+                .params
+                .get("upload-bandwidth")
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                obj.insert("up_mbps".to_string(), json!(up));
+            }
+            if let Some(kind) = node
+                .params
+                .get("obfs")
+                .filter(|kind| kind.eq_ignore_ascii_case("salamander"))
+            {
+                let password = node
+                    .params
+                    .get("obfs-password")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "节点 '{}' 的 Hysteria2 obfs 缺少 obfs-password。",
+                            node.name
+                        )
+                    })?;
+                obj.insert(
+                    "obfs".to_string(),
+                    json!({"type": kind.to_ascii_lowercase(), "password": password}),
+                );
+            } else if node
+                .params
+                .get("obfs")
+                .is_some_and(|kind| !kind.eq_ignore_ascii_case("none") && !kind.is_empty())
+            {
+                return Err(format!(
+                    "节点 '{}' 使用了不支持的 Hysteria2 obfs 类型。",
+                    node.name
+                ));
             }
             obj.insert(
                 "tls".to_string(),
@@ -1040,6 +1622,98 @@ fn compile_proxy_node(node: &ProxyNode, domain_resolver: &Value) -> Result<Optio
     Ok(Some(Value::Object(obj)))
 }
 
+fn websocket_transport(node: &ProxyNode) -> Value {
+    let mut transport = json!({
+        "type": "ws", "path": node.params.get("ws-path").map(String::as_str).unwrap_or("/")
+    });
+    if let Some(headers) = node.params.get("ws-headers") {
+        let headers = headers.trim();
+        let headers = headers
+            .strip_prefix('{')
+            .and_then(|value| value.strip_suffix('}'))
+            .or_else(|| {
+                headers
+                    .strip_prefix('(')
+                    .and_then(|value| value.strip_suffix(')'))
+            })
+            .unwrap_or(headers);
+        let headers: BTreeMap<_, _> = headers
+            .split('|')
+            .filter_map(|header| header.split_once([':', '=']))
+            .map(|(key, value)| (key.trim(), value.trim()))
+            .filter(|(key, _)| !key.is_empty())
+            .collect();
+        if !headers.is_empty() {
+            transport["headers"] = json!(headers);
+        }
+    }
+    transport
+}
+
+fn apply_node_detours(
+    nodes: &[&ProxyNode],
+    outbounds: &mut [Value],
+    tags: &BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    let by_tag: BTreeMap<_, _> = outbounds
+        .iter()
+        .enumerate()
+        .filter_map(|(i, outbound)| Some((outbound["tag"].as_str()?.to_owned(), i)))
+        .collect();
+    for node in nodes {
+        let Some(target) = node
+            .params
+            .get("underlying-proxy")
+            .map(|value| canonical_policy_tag(value.trim()))
+        else {
+            continue;
+        };
+        // An empty direct outbound cannot be used as a sing-box detour.
+        // The default dialer already gives underlying-proxy=DIRECT direct dialing.
+        if target == "DIRECT" {
+            continue;
+        }
+        let Some(&index) = by_tag.get(&node.name) else {
+            continue;
+        };
+        if matches!(
+            outbounds[index]["type"].as_str(),
+            Some("selector" | "urltest" | "direct")
+        ) {
+            continue;
+        }
+        let mut pending = vec![target];
+        let mut visited = BTreeSet::new();
+        let mut cyclic = false;
+        while let Some(tag) = pending.pop() {
+            if tag == node.name {
+                cyclic = true;
+                break;
+            }
+            if !visited.insert(tag) {
+                continue;
+            }
+            if let Some(&i) = by_tag.get(tag) {
+                if let Some(detour) = outbounds[i]["detour"].as_str() {
+                    pending.push(detour);
+                }
+                if let Some(members) = outbounds[i]["outbounds"].as_array() {
+                    pending.extend(members.iter().filter_map(Value::as_str));
+                }
+            }
+        }
+        if !tags.contains(target) || cyclic {
+            warnings.push(format!(
+                "节点 '{}' 的 underlying-proxy '{}' 无效或形成循环，已跳过。",
+                node.name, target
+            ));
+        } else {
+            outbounds[index]["detour"] = json!(target);
+        }
+    }
+}
+
 fn compile_proxy_group(
     group: &ProxyGroup,
     members: &[String],
@@ -1052,7 +1726,7 @@ fn compile_proxy_group(
                 .test_url
                 .clone()
                 .unwrap_or_else(|| config.general.proxy_test_url.clone());
-            let interval = format!("{}s", group.interval_secs.unwrap_or(300));
+            let interval = format!("{}s", group.interval_secs.unwrap_or(300).max(10));
             let tolerance = group.tolerance_ms.unwrap_or(50);
             json!({
                 "type": "urltest",
@@ -1083,6 +1757,21 @@ fn compile_proxy_group(
     }
 }
 
+fn rule_needs_dns_resolve(rule: &SurgeRule, depth: usize) -> bool {
+    match rule.kind {
+        RuleKind::GeoIp => true,
+        RuleKind::IpCidr | RuleKind::IpCidr6 => !rule.no_resolve,
+        RuleKind::And | RuleKind::Or | RuleKind::Not if depth < 16 => {
+            parse_logical_rule_clauses(rule).is_some_and(|clauses| {
+                clauses
+                    .iter()
+                    .any(|clause| rule_needs_dns_resolve(clause, depth + 1))
+            })
+        }
+        _ => false,
+    }
+}
+
 fn compile_single_rule(
     rule: &SurgeRule,
     should_reject: bool,
@@ -1092,6 +1781,47 @@ fn compile_single_rule(
     rule_sets: &mut Vec<Value>,
     warnings: &mut Vec<String>,
 ) -> Option<Value> {
+    let checkpoint = rule_sets.len();
+    let matcher = compile_rule_matcher(rule, opts, registered_rule_sets, rule_sets, warnings, 0);
+    let Some(mut matcher) = matcher else {
+        for discarded in rule_sets.drain(checkpoint..) {
+            if let Some(tag) = discarded["tag"].as_str() {
+                registered_rule_sets.remove(tag);
+            }
+        }
+        return None;
+    };
+    if should_reject {
+        matcher["action"] = json!("reject");
+    } else if let Some(out) = target_outbound {
+        matcher["outbound"] = json!(out);
+    }
+    Some(matcher)
+}
+
+fn compile_rule_matcher(
+    rule: &SurgeRule,
+    opts: &CompileOptions,
+    registered_rule_sets: &mut BTreeSet<String>,
+    rule_sets: &mut Vec<Value>,
+    warnings: &mut Vec<String>,
+    depth: usize,
+) -> Option<Value> {
+    let unsupported = |warnings: &mut Vec<String>| {
+        warnings.push(format!(
+            "L{}: 无法编译 {:?} 规则或其子规则，已跳过。",
+            rule.line_number, rule.kind
+        ));
+        None
+    };
+    let cidr = |pattern: &str, ipv6_only: bool| {
+        pattern
+            .trim()
+            .parse::<IpNet>()
+            .ok()
+            .or_else(|| pattern.trim().parse::<IpAddr>().ok().map(IpNet::from))
+            .filter(|net| !ipv6_only || matches!(net, IpNet::V6(_)))
+    };
     let mut obj = Map::new();
 
     match rule.kind {
@@ -1102,7 +1832,14 @@ fn compile_single_rule(
             );
         }
         RuleKind::DomainSuffix => {
-            let suffix = rule.pattern.trim_start_matches('.').to_ascii_lowercase();
+            let suffix = rule
+                .pattern
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            if suffix.is_empty() {
+                return unsupported(warnings);
+            }
             obj.insert("domain_suffix".to_string(), json!([suffix]));
         }
         RuleKind::DomainKeyword => {
@@ -1111,19 +1848,45 @@ fn compile_single_rule(
                 json!([rule.pattern.to_ascii_lowercase()]),
             );
         }
-        RuleKind::IpCidr | RuleKind::IpCidr6 => {
-            obj.insert("ip_cidr".to_string(), json!([rule.pattern]));
-        }
-        RuleKind::SrcIp => {
-            let cidr = if rule.pattern.contains('/') {
-                rule.pattern.clone()
-            } else {
-                format!("{}/32", rule.pattern)
+        RuleKind::IpCidr | RuleKind::IpCidr6 | RuleKind::SrcIp => {
+            let Some(cidr) = cidr(&rule.pattern, rule.kind == RuleKind::IpCidr6) else {
+                return unsupported(warnings);
             };
-            obj.insert("source_ip_cidr".to_string(), json!([cidr]));
+            let field = if rule.kind == RuleKind::SrcIp {
+                "source_ip_cidr"
+            } else {
+                "ip_cidr"
+            };
+            obj.insert(field.into(), json!([cidr.to_string()]));
+        }
+        RuleKind::And | RuleKind::Or | RuleKind::Not => {
+            if depth >= 16 {
+                return unsupported(warnings);
+            }
+            let Some(clauses) = parse_logical_rule_clauses(rule) else {
+                return unsupported(warnings);
+            };
+            let mut compiled = Vec::with_capacity(clauses.len());
+            for clause in clauses {
+                let Some(matcher) = compile_rule_matcher(
+                    &clause,
+                    opts,
+                    registered_rule_sets,
+                    rule_sets,
+                    warnings,
+                    depth + 1,
+                ) else {
+                    return unsupported(warnings);
+                };
+                compiled.push(matcher);
+            }
+            return Some(json!({
+                "type": "logical", "mode": if rule.kind == RuleKind::Or { "or" } else { "and" },
+                "invert": rule.kind == RuleKind::Not, "rules": compiled
+            }));
         }
         RuleKind::DestPort => {
-            if let Ok(port) = rule.pattern.parse::<u16>() {
+            if let Ok(port @ 1..=u16::MAX) = rule.pattern.parse::<u16>() {
                 obj.insert("port".to_string(), json!([port]));
             } else {
                 return None;
@@ -1134,6 +1897,24 @@ fn compile_single_rule(
         }
         RuleKind::ProcessPath => {
             obj.insert("process_path".to_string(), json!([rule.pattern]));
+        }
+        RuleKind::PackageName => {
+            let package = rule.pattern.trim();
+            if opts.target == CompileTarget::Desktop {
+                warnings.push(format!(
+                    "L{}: PACKAGE-NAME 仅适用于 Android，桌面端已跳过。",
+                    rule.line_number
+                ));
+                return None;
+            }
+            if !is_valid_android_package_name(package) {
+                warnings.push(format!(
+                    "L{}: PACKAGE-NAME 仅支持精确 Android 包名，不支持通配符，已跳过。",
+                    rule.line_number
+                ));
+                return None;
+            }
+            obj.insert("package_name".to_string(), json!([package]));
         }
         RuleKind::Protocol => {
             let proto = rule.pattern.to_ascii_lowercase();
@@ -1192,16 +1973,193 @@ fn compile_single_rule(
             }
             obj.insert("rule_set".to_string(), json!(["geoip-cn"]));
         }
-        _ => return None,
+        _ => return unsupported(warnings),
     }
-
-    if should_reject {
-        obj.insert("action".to_string(), json!("reject"));
-    } else if let Some(out) = target_outbound {
-        obj.insert("outbound".to_string(), json!(out));
-    } else {
-        return None;
-    }
-
     Some(Value::Object(obj))
+}
+
+#[cfg(test)]
+mod profile_upgrade_tests {
+    use super::*;
+    use surge_conf::parse_surge_conf_raw;
+
+    const PROFILE: &str = r#"
+[General]
+http-listen = 127.0.0.1:0
+socks5-listen = 0
+test-timeout = 400
+ipv6 = true
+encrypted-dns-server = http://unsupported.test, https://dns.example:8443/custom
+tun-included-routes = 198.18.0.0/15, 2001:db8::/32
+tun-excluded-routes = 10.0.0.0/8
+[Host]
+pinned.example = 192.0.2.7
+*.pinned.example = 192.0.2.8
+[Proxy]
+Hop = socks5, 203.0.113.9, 1080
+VM = vmess, 203.0.113.1, 443, username=61bb9eaa-c04c-455f-b829-fd47552b8f53, encrypt-method=" CHACHA20-IETF-POLY1305 ", ws=true, ws-headers="Host:front.example|Cookie:a=1; b=2|User-Agent:agent,agent (platform)", underlying-proxy=Hop
+Invalid = vmess, 203.0.113.4, 443, username=61bb9eaa-c04c-455f-b829-fd47552b8f53, cipher=unsupported
+TR = trojan, 203.0.113.2, 443, password=fixture, ws=true, ws-headers=Host:tr.example, underlying-proxy=missing
+HY = hysteria2, 203.0.113.3, 443, password=fixture, obfs=salamander, obfs-password=obfuscated, upload-bandwidth=50
+[Proxy Group]
+Earlier = url-test, Hop, interval=2
+Preferred = select, VM
+[Rule]
+DOMAIN-SUFFIX,domestic.example,DIRECT
+DOMAIN-SUFFIX,.,DIRECT
+AND,((DOMAIN,example.com),(OR,((DEST-PORT,443),(NOT,((SRC-IP,2001:db8::5)))))),Preferred
+OR,((DOMAIN,safe.example),(UNSUPPORTED,example)),DIRECT
+IP-CIDR6,2001:db8::2,DIRECT
+SRC-IP,not-an-address,DIRECT
+FINAL,Preferred
+"#;
+
+    #[test]
+    fn compiles_dns_hosts_dns_split_routes_logical_rules_and_node_options() {
+        let mut config = parse_surge_conf_raw(PROFILE);
+        let duplicates = parse_surge_conf_raw(concat!("[Proxy]\n", "VM = vmess, 203.0.113.4, 443, username=61bb9eaa-c04c-455f-b829-fd47552b8f53, underlying-proxy=TR"));
+        config.proxies.extend(duplicates.proxies);
+        assert_eq!(config.general.test_timeout_secs, 60);
+        assert_eq!(
+            parse_surge_conf_raw("[General]\ntest-timeout=0")
+                .general
+                .test_timeout_secs,
+            1
+        );
+        assert_eq!(parse_listen_port(&config.general.http_listen, 6152), 6152);
+        assert_eq!(parse_listen_port(&config.general.socks5_listen, 6153), 6153);
+        let opts = CompileOptions {
+            tun_enabled: true,
+            ..Default::default()
+        };
+        let plan = compile_to_singbox(&config, &opts);
+        assert!(plan.warnings.iter().any(|w| w.contains("端口 0")));
+        assert!(plan.warnings.iter().any(|w| w.contains("子规则")));
+        assert!(plan.warnings.iter().any(|w| w.contains("SrcIp")));
+        assert!(plan.warnings.iter().any(|w| w.contains("underlying-proxy")));
+        let json = &plan.config_json;
+        assert_eq!(json["dns"]["servers"][1]["detour"], "Preferred");
+        assert_eq!(json["dns"]["servers"][1]["path"], "/custom");
+        assert_eq!(json["dns"]["servers"][1]["server_port"], 8443);
+        assert_eq!(
+            json["dns"]["servers"][2]["predefined"]["pinned.example"],
+            json!(["192.0.2.7"])
+        );
+        assert_eq!(json["dns"]["rules"][0]["server"], "dns-hosts");
+        assert_eq!(
+            json["dns"]["rules"][1]["domain_suffix"],
+            json!([".pinned.example"])
+        );
+        assert_eq!(json["dns"]["rules"][1]["action"], "predefined");
+        assert_eq!(json["dns"]["rules"][2]["server"], "dns-local");
+        assert_eq!(json["dns"]["final"], "dns-remote");
+        let tun = json["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|inbound| inbound["tag"] == "tun-in")
+            .unwrap();
+        assert_eq!(
+            tun["route_address"],
+            json!(["198.18.0.0/15", "2001:db8::/32"])
+        );
+        assert_eq!(tun["route_exclude_address"], json!(["10.0.0.0/8"]));
+        let nodes = json["outbounds"].as_array().unwrap();
+        let node = |tag| nodes.iter().find(|node| node["tag"] == tag).unwrap();
+        assert_eq!(node("VM")["transport"]["headers"]["Host"], "front.example");
+        assert_eq!(node("VM")["security"], "chacha20-poly1305");
+        assert_eq!(node("VM")["transport"]["headers"]["Cookie"], "a=1; b=2");
+        assert_eq!(
+            node("VM")["transport"]["headers"]["User-Agent"],
+            "agent,agent (platform)"
+        );
+        assert_eq!(nodes.iter().filter(|node| node["tag"] == "VM").count(), 1);
+        assert!(!nodes.iter().any(|node| node["tag"] == "Invalid"));
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unsupported cipher")));
+        assert_eq!(node("VM")["detour"], "Hop");
+        assert_eq!(node("TR")["transport"]["headers"]["Host"], "tr.example");
+        assert!(node("TR").get("detour").is_none());
+        assert_eq!(node("HY")["obfs"]["password"], "obfuscated");
+        assert_eq!(node("HY")["up_mbps"], 50);
+        assert_eq!(node("Earlier")["interval"], "10s");
+
+        let rules = json["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[2]["ip_is_private"], true);
+        assert!(rules
+            .iter()
+            .all(|rule| rule["domain_suffix"] != json!([""])));
+        let resolves: Vec<_> = rules
+            .iter()
+            .filter(|rule| rule["action"] == "resolve")
+            .collect();
+        assert_eq!(resolves[0]["domain"], json!(["pinned.example"]));
+        assert_eq!(resolves[0]["server"], "dns-hosts");
+        assert_eq!(
+            resolves[1]["rules"][0]["domain_suffix"],
+            json!([".pinned.example"])
+        );
+        assert_eq!(resolves[2]["server"], "dns-local");
+        assert_eq!(resolves[2]["invert"], true);
+        let logical = rules
+            .iter()
+            .find(|rule| rule["type"] == "logical" && rule["outbound"] == "Preferred")
+            .unwrap();
+        let negated = &logical["rules"][1]["rules"][1];
+        assert_eq!(negated["invert"], true);
+        assert_eq!(negated["rules"][0]["source_ip_cidr"][0], "2001:db8::5/128");
+        assert_eq!(rules.last().unwrap()["ip_cidr"][0], "2001:db8::2/128");
+        let direct = compile_to_singbox(
+            &config,
+            &CompileOptions {
+                outbound_mode: OutboundMode::Direct,
+                ..opts
+            },
+        );
+        assert_eq!(direct.config_json["dns"]["final"], "dns-local");
+        assert_eq!(direct.config_json["dns"]["rules"], json!([]));
+    }
+
+    #[test]
+    fn dns_detour_skips_rejected_groups_for_global_and_fallback() {
+        let config = parse_surge_conf_raw(
+            "[Proxy]\nNode = socks5, 203.0.113.1, 1080\n[Proxy Group]\nRejecting = select, REJECT, Node\nWorking = select, Node\n[Rule]\nFINAL,Rejecting"
+        );
+        for outbound_mode in [OutboundMode::Rule, OutboundMode::Global] {
+            let opts = CompileOptions {
+                outbound_mode,
+                selected_policies: BTreeMap::from([("GLOBAL".into(), "Rejecting".into())]),
+                ..Default::default()
+            };
+            let compiled = compile_to_singbox(&config, &opts);
+            assert_eq!(
+                compiled.config_json["dns"]["servers"][1]["detour"],
+                "Working"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local sing-box binary in SURGE_TEST_SING_BOX"]
+    fn real_kernel_checks_dns_and_logical_routes() {
+        let binary = std::env::var_os("SURGE_TEST_SING_BOX").expect("local sing-box binary");
+        let plan = compile_to_singbox(&parse_surge_conf_raw(PROFILE), &CompileOptions::default());
+        let data = tempfile::tempdir().unwrap();
+        let config = data.path().join("candidate.json");
+        std::fs::write(&config, serde_json::to_vec(&plan.config_json).unwrap()).unwrap();
+        let output = std::process::Command::new(binary)
+            .arg("check")
+            .arg("-c")
+            .arg(config)
+            .current_dir(data.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

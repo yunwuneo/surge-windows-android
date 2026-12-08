@@ -1,12 +1,10 @@
+use super::is_public_http_ip;
 use anyhow::{anyhow, ensure, Context, Result};
 use bytes::{Bytes, BytesMut};
 use http::{header, HeaderMap, Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use std::{
-    net::{IpAddr, Ipv4Addr},
-    time::Duration,
-};
+use std::{net::IpAddr, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
 use url::{Host, Url};
 
@@ -167,29 +165,6 @@ async fn public_destination(url: &Url, port: u16) -> Result<IpAddr> {
                 }
             }
             selected.context("HTTP client hostname has no addresses")
-        }
-    }
-}
-
-pub fn is_public_http_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !(ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_documentation()
-                || ip == Ipv4Addr::BROADCAST
-                || a == 0
-                || a >= 224
-                || (a == 100 && (64..=127).contains(&b))
-                || (a == 192 && b == 0 && c == 0)
-                || (a == 198 && matches!(b, 18 | 19)))
-        }
-        IpAddr::V6(ip) => {
-            let [a, b, ..] = ip.segments();
-            // Global unicast only. Exclude documentation and IPv4 transition ranges.
-            a & 0xe000 == 0x2000 && a != 0x2002 && !(a == 0x2001 && (b <= 0x01ff || b == 0x0db8))
         }
     }
 }

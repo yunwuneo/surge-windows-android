@@ -11,7 +11,7 @@ use std::error::Error;
 use std::fs;
 use std::future::Future;
 use std::io::{self, Read};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +23,7 @@ use surge_conf::{
 pub(crate) const MAX_RULESET_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_RULESET_CACHE_BYTES: usize = MAX_RULESET_BYTES * 8;
 const MAX_POLICY_PATH_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_PROFILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_UPDATE_INTERVAL: u64 = 43_200;
 pub(crate) const MAX_UPDATE_INTERVAL_SECS: u64 = 30 * 86_400;
@@ -58,6 +59,12 @@ pub struct RuleSetEntryBreakdown {
     pub domain_keywords: usize,
     pub ip_cidrs: usize,
     pub process_names: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub package_names: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,7 +313,7 @@ fn collect_specs(config: &SurgeConfig) -> BTreeMap<String, ResourceSpec> {
     specs
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     use std::fmt::Write;
 
     let mut hex = String::with_capacity(64);
@@ -331,13 +338,38 @@ fn sensitive_segment(segment: &str) -> bool {
 }
 
 fn display_segments(url: &Url) -> impl Iterator<Item = (&str, bool)> {
+    path_segments_with_sensitivity(url, sensitive_segment)
+}
+
+pub(crate) fn has_sensitive_filename(url: &Url) -> bool {
+    path_segments_with_sensitivity(url, |segment| {
+        let decoded = percent_encoding::percent_decode_str(segment).decode_utf8_lossy();
+        // Escaped spaces and path separators can occur in ordinary filenames.
+        // Continue to check every decoded component and the enclosing path context.
+        sensitive_segment(&decoded) || decoded.split('/').any(sensitive_segment)
+    })
+    .last()
+    .is_some_and(|(segment, sensitive)| {
+        sensitive
+            || references_url_credentials(segment, url)
+            || references_url_credentials(
+                &percent_encoding::percent_decode_str(segment).decode_utf8_lossy(),
+                url,
+            )
+    })
+}
+
+fn path_segments_with_sensitivity(
+    url: &Url,
+    detect_sensitive: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = (&str, bool)> {
     url.path_segments()
         .into_iter()
         .flatten()
         .filter(|segment| !segment.is_empty())
-        .scan(false, |after_secret_key, segment| {
+        .scan(false, move |after_secret_key, segment| {
             let is_version = matches!(segment.as_bytes(), [b'v' | b'V', b'1'..=b'9']);
-            let sensitive = (!is_version && *after_secret_key) || sensitive_segment(segment);
+            let sensitive = (!is_version && *after_secret_key) || detect_sensitive(segment);
             if !is_version {
                 *after_secret_key =
                     url::form_urlencoded::parse(segment.as_bytes()).any(|(key, value)| {
@@ -457,10 +489,11 @@ fn redact_reference(value: &str, raw_url: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum CacheError {
     Network,
+    BlockedAddress,
     Redirect,
     BadStatus,
     InvalidContent,
@@ -474,6 +507,7 @@ impl CacheError {
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::Network => "远程资源连接或读取失败",
+            Self::BlockedAddress => "远程资源域名解析到非公网地址",
             Self::Redirect => "远程资源重定向被拒绝",
             Self::BadStatus => "远程服务器返回了意外的 HTTP 状态",
             Self::InvalidContent => "远程资源未包含有效的 Surge 条目",
@@ -788,12 +822,14 @@ impl ResourceState {
                         domain_keywords: rules.domain_keywords.len(),
                         ip_cidrs: rules.ip_cidrs.len(),
                         process_names: rules.process_names.len(),
+                        package_names: rules.package_names.len(),
                     };
                     let count = breakdown.domains
                         + breakdown.domain_suffixes
                         + breakdown.domain_keywords
                         + breakdown.ip_cidrs
-                        + breakdown.process_names;
+                        + breakdown.process_names
+                        + breakdown.package_names;
                     (Some(count), Some(breakdown))
                 }
                 Some(PayloadData::Proxies(proxies)) => (Some(proxies.len()), None),
@@ -1069,48 +1105,22 @@ impl StagedResource {
     }
 }
 
-fn private_addr(addr: IpAddr) -> bool {
-    match addr {
-        IpAddr::V4(addr) => {
-            let [first, second, ..] = addr.octets();
-            addr.is_private()
-                || addr.is_loopback()
-                || addr.is_link_local()
-                || addr.is_multicast()
-                || addr.is_broadcast()
-                || first == 0
-                || (first == 100 && (64..=127).contains(&second))
-        }
-        IpAddr::V6(addr) => addr.to_ipv4_mapped().map_or_else(
-            || {
-                addr.is_loopback()
-                    || addr.is_unspecified()
-                    || addr.is_unicast_link_local()
-                    || addr.is_unique_local()
-                    || addr.is_multicast()
-            },
-            |addr| private_addr(addr.into()),
-        ),
-    }
-}
-
-fn host_ip(url: &Url) -> Option<IpAddr> {
-    match url.host()? {
-        url::Host::Ipv4(addr) => Some(addr.into()),
-        url::Host::Ipv6(addr) => Some(addr.into()),
-        url::Host::Domain(_) => None,
-    }
-}
-
 fn localhost_name(url: &Url) -> bool {
     url.host_str().is_some_and(|host| {
         let host = host.trim_end_matches('.');
-        host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost")
+        host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
     })
 }
 
 fn is_public_origin(url: &Url) -> bool {
-    !localhost_name(url) && !host_ip(url).is_some_and(private_addr)
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            host.trim_end_matches('.').contains('.') && !localhost_name(url)
+        }
+        Some(url::Host::Ipv4(addr)) => surge_mitm::script::is_public_http_ip(addr.into()),
+        Some(url::Host::Ipv6(addr)) => surge_mitm::script::is_public_http_ip(addr.into()),
+        None => false,
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1121,7 +1131,10 @@ fn public_addresses(
     addresses: impl Iterator<Item = SocketAddr>,
 ) -> Result<reqwest::dns::Addrs, Box<dyn Error + Send + Sync>> {
     let addresses: Vec<_> = addresses.collect();
-    if addresses.iter().any(|addr| private_addr(addr.ip())) {
+    if addresses
+        .iter()
+        .any(|addr| !surge_mitm::script::is_public_http_ip(addr.ip()))
+    {
         return Err(BlockedAddressError.into());
     }
     Ok(Box::new(addresses.into_iter()))
@@ -1138,34 +1151,10 @@ impl reqwest::dns::Resolve for PublicDns {
     }
 }
 
-#[derive(Debug)]
-struct ScriptDns;
-
-impl reqwest::dns::Resolve for ScriptDns {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(async move {
-            let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            if addresses
-                .iter()
-                .any(|addr| !surge_mitm::script::is_public_http_ip(addr.ip()))
-            {
-                return Err(Box::new(BlockedAddressError) as Box<dyn Error + Send + Sync>);
-            }
-            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
-fn script_origin_permitted(url: &Url) -> bool {
+fn public_http_origin(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && url.port_or_known_default().is_some_and(|port| port != 0)
-        && match url.host() {
-            Some(url::Host::Domain(host)) => {
-                host.trim_end_matches('.').contains('.') && !localhost_name(url)
-            }
-            Some(_) => host_ip(url).is_some_and(surge_mitm::script::is_public_http_ip),
-            None => false,
-        }
+        && is_public_origin(url)
 }
 
 fn redirect_permitted(public_origin: bool, previous: &[Url], next: &Url) -> bool {
@@ -1176,17 +1165,12 @@ fn redirect_permitted(public_origin: bool, previous: &[Url], next: &Url) -> bool
 }
 
 fn http_client(initial: &Url, mixed_port: Option<u16>) -> Result<Client, CacheError> {
-    http_client_with_policy(initial, mixed_port, false)
-}
-
-fn http_client_with_policy(
-    initial: &Url,
-    mixed_port: Option<u16>,
-    script: bool,
-) -> Result<Client, CacheError> {
     let mut builder = Client::builder()
         .no_proxy()
-        .user_agent("Surge/5.0 surge-windows/0.1.0")
+        .user_agent(concat!(
+            "Surge/5.0 surge-windows/",
+            env!("CARGO_PKG_VERSION")
+        ))
         .connect_timeout(Duration::from_secs(5))
         .timeout(HTTP_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none());
@@ -1196,8 +1180,6 @@ fn http_client_with_policy(
             CacheError::Network
         })?;
         builder = builder.proxy(proxy);
-    } else if script {
-        builder = builder.dns_resolver(Arc::new(ScriptDns));
     } else if is_public_origin(initial) {
         builder = builder.dns_resolver(Arc::new(PublicDns));
     }
@@ -1230,8 +1212,59 @@ struct RemoteReply {
     body: Result<Vec<u8>, CacheError>,
 }
 
+fn classify_connect_error(error: reqwest::Error) -> CacheError {
+    let mut source: Option<&dyn Error> = Some(&error);
+    while let Some(cause) = source {
+        if cause.is::<BlockedAddressError>() {
+            return CacheError::BlockedAddress;
+        }
+        source = cause.source();
+    }
+    if error.is_builder() {
+        CacheError::InvalidContent
+    } else {
+        CacheError::Network
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DownloadPolicy {
+    limit: usize,
+    reject_html: bool,
+    #[cfg(test)]
+    allow_test_fixture: bool,
+}
+
+impl DownloadPolicy {
+    fn resource(spec: &ResourceSpec) -> Self {
+        Self {
+            limit: spec.download_limit(),
+            reject_html: spec.is_script(),
+            #[cfg(test)]
+            allow_test_fixture: !spec.is_script(),
+        }
+    }
+
+    fn profile() -> Self {
+        Self {
+            limit: MAX_PROFILE_BYTES,
+            reject_html: true,
+            #[cfg(test)]
+            allow_test_fixture: true,
+        }
+    }
+
+    fn permits(self, url: &Url) -> bool {
+        #[cfg(test)]
+        if self.allow_test_fixture && tests::fixture_origin(url) {
+            return true;
+        }
+        public_http_origin(url)
+    }
+}
+
 async fn download_once(
-    spec: &ResourceSpec,
+    policy: DownloadPolicy,
     url: Url,
     client: &Client,
     etag: Option<&str>,
@@ -1242,40 +1275,14 @@ async fn download_once(
     let first = tokio::time::timeout_at(deadline, send(client, &url, etag, modified))
         .await
         .map_err(|_| CacheError::Network)?
-        .map_err(|error| {
-            let mut source: Option<&dyn Error> = Some(&error);
-            while let Some(cause) = source {
-                if cause.is::<BlockedAddressError>() {
-                    return CacheError::Redirect;
-                }
-                source = cause.source();
-            }
-            if error.is_builder() {
-                CacheError::InvalidContent
-            } else {
-                CacheError::Network
-            }
-        })?;
-    // Once an HTTP response arrives, follow only its permitted redirects on the same path.
-    // Distinguish a failure before any response from errors after headers.
+        .map_err(classify_connect_error)?;
+    // Follow only permitted redirects. Transport failures on those hops can retry via mixed.
     let response = tokio::time::timeout_at(
         deadline,
-        follow_redirects(
-            client,
-            url,
-            first,
-            etag,
-            modified,
-            via_mixed,
-            spec.is_script(),
-        ),
+        follow_redirects(client, url, first, etag, modified, via_mixed, policy),
     )
     .await
-    .map_err(|_| CacheError::Redirect)?
-    .map_err(|error| match error {
-        CacheError::Network => CacheError::Redirect,
-        other => other,
-    })?;
+    .map_err(|_| CacheError::Network)??;
     let status = response.status();
     let headers = response.headers();
     let etag = headers
@@ -1293,7 +1300,7 @@ async fn download_once(
                     .to_string(),
             )
         });
-    let html = spec.is_script()
+    let html = policy.reject_html
         && headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
@@ -1305,7 +1312,7 @@ async fn download_once(
     let body = if html && status == StatusCode::OK {
         Err(CacheError::InvalidContent)
     } else if status == StatusCode::OK {
-        tokio::time::timeout_at(deadline, response_body(response, spec.download_limit()))
+        tokio::time::timeout_at(deadline, response_body(response, policy.limit))
             .await
             .unwrap_or(Err(CacheError::Network))
     } else {
@@ -1326,31 +1333,48 @@ async fn download(
     mixed_port: impl Future<Output = Option<u16>>,
 ) -> Result<RemoteReply, CacheError> {
     let url = Url::parse(&spec.url).map_err(|_| CacheError::Network)?;
-    if spec.is_script() && !script_origin_permitted(&url) {
+    let policy = DownloadPolicy::resource(spec);
+    if !policy.permits(&url) {
         return Err(CacheError::Redirect);
     }
-    let client = http_client_with_policy(&url, None, spec.is_script())?;
-    download_with_client(spec, url, &client, etag, modified, mixed_port).await
+    let client = http_client(&url, None)?;
+    download_with_client(policy, url, &client, etag, modified, mixed_port).await
+}
+
+pub(crate) async fn download_profile(
+    url: Url,
+    mixed_port: impl Future<Output = Option<u16>>,
+) -> Result<String, CacheError> {
+    let policy = DownloadPolicy::profile();
+    if !policy.permits(&url) {
+        return Err(CacheError::BlockedAddress);
+    }
+    let client = http_client(&url, None)?;
+    let reply = download_with_client(policy, url, &client, None, None, mixed_port).await?;
+    if reply.status != StatusCode::OK {
+        return Err(CacheError::BadStatus);
+    }
+    String::from_utf8(reply.body?).map_err(|_| CacheError::InvalidContent)
 }
 
 async fn download_with_client(
-    spec: &ResourceSpec,
+    policy: DownloadPolicy,
     url: Url,
     client: &Client,
     etag: Option<&str>,
     modified: Option<&str>,
     mixed_port: impl Future<Output = Option<u16>>,
 ) -> Result<RemoteReply, CacheError> {
-    let direct = download_once(spec, url.clone(), client, etag, modified, false).await;
+    let direct = download_once(policy, url.clone(), client, etag, modified, false).await;
     let transport_failed = match &direct {
-        Err(CacheError::Network) => true,
+        Err(CacheError::Network | CacheError::BlockedAddress) => true,
         Ok(reply) => matches!(reply.body, Err(CacheError::Network)),
         Err(_) => false,
     };
-    if transport_failed && !spec.is_script() && is_public_origin(&url) {
+    if transport_failed && is_public_origin(&url) {
         if let Some(port) = mixed_port.await {
             let client = http_client(&url, Some(port))?;
-            return download_once(spec, url, &client, etag, modified, true).await;
+            return download_once(policy, url, &client, etag, modified, true).await;
         }
     }
     direct
@@ -1363,9 +1387,9 @@ async fn follow_redirects(
     etag: Option<&str>,
     modified: Option<&str>,
     via_mixed: bool,
-    script: bool,
+    policy: DownloadPolicy,
 ) -> Result<reqwest::Response, CacheError> {
-    let public_origin = is_public_origin(&initial);
+    let public_origin = via_mixed || is_public_origin(&initial);
     let mut previous = vec![initial];
     while matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
         let current = previous.last().expect("initial resource URL");
@@ -1376,24 +1400,17 @@ async fn follow_redirects(
             .ok_or(CacheError::Redirect)?;
         let next = current.join(location).map_err(|_| CacheError::Redirect)?;
         if !redirect_permitted(public_origin, &previous, &next)
-            || (script && !script_origin_permitted(&next))
+            || (policy.reject_html && !policy.permits(&next))
         {
             return Err(CacheError::Redirect);
         }
-        if let (true, true, Some(url::Host::Domain(host))) = (via_mixed, public_origin, next.host())
-        {
-            // An HTTP proxy resolves hostnames itself. Reject redirects that resolve locally
-            // before forwarding them to the mixed listener.
-            let addresses =
-                tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host, 0)))
-                    .await
-                    .map_err(|_| CacheError::Redirect)?
-                    .map_err(|_| CacheError::Redirect)?;
-            let _ = public_addresses(addresses).map_err(|_| CacheError::Redirect)?;
-        }
-        response = send(client, &next, etag, modified)
-            .await
-            .map_err(|_| CacheError::Network)?;
+        response =
+            send(client, &next, etag, modified).await.map_err(
+                |error| match classify_connect_error(error) {
+                    CacheError::BlockedAddress => CacheError::Redirect,
+                    other => other,
+                },
+            )?;
         previous.push(next);
     }
     Ok(response)
@@ -1567,9 +1584,22 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
+    static FIXTURE_PORTS: std::sync::LazyLock<parking_lot::Mutex<BTreeSet<u16>>> =
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new(BTreeSet::new()));
+
+    pub(super) fn fixture_origin(url: &Url) -> bool {
+        url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url
+                .port()
+                .is_some_and(|port| FIXTURE_PORTS.lock().contains(&port))
+    }
+
     pub(crate) async fn listener() -> (TcpListener, String) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        FIXTURE_PORTS.lock().insert(addr.port());
+        let origin = format!("http://{addr}");
         (listener, origin)
     }
 
@@ -1650,7 +1680,7 @@ pub(crate) mod tests {
             let previous = resources.remove(&spec.id).unwrap();
             let validator = previous.meta.etag.clone();
             let response = download_with_client(
-                &spec,
+                DownloadPolicy::resource(&spec),
                 initial.clone(),
                 &client,
                 validator.as_deref(),
@@ -1758,7 +1788,16 @@ pub(crate) mod tests {
             let response = send(&client, &initial, None, None).await.unwrap();
             assert!(
                 matches!(
-                    follow_redirects(&client, initial, response, None, None, false, false).await,
+                    follow_redirects(
+                        &client,
+                        initial,
+                        response,
+                        None,
+                        None,
+                        false,
+                        DownloadPolicy::profile()
+                    )
+                    .await,
                     Err(CacheError::Redirect)
                 ),
                 "{address}"
@@ -1827,30 +1866,203 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn dns_policy_error_never_uses_available_mixed_proxy() {
+    async fn dns_policy_error_uses_mixed_for_public_script_and_blocks_private_redirect() {
         let (mixed, _) = listener().await;
         let port = mixed.local_addr().unwrap().port();
-        let url = Url::parse("http://fixture.example/rules.list").unwrap();
-        let profile = surge_conf::parse_surge_conf_raw(&format!("[Rule]\nRULE-SET,{url},DIRECT"));
+        let url = Url::parse("http://fixture.example/first.js").unwrap();
+        let profile = surge_conf::parse_surge_conf_raw(&format!(
+            "[Script]\nfixture = type=http-request, pattern=.*, script-path={url}"
+        ));
         let spec = collect_specs(&profile).into_values().next().unwrap();
-        for address in ["127.0.0.1:0", "169.254.169.254:0"] {
-            let client = Client::builder()
-                .no_proxy()
-                .dns_resolver(Arc::new(FixtureDns(Some(address.parse().unwrap()))))
-                .build()
-                .unwrap();
-            let mut attempted_mixed = false;
-            let result = tokio::time::timeout(
-                Duration::from_millis(500),
-                download_with_client(&spec, url.clone(), &client, None, None, async {
-                    attempted_mixed = true;
-                    Some(port)
-                }),
+        let client = Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(FixtureDns(Some("127.0.0.1:0".parse().unwrap()))))
+            .build()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, headers) = request(&mixed).await;
+            assert!(headers.starts_with("get http://fixture.example/first.js "));
+            reply(
+                stream,
+                "302 Found",
+                "Location: http://public.example/second.js\r\n",
+                "",
             )
             .await;
-            assert!(!attempted_mixed, "{address}");
-            assert!(matches!(result, Ok(Err(CacheError::Redirect))), "{address}");
+            let (stream, headers) = request(&mixed).await;
+            assert!(headers.starts_with("get http://public.example/second.js "));
+            reply(
+                stream,
+                "302 Found",
+                "Location: http://localhost/blocked\r\n",
+                "",
+            )
+            .await;
+        });
+        let result = download_with_client(
+            DownloadPolicy::resource(&spec),
+            url,
+            &client,
+            None,
+            None,
+            async { Some(port) },
+        )
+        .await;
+        assert!(matches!(result, Err(CacheError::Redirect)));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_literals_do_not_reach_the_network_or_mixed_proxy() {
+        for url in [
+            "http://localhost/rules",
+            "http://10.0.0.1/rules",
+            "http://[::1]/rules",
+        ] {
+            let config =
+                surge_conf::parse_surge_conf_raw(&format!("[Rule]\nRULE-SET,{url},DIRECT"));
+            let spec = collect_specs(&config).into_values().next().unwrap();
+            let result = download(&spec, None, None, async {
+                panic!("private origin used mixed")
+            })
+            .await;
+            assert!(matches!(result, Err(CacheError::Redirect)), "{url}");
         }
+    }
+
+    #[tokio::test]
+    async fn profile_download_rejects_private_origins_redirects_html_and_oversize() {
+        for url in [
+            "http://localhost/profile.conf",
+            "https://192.168.1.1/profile.conf",
+            "http://[::ffff:127.0.0.1]/profile.conf",
+            "file:///profile.conf",
+        ] {
+            assert!(matches!(
+                download_profile(Url::parse(url).unwrap(), async {
+                    panic!("unexpected mixed fallback")
+                })
+                .await,
+                Err(CacheError::BlockedAddress)
+            ));
+        }
+        let (http, origin) = listener().await;
+        let server = tokio::spawn(async move {
+            let (stream, _) = request(&http).await;
+            reply(
+                stream,
+                "302 Found",
+                "Location: http://localhost/share\r\n",
+                "",
+            )
+            .await;
+            let (stream, _) = request(&http).await;
+            reply(
+                stream,
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<html></html>",
+            )
+            .await;
+            let (mut stream, _) = request(&http).await;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        MAX_PROFILE_BYTES + 1
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        for expected in [
+            CacheError::Redirect,
+            CacheError::InvalidContent,
+            CacheError::TooLarge,
+        ] {
+            let error = download_profile(Url::parse(&origin).unwrap(), async { None })
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn profile_download_can_use_the_running_mixed_proxy_after_transport_failure() {
+        let (mixed, _) = listener().await;
+        let port = mixed.local_addr().unwrap().port();
+        let url = Url::parse("http://fixture.example/profile.conf").unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(FixtureDns(None)))
+            .build()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, headers) = request(&mixed).await;
+            assert!(headers.starts_with("get http://fixture.example/profile.conf "));
+            reply(stream, "200 OK", "", "[Rule]\nFINAL,DIRECT").await;
+        });
+        let response =
+            download_with_client(DownloadPolicy::profile(), url, &client, None, None, async {
+                Some(port)
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.body.unwrap(), b"[Rule]\nFINAL,DIRECT");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_mixed_after_a_permitted_redirect_loses_its_connection() {
+        let (origin, _) = listener().await;
+        let url = Url::parse(&format!(
+            "http://fixture.example:{}/first",
+            origin.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .resolve("fixture.example", origin.local_addr().unwrap())
+            .dns_resolver(Arc::new(FixtureDns(None)))
+            .build()
+            .unwrap();
+        let (mixed, _) = listener().await;
+        let port = mixed.local_addr().unwrap().port();
+        let direct = tokio::spawn(async move {
+            let (stream, _) = request(&origin).await;
+            reply(
+                stream,
+                "302 Found",
+                "Location: http://redirect.example/second\r\n",
+                "",
+            )
+            .await;
+        });
+        let proxy = tokio::spawn(async move {
+            let (stream, headers) = request(&mixed).await;
+            assert!(headers.contains("fixture.example:"));
+            reply(
+                stream,
+                "302 Found",
+                "Location: http://redirect.example/second\r\n",
+                "",
+            )
+            .await;
+            let (stream, headers) = request(&mixed).await;
+            assert!(headers.starts_with("get http://redirect.example/second "));
+            reply(stream, "200 OK", "", "[Rule]\nFINAL,DIRECT").await;
+        });
+        let response =
+            download_with_client(DownloadPolicy::profile(), url, &client, None, None, async {
+                Some(port)
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.body.unwrap(), b"[Rule]\nFINAL,DIRECT");
+        direct.await.unwrap();
+        proxy.await.unwrap();
     }
 
     #[tokio::test]
@@ -1871,10 +2083,16 @@ pub(crate) mod tests {
             .dns_resolver(Arc::new(FixtureDns(None)))
             .build()
             .unwrap();
-        let response =
-            download_with_client(&spec, url, &client, None, None, async { Some(mixed_port) })
-                .await
-                .unwrap();
+        let response = download_with_client(
+            DownloadPolicy::resource(&spec),
+            url,
+            &client,
+            None,
+            None,
+            async { Some(mixed_port) },
+        )
+        .await
+        .unwrap();
         assert_eq!(response.body.unwrap(), b"DOMAIN,through-mixed.example");
         server.await.unwrap();
 

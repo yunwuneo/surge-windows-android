@@ -1,19 +1,23 @@
 use crate::remote_cache::sanitize_url_label;
 use crate::OutboundMode;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use surge_conf::{
-    evaluate_rules_with_rulesets, resolve_policy_chain, CachedRuleSet, RuleEvalInput, RuleKind,
-    RuleTraceResult, SurgeConfig, SurgeRule,
+    evaluate_rules_with_rulesets, is_valid_android_package_name, resolve_policy_chain,
+    CachedRuleSet, RuleEvalInput, RuleKind, RuleTraceResult, SurgeConfig, SurgeRule,
 };
 use surge_mitm::{
-    events::is_sensitive_header, HttpInspectionInfo, MitmRequestEvent, RawHeaderEntry,
+    events::is_sensitive_header, CapturedBodyData, HttpInspectionInfo, MitmRequestEvent,
+    RawHeaderEntry, MAX_CAPTURED_BODY_BYTES,
 };
 
 const MAX_RECENT_REQUESTS: usize = 400;
+const BODY_CACHE_BUDGET: usize = 16 * 1024 * 1024;
+const MAX_MITM_LEG1_KEYS: usize = 4096;
 const MAX_TRAFFIC_SAMPLES: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,9 +35,23 @@ pub struct TrackedRequest {
     pub target_host: String,
     pub target_ip: Option<String>,
     pub target_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_rule_payload: Option<String>,
     pub network: String,
     pub process_name: String,
     pub process_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
     pub policy_chain: Vec<String>,
     pub final_node: String,
     pub matched_rule_raw: String,
@@ -105,6 +123,8 @@ pub struct ClashConnectionItem {
 pub struct ClashConnMetadata {
     #[serde(default, rename = "type")]
     pub conn_type: String,
+    #[serde(default, alias = "dns_mode", alias = "DNSMode")]
+    pub dns_mode: String,
     #[serde(default, rename = "sourceIP", alias = "sourceIp")]
     pub source_ip: String,
     #[serde(default, deserialize_with = "deserialize_source_port")]
@@ -121,6 +141,29 @@ pub struct ClashConnMetadata {
     pub process: String,
     #[serde(default)]
     pub process_path: String,
+    #[serde(default, alias = "package_name")]
+    pub package_name: String,
+    #[serde(default, alias = "userId", alias = "user_id")]
+    pub uid: Option<u32>,
+}
+
+impl ClashConnMetadata {
+    fn package_name<'a>(
+        &'a self,
+        android_packages: Option<&'a HashMap<u32, String>>,
+    ) -> Option<&'a str> {
+        if !self.package_name.is_empty() {
+            return Some(&self.package_name);
+        }
+        let resolved = android_packages?;
+        self.uid
+            .and_then(|uid| resolved.get(&uid))
+            .map(String::as_str)
+            .or_else(|| {
+                is_valid_android_package_name(&self.process_path)
+                    .then_some(self.process_path.as_str())
+            })
+    }
 }
 
 fn deserialize_source_port<'de, D: serde::Deserializer<'de>>(
@@ -140,6 +183,96 @@ fn deserialize_source_port<'de, D: serde::Deserializer<'de>>(
     )
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapturedBodyPayload {
+    pub request_id: String,
+    pub phase: String,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub total_bytes: u64,
+    pub captured_bytes: usize,
+    pub truncated: bool,
+    pub is_binary: bool,
+    pub text_preview: Option<String>,
+    pub bytes_base64: String,
+}
+
+#[derive(Default)]
+struct CapturedBodies {
+    request: Option<Arc<CapturedBodyData>>,
+    response: Option<Arc<CapturedBodyData>>,
+}
+
+impl CapturedBodies {
+    fn bytes(&self) -> usize {
+        [&self.request, &self.response]
+            .into_iter()
+            .flatten()
+            .map(|body| body.bytes.capacity())
+            .sum()
+    }
+}
+
+struct BodyCache {
+    entries: lru::LruCache<String, CapturedBodies>,
+    bytes: usize,
+}
+
+impl Default for BodyCache {
+    fn default() -> Self {
+        Self {
+            entries: lru::LruCache::unbounded(),
+            bytes: 0,
+        }
+    }
+}
+
+impl BodyCache {
+    fn remove(&mut self, request_id: &str) {
+        if let Some(removed) = self.entries.pop(request_id) {
+            self.bytes -= removed.bytes();
+        }
+    }
+
+    fn insert(
+        &mut self,
+        request_id: &str,
+        request: Option<CapturedBodyData>,
+        response: Option<CapturedBodyData>,
+    ) -> Vec<String> {
+        let cap = |mut body: CapturedBodyData| {
+            if body.bytes.len() > MAX_CAPTURED_BODY_BYTES {
+                body.bytes.truncate(MAX_CAPTURED_BODY_BYTES);
+                body.truncated = true;
+            }
+            body.truncated |= body.total_bytes > body.bytes.len() as u64;
+            body.bytes.shrink_to_fit();
+            Arc::new(body)
+        };
+        let bodies = CapturedBodies {
+            request: request.filter(|body| !body.bytes.is_empty()).map(cap),
+            response: response.filter(|body| !body.bytes.is_empty()).map(cap),
+        };
+        let size = bodies.bytes();
+        let mut evicted = Vec::new();
+        if size != 0 {
+            self.remove(request_id);
+            while self.bytes + size > BODY_CACHE_BUDGET {
+                let (id, removed) = self
+                    .entries
+                    .pop_lru()
+                    .expect("body budget depends on existing entries");
+                self.bytes -= removed.bytes();
+                evicted.push(id);
+            }
+            self.entries.put(request_id.to_owned(), bodies);
+            self.bytes += size;
+        }
+        evicted
+    }
+}
+
 pub struct TelemetryStore {
     inner: RwLock<TelemetryInner>,
 }
@@ -157,6 +290,7 @@ struct TelemetryInner {
     mitm_leg1_index: HashMap<(String, u16), Vec<MitmLeg1>>,
     mitm_leg2_index: HashMap<u16, MitmLeg2>,
     mitm_requests: HashMap<String, MitmRequestDetails>,
+    bodies: BodyCache,
     observed_leg1_bytes: HashMap<String, (u64, u64)>,
     hidden_upload: u64,
     hidden_download: u64,
@@ -168,6 +302,7 @@ struct MitmLeg1 {
     id: String,
     process_name: String,
     process_path: Option<String>,
+    package_name: Option<String>,
     started_at: DateTime<Utc>,
     seen_at: DateTime<Utc>,
 }
@@ -188,6 +323,7 @@ struct MitmRequestDetails {
     upstream_local_port: Option<u16>,
     leg1_distance_ms: Option<i64>,
     policy_rejected: bool,
+    leg2_applied: bool,
     request_headers: Vec<RawHeaderEntry>,
     response_headers: Vec<RawHeaderEntry>,
 }
@@ -197,6 +333,7 @@ impl TelemetryInner {
         if self.completed.len() >= MAX_RECENT_REQUESTS {
             if let Some(evicted) = self.completed.pop_back() {
                 self.mitm_requests.remove(&evicted.id);
+                self.bodies.remove(&evicted.id);
             }
         }
         self.completed.push_front(request);
@@ -251,6 +388,7 @@ impl TelemetryStore {
                 mitm_leg1_index: HashMap::new(),
                 mitm_leg2_index: HashMap::new(),
                 mitm_requests: HashMap::new(),
+                bodies: BodyCache::default(),
                 observed_leg1_bytes: HashMap::new(),
                 hidden_upload: 0,
                 hidden_download: 0,
@@ -268,11 +406,16 @@ impl TelemetryStore {
         guard.node_delays_ms.insert(node, delay_ms);
     }
 
+    pub(crate) fn clear_node_delays(&self) {
+        self.inner.write().node_delays_ms.clear();
+    }
+
     pub fn clear_requests(&self) {
         let mut guard = self.inner.write();
         guard.active_ids.clear();
         guard.completed.clear();
         guard.mitm_requests.clear();
+        guard.bodies = BodyCache::default();
     }
 
     pub fn reset_on_stop(&self) {
@@ -304,7 +447,7 @@ impl TelemetryStore {
         selected_policies: &BTreeMap<String, String>,
         rulesets: &BTreeMap<String, CachedRuleSet>,
     ) {
-        self.ingest_clash_frame_with_mitm(frame, config, selected_policies, rulesets, None);
+        self.ingest_clash_frame_with_mitm(frame, config, selected_policies, rulesets, None, None);
     }
 
     pub(crate) fn ingest_clash_frame_with_mitm(
@@ -314,6 +457,7 @@ impl TelemetryStore {
         selected_policies: &BTreeMap<String, String>,
         rulesets: &BTreeMap<String, CachedRuleSet>,
         mitm_wire_bytes: Option<(u64, u64)>,
+        android_packages: Option<&HashMap<u32, String>>,
     ) {
         let now = Utc::now();
         let mut guard = self.inner.write();
@@ -345,8 +489,16 @@ impl TelemetryStore {
             } else {
                 Some(item.metadata.process_path.clone())
             };
+            let package_name = item
+                .metadata
+                .package_name(android_packages)
+                .map(str::to_owned);
             let process_name = if !item.metadata.process.is_empty() {
                 item.metadata.process.clone()
+            } else if let Some(package) =
+                package_name.as_ref().filter(|_| android_packages.is_some())
+            {
+                package.clone()
             } else if let Some(ref full) = process_path_opt {
                 full.rsplit(['\\', '/'])
                     .next()
@@ -366,11 +518,15 @@ impl TelemetryStore {
                     .unwrap_or_default();
                 guard.hidden_upload += item.upload.saturating_sub(up);
                 guard.hidden_download += item.download.saturating_sub(down);
-                if !item.metadata.process.is_empty() || process_path_opt.is_some() {
+                if !item.metadata.process.is_empty()
+                    || process_path_opt.is_some()
+                    || package_name.is_some()
+                {
                     let leg = MitmLeg1 {
                         id: item.id,
                         process_name,
                         process_path: process_path_opt,
+                        package_name,
                         started_at: start_time,
                         seen_at: now,
                     };
@@ -380,10 +536,13 @@ impl TelemetryStore {
                             .filter(|ip| !ip.is_empty() && *ip != host),
                     );
                     for key in aliases {
-                        let entries = guard
-                            .mitm_leg1_index
-                            .entry((key.to_owned(), port))
-                            .or_default();
+                        let key = (key.to_owned(), port);
+                        if guard.mitm_leg1_index.len() >= MAX_MITM_LEG1_KEYS
+                            && !guard.mitm_leg1_index.contains_key(&key)
+                        {
+                            continue;
+                        }
+                        let entries = guard.mitm_leg1_index.entry(key).or_default();
                         if let Some(old) = entries.iter_mut().find(|old| old.id == leg.id) {
                             *old = leg.clone();
                         } else {
@@ -432,11 +591,15 @@ impl TelemetryStore {
                         ..
                     } = &mut *guard;
                     for request in completed {
-                        if mitm_requests.get(&request.id).is_some_and(|details| {
-                            details.upstream_local_port == Some(source_port)
-                                && !details.policy_rejected
-                        }) {
-                            apply_mitm_leg2(request, &leg, config, selected_policies, rulesets);
+                        if let Some(details) =
+                            mitm_requests.get_mut(&request.id).filter(|details| {
+                                details.upstream_local_port == Some(source_port)
+                                    && !details.policy_rejected
+                                    && !details.leg2_applied
+                            })
+                        {
+                            details.leg2_applied =
+                                apply_mitm_leg2(request, &leg, config, selected_policies, rulesets);
                         }
                     }
                 }
@@ -444,7 +607,11 @@ impl TelemetryStore {
             }
 
             seen_ids.insert(item.id.clone());
-            if let Some(existing) = guard.active_ids.get_mut(&item.id) {
+            if let Some(existing) = guard.active_ids.get_mut(&item.id).filter(|existing| {
+                android_packages.is_none()
+                    || package_name.is_none()
+                    || existing.package_name == package_name
+            }) {
                 existing.upload_bytes = item.upload;
                 existing.download_bytes = item.download;
                 existing.duration_ms = (now - existing.start_time).num_milliseconds().max(0) as u64;
@@ -465,6 +632,7 @@ impl TelemetryStore {
                     protocol: Some(item.metadata.network.clone()),
                     process_name: Some(process_name.clone()),
                     process_path: process_path_opt.clone(),
+                    package_name: package_name.clone(),
                     src_ip: Some(item.metadata.source_ip.clone()).filter(|ip| !ip.is_empty()),
                 },
                 selected_policies,
@@ -499,9 +667,16 @@ impl TelemetryStore {
                     Some(item.metadata.destination_ip)
                 },
                 target_port: port,
+                source_ip: nonempty(item.metadata.source_ip),
+                source_port: item.metadata.source_port,
+                inbound_type: nonempty(item.metadata.conn_type),
+                dns_mode: nonempty(item.metadata.dns_mode),
+                kernel_rule: nonempty(item.rule),
+                kernel_rule_payload: nonempty(item.rule_payload),
                 network: item.metadata.network.to_ascii_uppercase(),
                 process_name,
                 process_path: process_path_opt,
+                package_name,
                 policy_chain: chain,
                 final_node,
                 matched_rule_raw: matched_raw,
@@ -603,6 +778,12 @@ impl TelemetryStore {
             target_host: host,
             target_ip: None,
             target_port: event.orig_port,
+            source_ip: None,
+            source_port: None,
+            inbound_type: None,
+            dns_mode: None,
+            kernel_rule: None,
+            kernel_rule_payload: None,
             network: "TCP".to_string(),
             process_name: if event.http.mitm_decrypted {
                 "HTTPS MITM"
@@ -611,6 +792,7 @@ impl TelemetryStore {
             }
             .into(),
             process_path: None,
+            package_name: None,
             policy_chain: Vec::new(),
             final_node: String::new(),
             matched_rule_raw: String::new(),
@@ -635,6 +817,7 @@ impl TelemetryStore {
             upstream_local_port: event.upstream_local_port,
             leg1_distance_ms: None,
             policy_rejected: event.policy_rejected,
+            leg2_applied: false,
             request_headers: event.raw_request_headers,
             response_headers: event.raw_response_headers,
         };
@@ -674,11 +857,72 @@ impl TelemetryStore {
                 .upstream_local_port
                 .and_then(|port| guard.mitm_leg2_index.get(&port))
             {
-                apply_mitm_leg2(&mut request, leg, config, selected_policies, rulesets);
+                details.leg2_applied =
+                    apply_mitm_leg2(&mut request, leg, config, selected_policies, rulesets);
+            }
+        }
+        let evicted = guard.bodies.insert(
+            &request.id,
+            event.captured_request_body,
+            event.captured_response_body,
+        );
+        if let Some(http) = &mut request.http {
+            let entry = guard.bodies.entries.peek(&request.id);
+            http.has_captured_request_body = entry.is_some_and(|body| body.request.is_some());
+            http.has_captured_response_body = entry.is_some_and(|body| body.response.is_some());
+        }
+        if !evicted.is_empty() {
+            for row in &mut guard.completed {
+                if evicted.contains(&row.id) {
+                    if let Some(http) = &mut row.http {
+                        http.has_captured_request_body = false;
+                        http.has_captured_response_body = false;
+                    }
+                }
             }
         }
         guard.mitm_requests.insert(request.id.clone(), details);
         guard.push_completed(request);
+    }
+
+    pub(crate) fn request_http_inspection(&self, request_id: &str) -> Option<HttpInspectionInfo> {
+        let guard = self.inner.read();
+        guard
+            .active_ids
+            .get(request_id)
+            .or_else(|| {
+                guard
+                    .completed
+                    .iter()
+                    .find(|request| request.id == request_id)
+            })?
+            .http
+            .clone()
+    }
+
+    pub fn get_request_body(&self, request_id: &str, phase: &str) -> Option<CapturedBodyPayload> {
+        let body = {
+            let guard = self.inner.read();
+            let bodies = guard.bodies.entries.peek(request_id)?;
+            match phase {
+                "request" => bodies.request.clone(),
+                "response" => bodies.response.clone(),
+                _ => None,
+            }?
+        };
+        let text_preview = body_text(&body);
+        Some(CapturedBodyPayload {
+            request_id: request_id.into(),
+            phase: phase.into(),
+            content_type: body.content_type.clone(),
+            content_encoding: body.content_encoding.clone(),
+            total_bytes: body.total_bytes,
+            captured_bytes: body.bytes.len(),
+            truncated: body.truncated,
+            is_binary: text_preview.is_none(),
+            text_preview,
+            bytes_base64: STANDARD.encode(&body.bytes),
+        })
     }
 
     pub fn reveal_request_header(
@@ -721,7 +965,7 @@ impl TelemetryStore {
                 "104.18.33.45",
                 443,
                 "TCP",
-                r"C:\Users\zewen\AppData\Local\Programs\Cursor\Cursor.exe",
+                r"C:\Users\Demo\AppData\Local\Programs\Cursor\Cursor.exe",
                 4_820,
                 68_400,
             ),
@@ -766,7 +1010,7 @@ impl TelemetryStore {
                 "149.154.167.91",
                 443,
                 "TCP",
-                r"C:\Users\zewen\AppData\Roaming\Telegram Desktop\Telegram.exe",
+                r"C:\Users\Demo\AppData\Roaming\Telegram Desktop\Telegram.exe",
                 6_300,
                 92_100,
             ),
@@ -802,6 +1046,7 @@ impl TelemetryStore {
                 protocol: Some(net.to_string()),
                 process_name: Some(proc_name.clone()),
                 process_path: Some(proc_path.to_string()),
+                package_name: None,
                 src_ip: None,
             },
             selected_policies,
@@ -860,9 +1105,22 @@ impl TelemetryStore {
             target_host: host.to_string(),
             target_ip: Some(ip.to_string()),
             target_port: port,
+            source_ip: Some("127.0.0.1".into()),
+            source_port: Some(49152 + (guard.sim_counter % 16384) as u16),
+            inbound_type: Some(if net == "UDP" { "TUN" } else { "Mixed" }.into()),
+            dns_mode: Some("normal".into()),
+            kernel_rule: trace
+                .matched_rule
+                .as_ref()
+                .map(|rule| rule.raw.split(',').next().unwrap_or_default().trim().into()),
+            kernel_rule_payload: trace
+                .matched_rule
+                .as_ref()
+                .and_then(|rule| nonempty(rule.pattern.clone())),
             network: net.to_string(),
             process_name: proc_name,
             process_path: Some(proc_path.to_string()),
+            package_name: None,
             policy_chain: trace.policy_chain,
             final_node: trace.final_leaf_policy,
             matched_rule_raw: matched_raw,
@@ -891,16 +1149,21 @@ impl TelemetryStore {
 
     pub fn snapshot(&self) -> TelemetrySnapshot {
         let guard = self.inner.read();
-        let mut active_vec: Vec<TrackedRequest> = guard.active_ids.values().cloned().collect();
-        active_vec.sort_by(|a, b| b.start_time.cmp(&a.start_time));
-
-        let active_count = active_vec.len();
-        for item in guard.completed.iter() {
-            if active_vec.len() >= MAX_RECENT_REQUESTS {
-                break;
-            }
-            active_vec.push(item.clone());
+        let mut active: Vec<_> = guard.active_ids.values().collect();
+        let active_count = active.len();
+        let newest_first =
+            |a: &&TrackedRequest, b: &&TrackedRequest| b.start_time.cmp(&a.start_time);
+        if active.len() > MAX_RECENT_REQUESTS {
+            active.select_nth_unstable_by(MAX_RECENT_REQUESTS, newest_first);
+            active.truncate(MAX_RECENT_REQUESTS);
         }
+        active.sort_unstable_by(newest_first);
+        let requests = active
+            .into_iter()
+            .chain(guard.completed.iter())
+            .take(MAX_RECENT_REQUESTS)
+            .cloned()
+            .collect();
 
         TelemetrySnapshot {
             upload_bps: guard.upload_bps,
@@ -909,10 +1172,39 @@ impl TelemetryStore {
             total_download_bytes: guard.total_download_bytes,
             active_connections: active_count,
             history: guard.history.iter().copied().collect(),
-            requests: active_vec,
+            requests,
             node_delays_ms: guard.node_delays_ms.clone(),
         }
     }
+}
+
+fn nonempty(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
+}
+
+fn body_text(body: &CapturedBodyData) -> Option<String> {
+    if body.content_encoding.as_deref().is_some_and(|encoding| {
+        encoding.split(',').any(|part| {
+            let part = part.trim();
+            !part.is_empty() && !part.eq_ignore_ascii_case("identity")
+        })
+    }) {
+        return None;
+    }
+    let text = match std::str::from_utf8(&body.bytes) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(error) if body.truncated && error.error_len().is_none() => {
+            String::from_utf8_lossy(&body.bytes)
+        }
+        Err(_) => return None,
+    };
+    let controls = text
+        .chars()
+        .filter(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'));
+    if text.contains('\0') || controls.take(text.len() / 20 + 1).count() > text.len() / 20 {
+        return None;
+    }
+    Some(text.into_owned())
 }
 
 fn normalize_mitm_host(host: &str) -> String {
@@ -933,6 +1225,7 @@ fn apply_mitm_leg1(request: &mut TrackedRequest, details: &mut MitmRequestDetail
         details.leg1_distance_ms = Some(distance);
         request.process_name.clone_from(&leg.process_name);
         request.process_path.clone_from(&leg.process_path);
+        request.package_name.clone_from(&leg.package_name);
     }
 }
 
@@ -965,6 +1258,7 @@ fn mitm_rule_trace(
                 .as_ref()
                 .map(|_| request.process_name.clone()),
             process_path: request.process_path.clone(),
+            package_name: request.package_name.clone(),
             src_ip: None,
         },
         selections,
@@ -978,14 +1272,14 @@ fn apply_mitm_leg2(
     config: &SurgeConfig,
     selections: &BTreeMap<String, String>,
     rulesets: &BTreeMap<String, CachedRuleSet>,
-) {
+) -> bool {
     if let Some(end) = request.end_time {
         let start = end
             - chrono::TimeDelta::milliseconds(request.duration_ms.min(i64::MAX as u64 / 2) as i64);
         if leg.started_at < start - chrono::TimeDelta::seconds(1)
             || leg.started_at > end + chrono::TimeDelta::milliseconds(250)
         {
-            return;
+            return false;
         }
     }
     request.target_ip.clone_from(&leg.target_ip);
@@ -999,6 +1293,7 @@ fn apply_mitm_leg2(
         request.matched_rule_line,
         request.matched_rule_source,
     ) = resolve_matched_rule_display(config, &trace, &leg.rule, &leg.rule_payload);
+    true
 }
 
 fn matched_rule_display(rule: &SurgeRule) -> (String, Option<usize>, String) {
@@ -1087,6 +1382,141 @@ mod tests {
     use surge_conf::{evaluate_rules, parse_surge_conf};
 
     #[test]
+    fn caches_body_bytes_with_a_fifo_budget_and_exposes_explicit_preview() {
+        let store = TelemetryStore::new();
+        let config = surge_conf::parse_surge_conf_raw("[Rule]\nFINAL,DIRECT");
+        let empty = BTreeMap::new();
+        let body = |bytes: Vec<u8>, encoding: Option<&str>, truncated| CapturedBodyData {
+            total_bytes: bytes.len() as u64 + u64::from(truncated),
+            bytes,
+            truncated,
+            content_type: Some("text/plain".into()),
+            content_encoding: encoding.map(str::to_owned),
+        };
+        let event = |id: String, request, response| MitmRequestEvent {
+            request_id: id,
+            orig_host: "example.test".into(),
+            orig_port: 443,
+            request_started_at: Utc::now(),
+            conn_started_at: Utc::now(),
+            upstream_local_port: None,
+            policy_rejected: false,
+            upload_bytes: 0,
+            download_bytes: 0,
+            duration_ms: 0,
+            http: HttpInspectionInfo::default(),
+            raw_request_headers: Vec::new(),
+            raw_response_headers: Vec::new(),
+            captured_request_body: request,
+            captured_response_body: response,
+        };
+        let slots = BODY_CACHE_BUDGET / (2 * MAX_CAPTURED_BODY_BYTES);
+        for index in 0..=slots {
+            let fake_body = || body(vec![b'x'; MAX_CAPTURED_BODY_BYTES], None, false);
+            store.record_mitm_event(
+                event(index.to_string(), Some(fake_body()), Some(fake_body())),
+                &config,
+                &empty,
+                &BTreeMap::new(),
+            );
+        }
+        assert_eq!(store.inner.read().bodies.bytes, BODY_CACHE_BUDGET);
+        assert!(store.get_request_body("0", "request").is_none());
+        assert!(store.get_request_body("0", "response").is_none());
+        assert!(store.get_request_body("1", "response").is_some());
+        let snapshot = store.snapshot();
+        assert!(
+            !snapshot
+                .requests
+                .iter()
+                .find(|row| row.id == "0")
+                .unwrap()
+                .http
+                .as_ref()
+                .unwrap()
+                .has_captured_request_body
+        );
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("bytesBase64"));
+        assert!(!json.contains("xxxxxxxxxxxxxxxx"));
+
+        store.record_mitm_event(
+            event(
+                "content".into(),
+                Some(body(b"cut utf8: \xf0\x9f".to_vec(), None, true)),
+                Some(body(b"looks like UTF-8".to_vec(), Some("gzip"), false)),
+            ),
+            &config,
+            &empty,
+            &BTreeMap::new(),
+        );
+        let request = store.get_request_body("content", "request").unwrap();
+        assert!(!request.is_binary);
+        assert_eq!(request.text_preview.as_deref(), Some("cut utf8: \u{fffd}"));
+        let response = store.get_request_body("content", "response").unwrap();
+        assert!(response.is_binary);
+        assert_eq!(response.bytes_base64, "bG9va3MgbGlrZSBVVEYtOA==");
+        assert!(response.text_preview.is_none());
+        assert!(store.get_request_body("content", "REQUEST").is_none());
+        assert!(body_text(&body(b"n\0l".to_vec(), None, false)).is_none());
+        store.clear_requests();
+        assert_eq!(store.inner.read().bodies.bytes, 0);
+        assert!(store.get_request_body("content", "request").is_none());
+    }
+
+    #[test]
+    fn clash_inbound_metadata_and_surge_rule_are_both_visible() {
+        let store = TelemetryStore::new();
+        let config = surge_conf::parse_surge_conf_raw("[Rule]\nDOMAIN,example.test,DIRECT");
+        let frame = serde_json::from_value(serde_json::json!({
+            "connections": [{
+                "id": "udp", "start": Utc::now(), "rule": "Domain", "rulePayload": "example.test",
+                "metadata": {"host": "example.test", "network": "udp", "type": "TUN",
+                    "sourceIP": "192.0.2.3", "sourcePort": "5151", "dnsMode": "normal",
+                    "destinationPort": "443"}
+            }]
+        }))
+        .unwrap();
+        store.ingest_clash_frame(frame, &config, &BTreeMap::new(), &BTreeMap::new());
+        let row = &store.snapshot().requests[0];
+        assert_eq!(row.source_ip.as_deref(), Some("192.0.2.3"));
+        assert_eq!(row.source_port, Some(5151));
+        assert_eq!(row.inbound_type.as_deref(), Some("TUN"));
+        assert_eq!(row.dns_mode.as_deref(), Some("normal"));
+        assert_eq!(row.kernel_rule.as_deref(), Some("Domain"));
+        assert_eq!(row.kernel_rule_payload.as_deref(), Some("example.test"));
+        assert_eq!(row.matched_rule_raw, "DOMAIN,example.test,DIRECT");
+    }
+
+    #[test]
+    fn snapshot_retains_total_active_count_and_bounds_returned_requests() {
+        let store = TelemetryStore::new();
+        let config = surge_conf::parse_surge_conf_raw("[Rule]\nFINAL,DIRECT");
+        store.tick_demo_traffic_with_rulesets(&config, &BTreeMap::new(), &BTreeMap::new());
+        let mut inner = store.inner.write();
+        let sample = inner
+            .active_ids
+            .values()
+            .next()
+            .or_else(|| inner.completed.front())
+            .unwrap()
+            .clone();
+        let count = MAX_RECENT_REQUESTS + 20;
+        for index in 0..count {
+            let mut request = sample.clone();
+            request.id = index.to_string();
+            request.start_time += chrono::TimeDelta::milliseconds(index as i64);
+            inner.active_ids.insert(request.id.clone(), request);
+        }
+        let actual_count = inner.active_ids.len();
+        drop(inner);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.active_connections, actual_count);
+        assert_eq!(snapshot.requests.len(), MAX_RECENT_REQUESTS);
+        assert_eq!(snapshot.requests[0].id, (count - 1).to_string());
+    }
+
+    #[test]
     fn hides_mitm_legs_and_backfills_by_source_port_and_process() {
         let store = TelemetryStore::new();
         let profile = parse_surge_conf("[Rule]\nDOMAIN,fixture.test,Fallback\nFINAL,DIRECT");
@@ -1127,6 +1557,8 @@ mod tests {
                 name: "set-cookie".into(),
                 value: "session=very-secret".into(),
             }],
+            captured_request_body: None,
+            captured_response_body: None,
         };
         store.record_mitm_event(event.clone(), &profile, &empty, &rulesets);
         assert_eq!(store.snapshot().requests[0].process_name, "HTTPS MITM");
@@ -1268,7 +1700,7 @@ mod tests {
         let sets = BTreeMap::from([(
             url.to_string(),
             CachedRuleSet {
-                ip_cidrs: vec!["203.0.113.0/24".into()],
+                ip_cidrs: vec!["203.0.113.0/24".parse().unwrap()],
                 ..Default::default()
             },
         )]);

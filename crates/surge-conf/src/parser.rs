@@ -698,7 +698,7 @@ fn parse_general_line(general: &mut GeneralConfig, line: &str) {
         "proxy-test-url" => general.proxy_test_url = unquote(val),
         "test-timeout" => {
             if let Ok(secs) = val.parse::<u64>() {
-                general.test_timeout_secs = secs;
+                general.test_timeout_secs = secs.clamp(1, 60);
             }
         }
         "tun-included-routes" => merge_list_values(&mut general.tun_included_routes, val),
@@ -1102,6 +1102,39 @@ fn parse_proxy_group_line(
     })
 }
 
+/// Parse the action-free clauses of a logical rule using the regular rule syntax.
+pub fn parse_logical_rule_clauses(rule: &SurgeRule) -> Option<Vec<SurgeRule>> {
+    fn unwrap(value: &str) -> &str {
+        value
+            .strip_prefix('(')
+            .and_then(|value| value.strip_suffix(')'))
+            .unwrap_or(value)
+    }
+    let inner = unwrap(rule.pattern.trim());
+    let clauses = if rule.kind == RuleKind::Not && !inner.starts_with('(') {
+        vec![inner.to_owned()]
+    } else {
+        split_surge_csv(inner)
+    };
+    if clauses.is_empty() || (rule.kind == RuleKind::Not && clauses.len() != 1) {
+        return None;
+    }
+    clauses
+        .iter()
+        .map(|clause| {
+            let parts = split_surge_csv(unwrap(clause.trim()));
+            let [kind, pattern, options @ ..] = parts.as_slice() else {
+                return None;
+            };
+            if kind.eq_ignore_ascii_case("FINAL") || pattern.is_empty() {
+                return None;
+            }
+            let line = format!("{kind},{pattern},DIRECT,{}", options.join(","));
+            parse_rule_line(&line, rule.line_number, &rule.source, &mut Vec::new()).ok()
+        })
+        .collect()
+}
+
 fn parse_rule_line(
     line: &str,
     line_no: usize,
@@ -1128,6 +1161,7 @@ fn parse_rule_line(
         "GEOIP" => RuleKind::GeoIp,
         "PROCESS-NAME" => RuleKind::ProcessName,
         "PROCESS-PATH" => RuleKind::ProcessPath,
+        "PACKAGE-NAME" => RuleKind::PackageName,
         "DEST-PORT" => RuleKind::DestPort,
         "SRC-IP" => RuleKind::SrcIp,
         "PROTOCOL" => RuleKind::Protocol,
@@ -1169,6 +1203,14 @@ fn parse_rule_line(
 
     let pattern = unquote(&tokens[1]);
     let policy = unquote(&tokens[2]);
+    if kind == RuleKind::PackageName && !is_valid_android_package_name(&pattern) {
+        diagnostics.push(ParseDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            line_number: line_no,
+            section: "Rule".to_string(),
+            message: "PACKAGE-NAME 仅支持精确 Android 包名，不支持通配符。".to_string(),
+        });
+    }
     let options: Vec<String> = tokens.into_iter().skip(3).map(|t| unquote(&t)).collect();
     let no_resolve = options.iter().any(|o| o.eq_ignore_ascii_case("no-resolve"));
     let mut update_interval_secs = None;

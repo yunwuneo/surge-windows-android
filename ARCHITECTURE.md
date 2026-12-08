@@ -1,6 +1,6 @@
 # Surge-Windows / Cross-Platform Architecture Blueprint
 
-> **Goal**: Bring the signature **Surge** experience—native `.conf` & `.sgmodule` compatibility, millisecond-level Request Inspector & Rule Tracing, and future HTTPS MITM + QuickJS Scripting—to **Windows** first and **Android** next, powered by a shared Rust control plane and the battle-tested open-source **`sing-box`** data plane.
+Windows and Android share a Rust control plane for Surge profiles, rule tracing, telemetry and HTTPS tooling, with the open-source `sing-box` data plane.
 
 ---
 
@@ -10,13 +10,15 @@
 flowchart TB
     subgraph UI["Presentation Layer"]
         WinUI["Windows Desktop (Tauri v2 + React + System Tray)"]
-        AndUI["Android Client (Future: Kotlin Compose / Tauri Mobile)"]
+        AndUI["Android app (Jetpack Compose)"]
+        AndCore["Android surge-core (VpnService + libbox adapter)"]
     end
 
     subgraph Core["Rust Shared Control Plane (Workspace Crates)"]
         Conf["crates/surge-conf\n• Surge .conf & .sgmodule AST Parser\n• %APPEND% / %INSERT% / #!arguments Merger\n• In-Memory Rule Evaluator & Exact Line Tracer"]
         Engine["crates/surge-engine\n• SingBox 1.12+ JSON Compiler\n• Clash API WS Telemetry & Ring Buffer\n• Rule Trace Enricher & Policy Controller\n• PlatformNetworkHooks Trait"]
-        MITM["Future Phase 2: crates/surge-mitm\n• Dynamic CA + rustls Per-Host MITM\n• URL / Header Rewrite & Map Local\n• rquickjs ($request / $response / $httpClient)"]
+        MITM["crates/surge-mitm\n• Dynamic CA + rustls Per-Host MITM\n• URL / Header Rewrite & Map Local\n• rquickjs ($request / $response / $httpClient)"]
+        FFI["crates/surge-uniffi (Android controller and callbacks)"]
     end
 
     subgraph DataPlane["Open-Source Data Plane"]
@@ -24,7 +26,10 @@ flowchart TB
     end
 
     WinUI <-->|"Tauri IPC Commands & Events"| Engine
-    AndUI -.->|"UniFFI / JNI"| Engine
+    AndUI -->|"Runtime state and actions"| AndCore
+    AndCore <-->|"UniFFI through JNA"| FFI
+    AndCore -->|"gomobile / libbox"| SingBox
+    FFI --> Engine
     Engine --> Conf
     Engine -.->|"MITM Hostname Detour"| MITM
     MITM -.->|"Upstream Proxy"| SingBox
@@ -39,7 +44,7 @@ flowchart TB
 2. **True Surge Semantics Preserved in Rust**:
    - Standard `sing-box` / Clash GUIs lose the original Surge `.conf` structure and `.sgmodule` composition.
    - `surge-conf` parses original `.conf` and `.sgmodule` files into a lossless AST, tracks exact source line numbers and module origins, and evaluates rule traces locally so every live connection in the UI shows **which exact Surge rule line** matched and why.
-3. **Clean Path to Phase 2 (MITM + Rewrite + QuickJS)** without forking `sing-box`:
+3. **MITM, rewrite and QuickJS run in the shared control plane**.
    - When `[MITM]` / `[URL Rewrite]` / `[Script]` rules are active for specific hostnames, `SingBoxCompiler` routes matching `domain` / `domain_suffix` traffic to `surge-mitm`'s local Rust MITM listener, which performs TLS termination, executes QuickJS scripts (`$request`, `$response`, `$persistentStore`), and forwards upstream back into `sing-box` policies.
 
 ---
@@ -50,23 +55,25 @@ flowchart TB
 
 `crates/surge-engine` isolates OS integration behind the `PlatformNetworkHooks` trait (`crates/surge-engine/src/platform.rs`):
 
-| Capability | Windows (`WindowsNetworkHooks`) | Android (`AndroidVpnHooks` Contract) |
+| Capability | Windows (`WindowsNetworkHooks`) | Android (`AndroidPlatformHooks`) |
 | :--- | :--- | :--- |
 | **System Proxy** | WinInet Registry (`Internet Settings`) + live broadcast refresh | `ProxyInfo` / HTTP Proxy inside `VpnService.Builder` |
 | **Enhanced Mode (TUN)** | `sing-box` `tun` inbound (`wintun`, `auto_route: true`) with admin check | Android `VpnService.establish()` -> pass `tun_fd` into `sing-box` / `libbox` |
-| **Loop Prevention** | `route.auto_detect_interface: true` | `VpnService.protect(socket_fd)` callback |
-| **Process Attribution** | `route.find_process: true` -> EXE basename & full path | Android UID -> Package Name (`package_name` rules) |
+| **Loop Prevention** | `route.auto_detect_interface: true` | `VpnService.protect(socket_fd)` and self-package exclusion |
+| **Process Attribution** | `route.find_process: true` -> EXE basename & full path | Android 10+ connection UID → package name (`PACKAGE-NAME` rules) |
 
 ---
 
-## 4. Roadmap
+## 4. Delivered phases
 
-- **Phase 1 (Current Milestone)**:
+- **Phase 1 (Windows client)**:
   - Surge `.conf` & `.sgmodule` parser (`[General]`, `[Proxy]`, `[Proxy Group]`, `[Rule]`, `[Host]`, `[URL Rewrite]`, `[MITM]`, `[Script]`).
   - `sing-box 1.12+` compiler (modern `dns.servers` typed schema, route `sniff` action, `find_process`, `default_domain_resolver`, Mixed + TUN inbounds).
   - Real-time Surge-style Dashboard (Tauri v2 + React): Overview throughput sparklines, Recent Requests table + Rule Trace Inspector, Policy Group switcher + URL latency testing, Interactive Rule Tester, Profile & `.sgmodule` workspace, Windows System Proxy & Tray integration, and one-click `sing-box` kernel downloader.
-- **Phase 2**:
+- **Phase 2 (HTTPS and subscriptions)**:
   - Local HTTPS MITM CA generator (`rcgen` + `rustls`), URL/Header Rewrite execution, Map Local, and QuickJS scripting engine (`rquickjs`) compatible with Surge `$request` / `$response` / `$httpClient` / `$persistentStore`.
   - Remote `RULE-SET` / `DOMAIN-SET` & `policy-path` subscription background updater with ETag caching.
-- **Phase 3**:
-  - Android `VpnService` wrapper binding `crates/surge-conf` + `crates/surge-engine` via UniFFI + `libbox`.
+- **Phase 3 (Android client)**:
+  - `android/:surge-core` owns the Go bridge, the default network monitor and the VPN service. Kotlin transfers the TUN descriptor once, and libbox owns the descriptor thereafter. Native callbacks queue events or network resets asynchronously.
+  - `android/:app` consumes runtime state with Compose and provides VPN authorization, the five main screens, the configuration and MITM subpages, and the Quick Settings tile.
+  - The Gradle project packages Rust and libbox for arm64-v8a and x86_64. The [Android build guide](android/README.md) covers the toolchain, CA enrollment and device acceptance checks.

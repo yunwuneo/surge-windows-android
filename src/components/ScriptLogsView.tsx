@@ -3,7 +3,7 @@ import { ChevronRight, Copy, Loader2, Pause, Play, Trash2 } from "lucide-react";
 import { EMPTY_SCRIPT_LOGS, surgeBridge } from "../lib/bridge";
 import { formatDuration, formatScriptPhase, formatTimeClock, sanitizeInspectionText, sanitizeInspectionUrl } from "../lib/format";
 import type { ScriptEntry, ScriptLogEntry, ScriptRunOutcome, TrackedRequest } from "../types/surge";
-import { Banner, Button, cn, EmptyState, GroupedList, SearchField, SegmentedControl, Select, StatusDot, Tag } from "./ui";
+import { Banner, Button, cn, EmptyState, SearchField, SegmentedControl, Select, StatusDot, Tag, useToast } from "./ui";
 
 const OUTCOMES = {
   ok: { label: "成功", tone: "green" },
@@ -32,6 +32,8 @@ function logText(entry: ScriptLogEntry) {
     error: entry.errorMessage && sanitizeInspectionText(entry.errorMessage),
   };
 }
+
+const LOG_COLUMNS = "grid grid-cols-[12px_57px_47px_minmax(0,1fr)_52px_minmax(0,1.3fr)_53px] items-center gap-1.5 px-3";
 
 export function ScriptLogsView({ scripts, requests, revision, scriptFilter, focusedLogId, onFilterChange, onOpenRequest }: {
   scripts: ScriptEntry[];
@@ -133,7 +135,7 @@ export function ScriptLogsView({ scripts, requests, revision, scriptFilter, focu
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
-        <Select className="w-36 min-w-0" aria-label="按脚本筛选" value={scriptFilter ?? ""} onChange={(event) => onFilterChange(event.target.value || null)}>
+        <Select size="sm" className="w-36 min-w-0" aria-label="按脚本筛选" value={scriptFilter ?? ""} onChange={(event) => onFilterChange(event.target.value || null)}>
           <option value="">全部脚本</option>
           {scriptNames.map((name) => <option key={name} value={name}>{sanitizeInspectionText(name)}</option>)}
         </Select>
@@ -147,7 +149,12 @@ export function ScriptLogsView({ scripts, requests, revision, scriptFilter, focu
           清空
         </Button>
       </div>
-      {paused && <p role="status" className="text-xs text-secondary">已暂停更新 <span className="tabular-nums">· +{pending} 条新日志</span></p>}
+      {paused && <Banner tone="orange">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span role="status" className="tabular-nums">已暂停刷新 · {pending} 条待加载</span>
+          <Button variant="plain" onClick={() => setPaused(false)}>恢复刷新</Button>
+        </div>
+      </Banner>}
       {error && <Banner onDismiss={() => setError(null)}>{error}</Banner>}
       {loading ? (
         <div role="status" className="flex items-center gap-2 px-1 py-2 text-xs text-secondary">
@@ -156,7 +163,11 @@ export function ScriptLogsView({ scripts, requests, revision, scriptFilter, focu
       ) : filtered.length === 0 ? (
         <EmptyState title="暂无匹配的脚本日志" hint="HTTP 请求或响应触发脚本后，运行记录会显示在此处。" />
       ) : (
-        <GroupedList>
+        <div className="max-h-[65vh] overflow-auto rounded-xl border border-outline bg-surface shadow-card">
+          <div className={cn(LOG_COLUMNS, "thead sticky top-0 z-10 min-w-[500px] border-b border-separator py-1.5 text-caption font-medium text-secondary")}>
+            <span aria-hidden="true" /><span>时间</span><span>结果</span><span>脚本</span><span>阶段</span><span>摘要</span><span className="text-end">耗时</span>
+          </div>
+          <div className="min-w-[500px] divide-y divide-separator">
           {filtered.map(({ entry, text }) => {
             const open = expandedId === entry.id;
             const outcome = OUTCOMES[entry.outcome];
@@ -166,14 +177,14 @@ export function ScriptLogsView({ scripts, requests, revision, scriptFilter, focu
                 <button
                   type="button"
                   aria-expanded={open}
-                  className="grid w-full grid-cols-[12px_57px_47px_minmax(0,1fr)_52px_minmax(0,1.3fr)_53px] items-center gap-1.5 px-3 py-2 text-left text-xs tabular-nums hover:bg-hover"
+                  className={cn(LOG_COLUMNS, "w-full py-2 text-left text-xs tabular-nums hover:bg-hover")}
                   onClick={() => setExpandedId(open ? null : entry.id)}
                 >
                   <ChevronRight className={cn("size-3 text-secondary transition-transform duration-120", open && "rotate-90")} />
                   <time dateTime={entry.timestamp} className="text-secondary">{formatTimeClock(entry.timestamp)}</time>
                   <span className="flex items-center gap-1"><StatusDot tone={outcome.tone} />{outcome.label}</span>
                   <span className="truncate text-label" title={text.script}>{text.script}</span>
-                  <Tag mono title={formatScriptPhase(entry.hook)}>{formatScriptPhase(entry.hook)}</Tag>
+                  <span className="justify-self-start"><Tag mono title={formatScriptPhase(entry.hook)}>{formatScriptPhase(entry.hook)}</Tag></span>
                   <span className="truncate text-secondary" title={summary}>{summary}</span>
                   <span className="text-end text-secondary">{formatDuration(entry.durationMs)}</span>
                 </button>
@@ -185,7 +196,8 @@ export function ScriptLogsView({ scripts, requests, revision, scriptFilter, focu
               </div>
             );
           })}
-        </GroupedList>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -196,7 +208,10 @@ function LogDetails({ entry, text, onLocate }: {
   text: ReturnType<typeof logText>;
   onLocate?: () => void;
 }) {
-  const [copyStatus, setCopyStatus] = useState<string | null>(null);
+  const showToast = useToast();
+  const [copied, setCopied] = useState(false);
+  const copyReset = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copyReset.current), []);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(JSON.stringify({
@@ -206,20 +221,23 @@ function LogDetails({ entry, text, onLocate }: {
         outcome: entry.outcome,
         durationMs: entry.durationMs,
       }, null, 2));
-      setCopyStatus("已复制");
+      setCopied(true);
+      window.clearTimeout(copyReset.current);
+      copyReset.current = window.setTimeout(() => setCopied(false), 1800);
+      showToast({ tone: "success", message: "已复制脱敏日志" });
     } catch {
-      setCopyStatus("复制失败");
+      showToast({ tone: "error", message: "无法复制脚本日志" });
     }
   };
 
   return (
-    <div className="space-y-2 border-t border-separator/60 bg-control/50 px-4 py-2.5 text-xs break-words select-text tabular-nums">
+    <div className="space-y-2 border-t border-separator/60 bg-surface-subtle px-4 py-2.5 text-xs break-words select-text tabular-nums">
       {text.url && <p className="font-mono break-all">{text.url}</p>}
       {text.summary && <p>{text.summary}</p>}
       {text.console.length > 0 && (
         <div>
           <div className="text-secondary">console.log</div>
-          <pre className="mt-1 font-mono whitespace-pre-wrap break-all">{text.console.join("\n")}</pre>
+          <pre className="mt-1 rounded-md border border-outline bg-field p-2 font-mono whitespace-pre-wrap break-all">{text.console.join("\n")}</pre>
         </div>
       )}
       {text.notifications.length > 0 && (
@@ -232,11 +250,10 @@ function LogDetails({ entry, text, onLocate }: {
           </ul>
         </div>
       )}
-      {text.error && <p className="text-red">{text.error}</p>}
+      {text.error && <p className="text-red-fg">{text.error}</p>}
       <div className="flex flex-wrap items-center gap-2">
-        <Button onClick={copy} icon={<Copy className="size-3.5" />}>复制脱敏日志</Button>
+        <Button onClick={copy} icon={<Copy className="size-3.5" />}>{copied ? "已复制" : "复制脱敏日志"}</Button>
         {onLocate && <Button variant="plain" onClick={onLocate}>定位请求</Button>}
-        {copyStatus && <span role="status" className="text-secondary">{copyStatus}</span>}
       </div>
     </div>
   );

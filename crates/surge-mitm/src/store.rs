@@ -28,6 +28,8 @@ pub struct PersistentStoreEntrySummary {
 
 pub struct PersistentStore {
     path: PathBuf,
+    recovery_warning: Option<String>,
+    backup_failed: bool,
     entries: Mutex<BTreeMap<String, String>>,
     restrict_file: Option<FileRestriction>,
 }
@@ -46,6 +48,8 @@ impl PersistentStore {
 
     fn open_inner(data_dir: &Path, restrict_file: Option<FileRestriction>) -> io::Result<Self> {
         let path = data_dir.join("mitm/persistent-store.json");
+        let mut recovery_warning = None;
+        let mut backup_failed = false;
         let entries = match fs::File::open(&path) {
             Ok(file) => {
                 if let Some(restrict) = &restrict_file {
@@ -53,27 +57,51 @@ impl PersistentStore {
                 }
                 let mut bytes = Vec::new();
                 file.take(MAX_STORE as u64 + 1).read_to_end(&mut bytes)?;
-                if bytes.len() > MAX_STORE {
-                    return Err(io::Error::other("Persistent store exceeds its size limit"));
+                match Self::decode(&bytes) {
+                    Ok(entries) => entries,
+                    Err(reason) => {
+                        let timestamp = Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
+                        let backup = path.with_extension(format!("json.corrupt.{timestamp}"));
+                        recovery_warning = Some(match fs::rename(&path, &backup) {
+                            Ok(()) => format!(
+                                "{reason}. Backed up as {}",
+                                backup.file_name().unwrap().to_string_lossy()
+                            ),
+                            Err(error) => {
+                                backup_failed = true;
+                                format!("{reason}. Could not back up the persistent store: {error}")
+                            }
+                        });
+                        BTreeMap::new()
+                    }
                 }
-                let entries: BTreeMap<String, String> = serde_json::from_slice(&bytes)
-                    .map_err(|_| io::Error::other("Invalid persistent store"))?;
-                if entries.len() > MAX_KEYS || entries.values().any(|value| value.len() > MAX_VALUE)
-                {
-                    return Err(io::Error::other(
-                        "Persistent store exceeds its entry limits",
-                    ));
-                }
-                entries
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(error),
         };
         Ok(Self {
             path,
+            recovery_warning,
+            backup_failed,
             entries: Mutex::new(entries),
             restrict_file,
         })
+    }
+
+    fn decode(bytes: &[u8]) -> Result<BTreeMap<String, String>, &'static str> {
+        if bytes.len() > MAX_STORE {
+            return Err("Persistent store exceeds its size limit");
+        }
+        let entries: BTreeMap<String, String> =
+            serde_json::from_slice(bytes).map_err(|_| "Invalid persistent store")?;
+        if entries.len() > MAX_KEYS || entries.values().any(|value| value.len() > MAX_VALUE) {
+            return Err("Persistent store exceeds its entry limits");
+        }
+        Ok(entries)
+    }
+
+    pub fn recovery_warning(&self) -> Option<&str> {
+        self.recovery_warning.as_deref()
     }
 
     pub fn read(&self, key: &str) -> Option<String> {
@@ -130,6 +158,11 @@ impl PersistentStore {
     }
 
     fn persist(&self, entries: &BTreeMap<String, String>) -> io::Result<()> {
+        if self.backup_failed {
+            return Err(io::Error::other(
+                "The corrupt persistent store could not be backed up",
+            ));
+        }
         let bytes = serde_json::to_vec(entries)?;
         if bytes.len() > MAX_STORE {
             return Err(io::Error::other("Persistent store exceeds its size limit"));
@@ -338,6 +371,36 @@ impl ScriptLogStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_and_oversize_stores_are_preserved_and_reopened_empty() {
+        for bytes in [b"{broken".to_vec(), vec![b'x'; MAX_STORE + 1]] {
+            let data = tempfile::tempdir().unwrap();
+            let directory = data.path().join("mitm");
+            fs::create_dir(&directory).unwrap();
+            let path = directory.join("persistent-store.json");
+            fs::write(&path, &bytes).unwrap();
+            let store = PersistentStore::open(data.path()).unwrap();
+            assert!(store.recovery_warning().unwrap().contains(".corrupt."));
+            assert!(store.list_entries().is_empty());
+            assert!(!path.exists());
+            let backup = fs::read_dir(directory)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(fs::read(backup).unwrap(), bytes);
+            assert!(store.write("new", "key"));
+            assert_eq!(
+                PersistentStore::open(data.path())
+                    .unwrap()
+                    .read("key")
+                    .as_deref(),
+                Some("new")
+            );
+        }
+    }
 
     #[test]
     fn protects_before_writing_and_preserves_entries_if_protection_fails() {

@@ -8,8 +8,9 @@ pub mod tls;
 
 pub use ca::{CaInfo, CaManager};
 pub use events::{
-    HttpHeaderSummary, HttpInspectionInfo, HttpPipelineStep, HttpPipelineStepKind,
-    HttpPipelineStepOutcome, MitmEventSink, MitmRequestEvent, RawHeaderEntry,
+    CapturedBodyData, HttpHeaderSummary, HttpInspectionInfo, HttpPipelineStep,
+    HttpPipelineStepKind, HttpPipelineStepOutcome, MitmEventSink, MitmRequestEvent, RawHeaderEntry,
+    MAX_CAPTURED_BODY_BYTES,
 };
 pub use pipeline::{
     CompiledMitmPlan, NoopScriptExecutor, ScriptExecutor, ScriptFuture, ScriptRequest,
@@ -37,7 +38,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     task::{Context, Poll},
@@ -72,6 +73,7 @@ struct SharedEngine {
     scripts: Arc<dyn ScriptExecutor>,
     events: Arc<dyn MitmEventSink>,
     traffic: Arc<MitmTrafficCounters>,
+    capture_enabled: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -165,6 +167,7 @@ impl MitmEngineHandle {
             scripts: options.script_executor,
             events: options.event_sink,
             traffic: Arc::new(MitmTrafficCounters::default()),
+            capture_enabled: Arc::new(AtomicBool::new(false)),
         });
         let (stop, stopped) = watch::channel(());
         let listener = tokio::spawn(run_listener(Arc::clone(&shared), stopped));
@@ -182,6 +185,12 @@ impl MitmEngineHandle {
     pub fn traffic_counters(&self) -> Arc<MitmTrafficCounters> {
         Arc::clone(&self.shared.traffic)
     }
+    pub fn set_capture_enabled(&self, enabled: bool) {
+        self.shared
+            .capture_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
     pub fn update_plan(&self, plan: Arc<CompiledMitmPlan>) {
         *self.shared.plan.write() = plan;
     }
@@ -258,6 +267,7 @@ async fn serve_connection(
         dialer: shared.dialer.clone(),
         scripts: Arc::clone(&shared.scripts),
         events: Arc::clone(&shared.events),
+        capture_enabled: Arc::clone(&shared.capture_enabled),
         stop,
     };
     match probe {

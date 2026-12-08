@@ -5,6 +5,19 @@ import {
   sanitizeInspectionPattern, sanitizeInspectionText, sanitizeInspectionUrl, sanitizeRemoteRule, sanitizeRemoteText, sanitizeRemoteUrl,
 } from "../src/lib/format.ts";
 import { parseModuleArguments } from "../src/lib/sgmodule.ts";
+import { isDirectPolicy, isReject, isRejectPolicy, policyTone } from "../src/lib/policy.ts";
+
+test("policy tones distinguish direct, reject variants, and proxy policies", () => {
+  assert.equal(policyTone("direct"), "green");
+  assert.equal(policyTone("reject"), "red");
+  assert.equal(policyTone("REJECT-DROP"), "red");
+  assert.equal(policyTone("Proxy"), "accent");
+  assert.ok(isDirectPolicy("DIRECT"));
+  assert.ok(isRejectPolicy("reject-no-drop"));
+  assert.ok(isReject("REJECT-TINYGIF"));
+  assert.ok(!isRejectPolicy("rejected"));
+  assert.ok(!isDirectPolicy("DIRECT-HK"));
+});
 
 test("remote labels omit userinfo, query, fragment, and sensitive path segments", () => {
   const input = "https://alice:very%20private@example.com:8443/alice/secret?token=private#fragment";

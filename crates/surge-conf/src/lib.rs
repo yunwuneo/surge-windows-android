@@ -398,20 +398,27 @@ hostname = %APPEND% {{{extra_host}}}
             (
                 rules_url.to_string(),
                 CachedRuleSet {
-                    domains: vec!["exact.example".into(), "override.example".into()],
-                    domain_suffixes: vec!["suffix.example".into()],
+                    domains: ["exact.example".into(), "override.example".into()].into(),
+                    domain_suffixes: ["suffix.example".into()].into(),
                     domain_keywords: vec!["marker".into()],
-                    ip_cidrs: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()],
+                    ip_cidrs: vec![
+                        "203.0.113.0/24".parse().unwrap(),
+                        "2001:db8::/32".parse().unwrap(),
+                    ],
                     process_names: vec!["Client.exe".into()],
+                    package_names: Vec::new(),
                 },
             ),
             (
                 domains_url.to_string(),
-                CachedRuleSet {
-                    domains: vec!["domain-set.example".into()],
-                    domain_suffixes: vec![".sub.example".into()],
-                    ..Default::default()
-                },
+                CachedRuleSet::new(
+                    vec!["Domain-Set.Example".into()],
+                    vec![" .Sub.Example".into()],
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
             ),
         ]);
         let selections = BTreeMap::new();

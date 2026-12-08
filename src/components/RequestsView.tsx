@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Ban, Check, ChevronRight, Copy, FlaskConical, Trash2, X } from "lucide-react";
+import { Ban, ChevronRight, Copy, Download, FlaskConical, Loader2, PanelBottom, PanelRight, Pause, Play, Trash2, X } from "lucide-react";
+import { buildHarArchive, formatEndpoint } from "../lib/captureExport";
+import { downloadText } from "../lib/download";
 import { formatBytes, formatDuration, formatTimeClock, sanitizeInspectionText, sanitizeRemoteRule, sanitizeRemoteText } from "../lib/format";
-import { isReject, policyTone } from "../lib/policy";
-import type { HttpInspectionInfo, RequestStatus, TrackedRequest } from "../types/surge";
-import { HttpDetail, httpStatusTone, sanitizeHttpInspection } from "./RequestHttpView";
+import { policyTone } from "../lib/policy";
+import type { HttpInspectionInfo, MitmConfig, RequestStatus, RuntimeStatus, TrackedRequest } from "../types/surge";
+import { ConnectionOverview, TunnelDetail } from "./RequestConnectionView";
+import { HttpDetail, httpMethodTone, httpStatusTone, sanitizeHttpInspection } from "./RequestHttpView";
 import {
   Button,
   cn,
@@ -14,16 +17,26 @@ import {
   Section,
   StatusDot,
   Tag,
+  useToast,
 } from "./ui";
 
 interface RequestsViewProps {
   requests: TrackedRequest[];
-  mitmEnabled: boolean;
+  status: RuntimeStatus;
+  mitmConfig?: MitmConfig;
+  runtimeBusy: boolean;
+  onToggleCapture: () => void;
+  onEnableMitm: () => void;
+  onOpenCa: () => void;
+  onOpenCaptureSettings: () => void;
+  onAddMitmHostname: (host: string) => void;
+  initialSearchQuery?: string;
+  onConsumeSearchQuery: () => void;
   focusedRequestId: string | null;
   onFocusHandled: () => void;
   onOpenScriptLogs: (script: string, logId: string | null) => void;
   onClear: () => void;
-  onTerminate: (connId: string) => void;
+  onTerminate: (connId: string) => Promise<void>;
   onInspectInRuleTester: (host: string, processPath: string | null) => void;
 }
 
@@ -47,6 +60,9 @@ const DETAIL_TABS: Array<{ value: DetailTab; label: string }> = [
 
 /* Detail pane width: draggable divider, persisted. */
 const DETAIL_KEY = "surge.requests.detailWidth";
+const DETAIL_HEIGHT_KEY = "surge.requests.detailHeight";
+const DOCK_KEY = "surge.requests.detailDock";
+type Dock = "right" | "bottom";
 const DETAIL_MIN = 260;
 const DETAIL_MAX = 480;
 const DETAIL_DEFAULT = 300;
@@ -55,49 +71,34 @@ const TABLE_MIN = 340;
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-function loadDetailWidth(): number {
-  try {
-    const v = Number(localStorage.getItem(DETAIL_KEY));
-    if (Number.isFinite(v) && v > 0) return clamp(v, DETAIL_MIN, DETAIL_MAX);
-  } catch {
-    // storage unavailable
-  }
-  return DETAIL_DEFAULT;
+function readSetting(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
 }
 
-function saveDetailWidth(v: number) {
-  try {
-    localStorage.setItem(DETAIL_KEY, String(Math.round(v)));
-  } catch {
-    // storage unavailable
-  }
+function saveSetting(key: string, value: string) {
+  try { localStorage.setItem(key, value); } catch { /* storage unavailable */ }
 }
 
-/*
- * Responsive columns, driven by the width of the table pane (container queries) so the
- * inspector being open/closed, its width and the window size all reduce columns gracefully.
- * The target host is always the flexible, widest column.
- *   < 560   dot · host · policy · traffic
- *   ≥ 560   status · proto · host · policy · traffic · time
- *   ≥ 636   + process
- *   ≥ 744   + hit rule (type + line)
- * Column order in the DOM: status, proto, host, process, policy, rule, traffic, time.
- */
+function loadSize(key: string, fallback: number): number {
+  return Number(readSetting(key)) || fallback;
+}
+
 const COLUMNS = cn(
-  "grid items-center gap-x-1.5 px-4",
-  "grid-cols-[14px_minmax(120px,1fr)_76px_60px]",
-  "@[560px]:grid-cols-[48px_28px_minmax(180px,1fr)_76px_60px_46px]",
-  "@[636px]:grid-cols-[48px_28px_minmax(180px,1fr)_76px_76px_60px_46px]",
-  "@[744px]:grid-cols-[48px_28px_minmax(180px,1fr)_76px_76px_104px_60px_46px]"
+  "grid items-center gap-x-1.5 px-3",
+  "grid-cols-[12px_minmax(0,1fr)_104px_52px_24px]",
+  "@[520px]:grid-cols-[60px_34px_minmax(0,1fr)_104px_60px_52px_24px]",
+  "@[628px]:grid-cols-[60px_34px_minmax(0,1fr)_96px_104px_60px_52px_24px]",
+  "@[744px]:grid-cols-[60px_34px_minmax(0,1fr)_96px_104px_104px_60px_52px_24px]"
 );
-
-const COL_WIDE = "hidden @[560px]:block";
-const COL_PROCESS = "hidden @[636px]:block";
+const COL_WIDE = "hidden @[520px]:block";
+const COL_PROCESS = "hidden @[628px]:block";
 const COL_RULE = "hidden @[744px]:block";
 
 export function RequestsView({
   requests,
-  mitmEnabled,
+  status, mitmConfig, runtimeBusy, onToggleCapture, onEnableMitm, onOpenCa, onOpenCaptureSettings, onAddMitmHostname,
+  initialSearchQuery,
+  onConsumeSearchQuery,
   focusedRequestId,
   onFocusHandled,
   onOpenScriptLogs,
@@ -105,23 +106,49 @@ export function RequestsView({
   onTerminate,
   onInspectInRuleTester,
 }: RequestsViewProps) {
-  const [query, setQuery] = useState("");
+  const showToast = useToast();
+  const [query, setQuery] = useState(initialSearchQuery ?? "");
+  const [frozen, setFrozen] = useState<TrackedRequest[] | null>(null);
+  const [newRequests, setNewRequests] = useState(0);
+  const seen = useRef(new Set<string>());
+  const [terminating, setTerminating] = useState<Set<string>>(new Set());
+  const terminatingIds = useRef(new Set<string>());
+  const [dock, setDock] = useState<Dock>(() => readSetting(DOCK_KEY) === "bottom" ? "bottom" : "right");
+  const bottom = dock === "bottom";
   const [statusFilter, setStatusFilter] = useState<FilterPill>("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<DetailTab>("overview");
 
-  const [detailWidth, setDetailWidth] = useState(loadDetailWidth);
-  const [splitWidth, setSplitWidth] = useState(0);
+  const [detailWidth, setDetailWidth] = useState(() => loadSize(DETAIL_KEY, DETAIL_DEFAULT));
+  const [detailHeight, setDetailHeight] = useState(() => loadSize(DETAIL_HEIGHT_KEY, 270));
+  const [splitSize, setSplitSize] = useState({ width: 0, height: 0 });
+  const grid = useRef<HTMLDivElement>(null);
   const splitRef = useRef<HTMLDivElement>(null);
   const focusRow = useRef<HTMLDivElement>(null);
-  const offersDecryptedFilter = mitmEnabled || requests.some((r) => r.http?.mitmDecrypted);
+  const source = frozen ?? requests;
+  const captureEnabled = status.httpCaptureEnabled ?? false;
+
+  useEffect(() => {
+    if (initialSearchQuery === undefined) return;
+    setQuery(initialSearchQuery);
+    setStatusFilter("all");
+    setSelectedId(null);
+    onConsumeSearchQuery();
+  }, [initialSearchQuery, onConsumeSearchQuery]);
+
+  useEffect(() => {
+    if (!frozen) return;
+    for (const { id } of requests) seen.current.add(id);
+    setNewRequests(seen.current.size - frozen.length);
+  }, [requests, frozen]);
 
   useEffect(() => {
     const el = splitRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setSplitWidth(el.clientWidth));
+    const measure = () => setSplitSize({ width: el.clientWidth, height: el.clientHeight });
+    const ro = new ResizeObserver(measure);
     ro.observe(el);
-    setSplitWidth(el.clientWidth);
+    measure();
     return () => ro.disconnect();
   }, []);
 
@@ -129,6 +156,8 @@ export function RequestsView({
     if (!focusedRequestId) return;
     const request = requests.find(({ id }) => id === focusedRequestId);
     if (request) {
+      seen.current.clear();
+      setFrozen(null);
       setStatusFilter("all");
       setQuery("");
       setSelectedId(focusedRequestId);
@@ -141,17 +170,13 @@ export function RequestsView({
     focusRow.current?.scrollIntoView({ block: "nearest" });
   }, [selectedId]);
 
-  useEffect(() => {
-    if (!offersDecryptedFilter && statusFilter === "decrypted") setStatusFilter("all");
-  }, [offersDecryptedFilter, statusFilter]);
-
-  const displayRequests = useMemo(() => requests.map((request) => {
+  const displayRequests = useMemo(() => source.map((request) => {
     const matchedRuleRaw = sanitizeRemoteRule(request.matchedRuleRaw);
     const matchedRuleSource = sanitizeRemoteText(request.matchedRuleSource);
     if (request.http) return { ...request, matchedRuleRaw, matchedRuleSource, http: sanitizeHttpInspection(request.http) };
     return matchedRuleRaw === request.matchedRuleRaw && matchedRuleSource === request.matchedRuleSource
       ? request : { ...request, matchedRuleRaw, matchedRuleSource };
-  }), [requests]);
+  }), [source]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -177,64 +202,128 @@ export function RequestsView({
 
   const selectRequest = (request: TrackedRequest) => {
     setSelectedId(request.id);
-    if (!request.http && detailTab === "http") setDetailTab("overview");
-    else if (!selected && request.http) setDetailTab("http");
+    if (!selected) setDetailTab(request.http ? "http" : "overview");
   };
 
-  // Effective bounds: 260–480, and never so wide that the table pane drops below its minimum.
-  const maxWidth = splitWidth ? Math.max(DETAIL_MIN, Math.min(DETAIL_MAX, splitWidth - TABLE_MIN)) : DETAIL_MAX;
-  const paneWidth = clamp(detailWidth, DETAIL_MIN, maxWidth);
+  const counts = { all: source.length, active: 0, completed: 0, rejected: 0, decrypted: 0 };
+  for (const request of source) {
+    counts[request.status]++;
+    if (request.http?.mitmDecrypted) counts.decrypted++;
+  }
+  const toggleFreeze = () => {
+    if (frozen) {
+      seen.current.clear();
+      setFrozen(null);
+    } else {
+      seen.current = new Set(requests.map(({ id }) => id));
+      setNewRequests(0);
+      setFrozen(requests);
+    }
+  };
+  const exportRequests = () => {
+    try {
+      const entries = filtered.map((request) => ({ ...rawFields(request), processPath: request.processPath ? "••••••••" : null }));
+      downloadText("surge-requests-" + Date.now() + ".json", JSON.stringify(entries, null, 2), "application/json");
+      showToast({ tone: "success", message: `已导出 ${entries.length} 条脱敏请求` });
+    } catch {
+      showToast({ tone: "error", message: "无法导出请求" });
+    }
+  };
+  const exportHar = () => {
+    try {
+      downloadText("surge-requests-" + Date.now() + ".har", buildHarArchive(filtered), "application/json");
+      showToast({ tone: "success", message: "已导出 " + filtered.length + " 条脱敏请求 · HAR 1.2" });
+    } catch {
+      showToast({ tone: "error", message: "无法导出 HAR" });
+    }
+  };
+  const terminate = async (id: string) => {
+    if (terminatingIds.current.has(id)) return;
+    terminatingIds.current.add(id);
+    setTerminating(new Set(terminatingIds.current));
+    try {
+      await onTerminate(id);
+      showToast({ tone: "success", message: "连接已断开" });
+    } catch (error) {
+      showToast({ tone: "error", message: `断开连接失败 · ${sanitizeInspectionText(String(error))}` });
+    } finally {
+      terminatingIds.current.delete(id);
+      setTerminating(new Set(terminatingIds.current));
+    }
+  };
+  const copyAddress = async (request: TrackedRequest) => {
+    try {
+      await navigator.clipboard.writeText(request.http?.sanitizedUrl || formatEndpoint(request.targetHost, request.targetPort));
+      showToast({ tone: "success", message: "已复制请求地址" });
+    } catch {
+      showToast({ tone: "error", message: "无法复制请求地址" });
+    }
+  };
 
-  const onDividerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
+  const sizeKey = bottom ? DETAIL_HEIGHT_KEY : DETAIL_KEY;
+  const minSize = bottom ? 170 : DETAIL_MIN;
+  const maxSize = bottom ? Math.max(minSize, splitSize.height - 128) :
+    splitSize.width ? Math.max(minSize, Math.min(DETAIL_MAX, splitSize.width - TABLE_MIN)) : DETAIL_MAX;
+  const paneSize = clamp(bottom ? detailHeight : detailWidth, minSize, maxSize);
+  const setSize = bottom ? setDetailHeight : setDetailWidth;
+  const persistSize = (size: number) => {
+    const next = clamp(size, minSize, maxSize);
+    setSize(next);
+    saveSetting(sizeKey, String(Math.round(next)));
   };
   const onDividerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!e.currentTarget.hasPointerCapture(e.pointerId) || !splitRef.current) return;
     const rect = splitRef.current.getBoundingClientRect();
-    setDetailWidth(clamp(rect.right - e.clientX, DETAIL_MIN, maxWidth));
-  };
-  const onDividerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
-    saveDetailWidth(paneWidth);
+    setSize(clamp(bottom ? rect.bottom - e.clientY : rect.right - e.clientX, minSize, maxSize));
   };
   const onDividerKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const step = e.shiftKey ? 48 : 16;
-    let next: number | null = null;
-    if (e.key === "ArrowLeft") next = paneWidth + step;
-    else if (e.key === "ArrowRight") next = paneWidth - step;
-    else if (e.key === "Home") next = DETAIL_MIN;
-    else if (e.key === "End") next = maxWidth;
+    const next = e.key === (bottom ? "ArrowUp" : "ArrowLeft") ? paneSize + step :
+      e.key === (bottom ? "ArrowDown" : "ArrowRight") ? paneSize - step :
+      e.key === "Home" ? minSize : e.key === "End" ? maxSize : null;
     if (next === null) return;
     e.preventDefault();
-    const v = clamp(next, DETAIL_MIN, maxWidth);
-    setDetailWidth(v);
-    saveDetailWidth(v);
+    persistSize(next);
   };
-  const resetWidth = () => {
-    setDetailWidth(DETAIL_DEFAULT);
-    saveDetailWidth(DETAIL_DEFAULT);
+  const onGridKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest("button") || !filtered.length) return;
+    const i = filtered.findIndex((request) => request.id === selectedId);
+    const next = e.key === "ArrowDown" ? Math.min(i + 1, filtered.length - 1) :
+      e.key === "ArrowUp" ? Math.max(0, i - 1) : e.key === "Home" ? 0 :
+      e.key === "End" ? filtered.length - 1 : (e.key === "Enter" || e.key === " ") && i >= 0 ? i : null;
+    if (next === null) return;
+    e.preventDefault();
+    selectRequest(filtered[next]);
+  };
+  const closeDetail = () => {
+    setSelectedId(null);
+    grid.current?.focus({ preventScroll: true });
   };
 
   return (
-    <div className="@container flex h-full flex-col overflow-hidden">
+    <div className="@container flex h-full flex-col overflow-hidden" onKeyDown={(e) => {
+      if (e.key === "Escape" && selected && !e.defaultPrevented) {
+        e.preventDefault();
+        closeDetail();
+      }
+    }}>
       {/* Unified toolbar (SGDMainWindowController): title, segmented filter, search, clear */}
-      <header className="flex h-11 shrink-0 items-center gap-3 border-b border-separator px-4">
+      <header className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b border-separator px-3 py-1.5">
         <div className="flex shrink-0 items-baseline gap-2">
           <h1 className="text-body font-semibold">请求</h1>
           <span className="text-xs text-secondary tabular-nums">
-            {filtered.length === requests.length
-              ? `${requests.length} 条`
-              : `${filtered.length} / ${requests.length} 条`}
+            {filtered.length === source.length ? `${source.length} 条` : `${filtered.length} / ${source.length} 条`}
           </span>
         </div>
         <SegmentedControl
           aria-label="状态筛选"
-          options={offersDecryptedFilter ? FILTERS : FILTERS.filter((filter) => filter.value !== "decrypted")}
+          options={FILTERS.map((filter) => ({
+            ...filter, label: <>{filter.label}<span className="rounded-full bg-control px-1 text-caption text-secondary tabular-nums">{counts[filter.value]}</span></>,
+          }))}
           value={statusFilter}
           onChange={setStatusFilter}
         />
-        <div className="ml-auto flex min-w-0 items-center gap-1.5">
+        <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1.5">
           <SearchField
             className="w-36 min-w-0 @[800px]:w-52"
             value={query}
@@ -242,8 +331,23 @@ export function RequestsView({
             placeholder="搜索请求"
             title="搜索域名、IP、进程、规则或 HTTP 路径"
           />
+          <Button onClick={toggleFreeze} aria-pressed={Boolean(frozen)}
+            icon={frozen ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}>
+            {frozen ? "继续" : "暂停"}
+            {frozen && <Tag tone="orange">+{newRequests} 条新请求</Tag>}
+          </Button>
+          <Button variant={captureEnabled ? "destructive" : "secondary"} aria-pressed={captureEnabled} disabled={runtimeBusy}
+            title="捕获新请求的 HTTP Body。请求与响应每侧最多 64 KiB，共用 16 MiB 环形内存缓存。"
+            onClick={onToggleCapture} icon={<StatusDot tone={captureEnabled ? "red" : "gray"} />}>
+            {captureEnabled ? "捕获中" : "捕获 Body"}
+          </Button>
+          <Button disabled={!filtered.length} title="导出当前筛选列表（敏感头脱敏，不含 Body）" onClick={exportHar}
+            icon={<Download className="size-3.5" />}>导出 HAR</Button>
+          <Button variant="plain" square title="导出 JSON" aria-label="导出 JSON" disabled={!filtered.length} onClick={exportRequests}
+            icon={<Download className="size-3.5" />} />
           <Button
             variant="plain"
+            disabled={Boolean(frozen)}
             onClick={onClear}
             title="清空"
             aria-label="清空"
@@ -255,26 +359,28 @@ export function RequestsView({
       </header>
 
       {/* Split view: table | detail */}
-      <div ref={splitRef} className="flex min-h-0 flex-1 overflow-hidden">
-        <div className="@container flex min-w-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 overflow-y-auto text-xs">
+      <div ref={splitRef} className={cn("flex min-h-0 flex-1 overflow-hidden", bottom && "flex-col")}>
+        <div className="@container flex min-h-0 min-w-0 flex-1 flex-col">
+          <div ref={grid} role="grid" aria-label="请求列表" tabIndex={0} onKeyDown={onGridKey}
+            aria-activedescendant={filtered.some((entry) => entry.id === selectedId) ? `request-row-${selectedId}` : undefined}
+            className="min-h-0 flex-1 overflow-y-auto text-xs focus-visible:outline-offset-[-2px]">
             {/* Sticky TableHeader row */}
             <div
+              role="row"
               className={cn(
                 COLUMNS,
                 "thead sticky top-0 z-10 h-6 border-b border-separator text-caption font-medium text-secondary"
               )}
             >
-              <div>
-                <span className={COL_WIDE}>状态</span>
-              </div>
-              <div className={COL_WIDE}>协议</div>
-              <div>目标主机</div>
-              <div className={COL_PROCESS}>进程</div>
-              <div>策略</div>
-              <div className={COL_RULE}>命中规则</div>
-              <div className="text-end">流量</div>
-              <div className={cn(COL_WIDE, "text-end")}>耗时</div>
+              <div role="columnheader" aria-label="状态"><span className={COL_WIDE}>状态</span></div>
+              <div role="columnheader" className={COL_WIDE}>协议</div>
+              <div role="columnheader">目标主机</div>
+              <div role="columnheader" className={COL_PROCESS}>进程</div>
+              <div role="columnheader">策略</div>
+              <div role="columnheader" className={COL_RULE}>命中规则</div>
+              <div role="columnheader" className="text-end">流量</div>
+              <div role="columnheader" className={cn(COL_WIDE, "text-end")}>耗时</div>
+              <div role="columnheader" aria-label="连接操作" />
             </div>
 
             {filtered.length === 0 ? (
@@ -285,53 +391,54 @@ export function RequestsView({
             ) : (
               filtered.map((req) => {
                 const isSelected = req.id === selectedId;
-                const dim = isSelected ? "text-white/75" : "text-secondary";
+                const busy = terminating.has(req.id);
                 return (
                   <div
                     key={req.id}
                     ref={isSelected ? focusRow : undefined}
                     role="row"
-                    tabIndex={0}
+                    id={`request-row-${req.id}`}
                     aria-selected={isSelected}
                     data-selected={isSelected}
-                    onClick={() => selectRequest(req)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        selectRequest(req);
-                      }
-                    }}
+                    onClick={() => { grid.current?.focus({ preventScroll: true }); selectRequest(req); }}
                     className={cn(
                       COLUMNS,
-                      "border-b border-separator/60 tabular-nums transition-colors duration-120",
+                      "group relative border-b border-separator/60 tabular-nums transition-colors duration-120",
                       req.http ? "min-h-[26px] py-1.5" : "h-[26px]",
-                      isSelected ? "bg-accent text-white" : "hover:bg-hover active:bg-pressed"
+                      isSelected ? "bg-selected-soft before:absolute before:inset-y-0 before:left-0 before:w-[2.5px] before:bg-accent" : "hover:bg-hover active:bg-pressed"
                     )}
                   >
-                    <StatusCell status={req.status} selected={isSelected} collapsible />
-                    <div className={cn(COL_WIDE, "font-mono text-caption", dim)}>{req.network || "TCP"}</div>
-                    <div className="min-w-0 font-mono">
+                    <div role="gridcell"><StatusCell status={req.status} collapsible /></div>
+                    <div role="gridcell" className={cn(COL_WIDE, "font-mono text-caption text-secondary")}>{req.network || "TCP"}</div>
+                    <div role="gridcell" className="min-w-0 font-mono">
                       <div className="truncate" title={`${req.targetHost}:${req.targetPort}`}>
                         {req.targetHost}
-                        <span className={dim}>:{req.targetPort}</span>
+                        <span className="text-secondary">:{req.targetPort}</span>
                       </div>
-                      {req.http && <HttpRequestLine http={req.http} selected={isSelected} />}
+                      {req.http && <HttpRequestLine http={req.http} />}
                     </div>
-                    <div className={cn(COL_PROCESS, "truncate")} title={req.processPath ?? req.processName}>
+                    <div role="gridcell" className={cn(COL_PROCESS, "truncate")} title={req.processPath ?? req.processName}>
                       {req.processName}
                     </div>
-                    <div className="truncate">
-                      <NodeTag node={req.finalNode} chain={req.policyChain} onAccent={isSelected} />
+                    <div role="gridcell" className="truncate">
+                      <Tag tone={policyTone(req.finalNode)} title={req.policyChain.join(" ▸ ") || req.finalNode}>{req.finalNode}</Tag>
                     </div>
                     <div
-                      className={cn(COL_RULE, "truncate font-mono text-caption tracking-tight", dim)}
+                      role="gridcell"
+                      className={cn(COL_RULE, "truncate font-mono text-caption tracking-tight text-secondary")}
                       title={req.matchedRuleLine ? `L${req.matchedRuleLine} · ${req.matchedRuleRaw}` : req.matchedRuleRaw}
                     >
                       {req.matchedRuleLine && <span className="mr-1">L{req.matchedRuleLine}</span>}
                       {ruleType(req.matchedRuleRaw)}
                     </div>
-                    <div className="text-end">{formatBytes(req.uploadBytes + req.downloadBytes)}</div>
-                    <div className={cn(COL_WIDE, "text-end", dim)}>{formatDuration(req.durationMs)}</div>
+                    <div role="gridcell" className="text-end">{formatBytes(req.uploadBytes + req.downloadBytes)}</div>
+                    <div role="gridcell" className={cn(COL_WIDE, "text-end", req.durationMs >= 3000 ? "text-orange-fg" : "text-secondary")}>{formatDuration(req.durationMs)}</div>
+                    <div role="gridcell">
+                      {req.status === "active" && !req.simulated && <Button square variant="plain" disabled={busy}
+                        className={cn("text-red-fg! opacity-0 group-hover:opacity-100 focus-visible:opacity-100", busy && "opacity-100!")}
+                        aria-label={`断开 ${req.targetHost}`} title="断开连接" onClick={(e) => { e.stopPropagation(); void terminate(req.id); }}
+                        icon={busy ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" /> : <Ban className="size-3.5" />} />}
+                    </div>
                   </div>
                 );
               })
@@ -342,32 +449,20 @@ export function RequestsView({
         {/* Draggable 1px Separator divider + detail pane (hidden while nothing is selected) */}
         {selected && (
           <>
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="调整详情栏宽度"
-              aria-valuemin={DETAIL_MIN}
-              aria-valuemax={maxWidth}
-              aria-valuenow={paneWidth}
-              tabIndex={0}
-              onPointerDown={onDividerDown}
-              onPointerMove={onDividerMove}
-              onPointerUp={onDividerUp}
-              onPointerCancel={onDividerUp}
-              onKeyDown={onDividerKey}
-              onDoubleClick={resetWidth}
-              title="拖动调整宽度，双击恢复默认"
-              className="group relative w-px shrink-0 cursor-col-resize bg-separator outline-offset-0"
-            >
-              {/* wider invisible hit area */}
-              <span className="absolute inset-y-0 -left-[3px] w-[7px]" />
-              <span className="absolute inset-y-0 -left-px w-[3px] bg-accent opacity-0 transition-opacity duration-120 group-hover:opacity-60 group-active:opacity-100" />
+            <div role="separator" aria-orientation={bottom ? "horizontal" : "vertical"} aria-label="调整详情栏尺寸"
+              aria-valuemin={minSize} aria-valuemax={maxSize} aria-valuenow={paneSize} tabIndex={0}
+              onPointerDown={(e) => { e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); }}
+              onPointerMove={onDividerMove} onLostPointerCapture={() => saveSetting(sizeKey, String(Math.round(paneSize)))}
+              onKeyDown={onDividerKey} onDoubleClick={() => persistSize(bottom ? 270 : DETAIL_DEFAULT)}
+              title="拖动调整尺寸，双击恢复默认"
+              className={cn("group relative z-10 shrink-0 bg-separator outline-offset-0", bottom ? "h-px cursor-row-resize" : "w-px cursor-col-resize")}>
+              <span className={cn("absolute", bottom ? "inset-x-0 -top-[3px] h-[7px]" : "inset-y-0 -left-[3px] w-[7px]")} />
+              <span className={cn("pointer-events-none absolute bg-accent opacity-0 group-hover:opacity-60 group-active:opacity-100",
+                bottom ? "inset-x-0 -top-px h-[3px]" : "inset-y-0 -left-px w-[3px]")} />
             </div>
 
-            <aside
-              style={{ width: paneWidth }}
-              className="flex shrink-0 flex-col overflow-hidden tabular-nums"
-            >
+            <aside style={bottom ? { height: paneSize } : { width: paneSize }}
+              className="flex min-h-0 shrink-0 flex-col overflow-hidden bg-surface-subtle tabular-nums">
               <div className="flex shrink-0 items-start justify-between gap-2 px-4 pt-3.5">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 text-xs text-secondary">
@@ -375,42 +470,49 @@ export function RequestsView({
                     <span className="font-mono tabular-nums">{formatTimeClock(selected.startTime)}</span>
                   </div>
                   <div className="mt-1.5 font-mono text-body font-semibold break-all select-text tabular-nums">
-                    {selected.targetHost}:{selected.targetPort}
+                    {formatEndpoint(selected.targetHost, selected.targetPort)}
                   </div>
                 </div>
-                <Button
-                  variant="plain"
-                  square
-                  aria-label="关闭详情"
-                  onClick={() => setSelectedId(null)}
-                  icon={<X className="size-3.5" />}
-                />
+                <div className="flex shrink-0 items-center gap-1">
+                  <Button variant="plain" square title="复制请求地址" aria-label="复制请求地址" onClick={() => void copyAddress(selected)}
+                    icon={<Copy className="size-3.5" />} />
+                  <Button variant="plain" square title={bottom ? "右侧停靠" : "底部停靠"} aria-label={bottom ? "右侧停靠" : "底部停靠"}
+                    icon={bottom ? <PanelRight className="size-3.5" /> : <PanelBottom className="size-3.5" />}
+                    onClick={() => { const next = bottom ? "right" : "bottom"; setDock(next); saveSetting(DOCK_KEY, next); }} />
+                  <Button variant="plain" square aria-label="关闭详情" onClick={closeDetail} icon={<X className="size-3.5" />} />
+                </div>
               </div>
 
               <div className="shrink-0 px-4 pt-3 pb-1">
                 <SegmentedControl
                   fill
                   aria-label="详情分段"
-                  options={DETAIL_TABS}
+                  options={DETAIL_TABS.map((tab) => tab.value === "http" ? {
+                    ...tab, label: <span className="inline-flex items-center gap-1">
+                      HTTP {selected.http && <StatusDot tone="teal" />}
+                    </span>,
+                  } : tab)}
                   value={detailTab}
                   onChange={setDetailTab}
                 />
               </div>
 
               <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
-                {detailTab === "overview" && <OverviewTab req={selected} />}
+                {detailTab === "overview" && <ConnectionOverview request={selected} status={status} config={mitmConfig} />}
                 {detailTab === "http" && (
                   selected.http ? (
-                    <HttpDetail key={selected.id} requestId={selected.id} http={selected.http} onOpenScriptLogs={onOpenScriptLogs} />
-                  ) : <EmptyState title="暂无 HTTP 详情" />
+                    <HttpDetail key={selected.id} request={selected} http={selected.http} onOpenScriptLogs={onOpenScriptLogs}
+                      captureEnabled={captureEnabled} captureBusy={runtimeBusy} onToggleCapture={onToggleCapture} />
+                  ) : <TunnelDetail request={selected} status={status} config={mitmConfig} busy={runtimeBusy}
+                    {...{ onEnableMitm, onOpenCa, onOpenCaptureSettings, onAddMitmHostname }} />
                 )}
                 {detailTab === "rules" && <RulesTab req={selected} />}
                 {detailTab === "raw" && <RawTab key={selected.id} req={selected} />}
               </div>
 
-              <div className="shrink-0 space-y-2 border-t border-separator px-4 py-3">
+              <div className={cn("shrink-0 border-t border-separator px-4 py-2", bottom ? "flex flex-wrap justify-end gap-2" : "space-y-2")}>
                 <Button
-                  block
+                  block={!bottom}
                   size="md"
                   onClick={() => onInspectInRuleTester(selected.targetHost, selected.processPath)}
                   icon={<FlaskConical className="size-3.5 text-accent" />}
@@ -419,11 +521,12 @@ export function RequestsView({
                 </Button>
                 {selected.status === "active" && !selected.simulated && (
                   <Button
-                    block
+                    block={!bottom}
                     size="md"
                     variant="destructive"
-                    onClick={() => onTerminate(selected.id)}
-                    icon={<Ban className="size-3.5" />}
+                    disabled={terminating.has(selected.id)}
+                    onClick={() => void terminate(selected.id)}
+                    icon={terminating.has(selected.id) ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" /> : <Ban className="size-3.5" />}
                   >
                     断开此连接
                   </Button>
@@ -437,23 +540,23 @@ export function RequestsView({
   );
 }
 
-function HttpRequestLine({ http, selected }: { http: HttpInspectionInfo; selected: boolean }) {
+function HttpRequestLine({ http }: { http: HttpInspectionInfo }) {
   const scriptError = http.pipeline.some((step) => step.kind === "script" && step.outcome === "error");
   const scriptTimedOut = http.pipeline.some((step) => step.kind === "script" && step.outcome === "timeout");
   const scriptTone = scriptError ? "red" : scriptTimedOut ? "orange" : http.scriptFailed ? "red" : "purple";
   return (
     <div className="mt-0.5 space-y-0.5 text-caption">
       <div className="flex items-center gap-1.5">
-        <span className="shrink-0 font-medium">{http.method}</span>
-        {http.statusCode !== null && <Tag mono tone={httpStatusTone(http.statusCode)} onAccent={selected}>{http.statusCode}</Tag>}
-        <span className={cn("min-w-0 truncate", selected ? "text-white/75" : "text-secondary")} title={http.sanitizedPath}>{http.sanitizedPath}</span>
+        <span className="shrink-0"><Tag mono tone={httpMethodTone(http.method)}>{http.method}</Tag></span>
+        {http.statusCode !== null && <span className="shrink-0"><Tag mono tone={httpStatusTone(http.statusCode)}>{http.statusCode}</Tag></span>}
+        <span className="min-w-0 truncate text-secondary" title={http.sanitizedPath}>{http.sanitizedPath}</span>
       </div>
       {(http.mitmDecrypted || http.hasRewrite || http.hasMapLocal || http.hasScript) && (
         <div className="flex flex-wrap gap-1">
-          {http.mitmDecrypted && <Tag tone="teal" onAccent={selected}>MITM</Tag>}
-          {http.hasRewrite && <Tag tone="accent" onAccent={selected}>Rewrite</Tag>}
-          {http.hasMapLocal && <Tag tone="purple" onAccent={selected}>Map Local</Tag>}
-          {http.hasScript && <Tag tone={scriptTone} onAccent={selected} title={scriptError ? "脚本异常" : scriptTimedOut ? "脚本超时" : undefined}>Script</Tag>}
+          {http.mitmDecrypted && <Tag tone="teal">MITM</Tag>}
+          {http.hasRewrite && <Tag tone="accent">Rewrite</Tag>}
+          {http.hasMapLocal && <Tag tone="purple">Map Local</Tag>}
+          {http.hasScript && <Tag tone={scriptTone} title={scriptError ? "脚本异常" : scriptTimedOut ? "脚本超时" : undefined}>Script</Tag>}
         </div>
       )}
     </div>
@@ -461,25 +564,6 @@ function HttpRequestLine({ http, selected }: { http: HttpInspectionInfo; selecte
 }
 
 /* ---- detail segments ---- */
-
-function OverviewTab({ req }: { req: TrackedRequest }) {
-  return (
-    <Section title="连接信息">
-      <GroupedList>
-        <MetaRow label="解析 IP" value={req.targetIp ?? "未解析"} mono />
-        <MetaRow label="传输协议" value={req.network} mono />
-        <MetaRow label="进程" value={req.processName} />
-        {req.processPath && <MetaRow label="路径" value={req.processPath} mono block />}
-        <MetaRow
-          label="流量"
-          value={`↑ ${formatBytes(req.uploadBytes)}  ↓ ${formatBytes(req.downloadBytes)}`}
-          mono
-        />
-        <MetaRow label="持续时间" value={formatDuration(req.durationMs)} mono />
-      </GroupedList>
-    </Section>
-  );
-}
 
 function RulesTab({ req }: { req: TrackedRequest }) {
   return (
@@ -502,7 +586,7 @@ function RulesTab({ req }: { req: TrackedRequest }) {
             {req.policyChain.map((step, idx) => (
               <div key={`${step}-${idx}`} className="flex items-center gap-1">
                 {idx > 0 && <ChevronRight className="size-3 text-secondary" />}
-                <Tag mono tone={isReject(step) ? "red" : "gray"}>
+                <Tag mono tone={policyTone(step)}>
                   {step}
                 </Tag>
               </div>
@@ -514,70 +598,64 @@ function RulesTab({ req }: { req: TrackedRequest }) {
   );
 }
 
-/** Every TrackedRequest field as a `key: value` line. */
-function toRawText(req: TrackedRequest): string {
-  const fields = req.http ? { ...req, http: {
-    ...req.http,
-    pipeline: req.http.pipeline.map((step) => ({ ...step, name: sanitizeInspectionText(step.name) })),
-  } } : req;
-  return Object.entries(fields)
-    .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
-    .join("\n");
+function rawFields(req: TrackedRequest): TrackedRequest {
+  const safe = {
+    ...req,
+    kernelRule: req.kernelRule && sanitizeInspectionText(req.kernelRule),
+    kernelRulePayload: req.kernelRulePayload && sanitizeInspectionText(req.kernelRulePayload),
+  };
+  if (!req.http) return safe;
+  return {
+    ...safe,
+    http: {
+      ...req.http,
+      pipeline: req.http.pipeline.map((step) => ({ ...step, name: sanitizeInspectionText(step.name) })),
+    },
+  };
 }
 
-/** Read-only multi-line monospace viewer (the NSTextView in SGDRequestDetailViewController). */
 function RawTab({ req }: { req: TrackedRequest }) {
-  const [copied, setCopied] = useState(false);
-  const text = useMemo(() => toRawText(req), [req]);
-
+  const showToast = useToast();
+  const [mode, setMode] = useState<"kv" | "json">("kv");
+  const text = useMemo(() => {
+    const fields = rawFields(req);
+    return mode === "json" ? JSON.stringify(fields, null, 2) : Object.entries(fields)
+      .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value, null, 2)}`).join("\n");
+  }, [req, mode]);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      showToast({ tone: "success", message: "已复制脱敏请求字段" });
     } catch {
-      // clipboard unavailable: the text stays selectable in the viewer
+      showToast({ tone: "error", message: "无法复制请求字段" });
     }
   };
-
   return (
-    <div className="flex min-h-full flex-col gap-2">
-      <div className="flex items-center justify-between gap-2">
-        <span className="min-w-0 truncate text-xs text-secondary">TrackedRequest</span>
-        <Button
-          onClick={copy}
-          icon={copied ? <Check className="size-3.5 text-green" /> : <Copy className="size-3.5" />}
-        >
-          {copied ? "已复制" : "复制（脱敏）"}
-        </Button>
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <SegmentedControl aria-label="原始字段显示格式" value={mode} onChange={setMode}
+          options={[{ value: "kv", label: "KV" }, { value: "json", label: "JSON" }]} />
+        <Button onClick={copy} icon={<Copy className="size-3.5" />}>复制（脱敏）</Button>
       </div>
-      <textarea
-        readOnly
-        spellCheck={false}
-        aria-label="原始请求字段"
-        value={text}
-        className="min-h-[260px] w-full flex-1 resize-none overflow-auto rounded-md border border-outline bg-field p-2.5 font-mono text-caption leading-relaxed text-label"
-      />
+      <pre aria-label="原始请求字段" className="rounded-md border border-outline bg-field p-2.5 font-mono text-caption leading-relaxed whitespace-pre-wrap wrap-anywhere select-text">{text}</pre>
     </div>
   );
 }
 
 function StatusCell({
   status,
-  selected,
   collapsible,
 }: {
   status: RequestStatus;
-  selected?: boolean;
-  /** Inside the table: collapse to a dot below the 560px pane width. */
+  /** Inside the table, collapse to a dot in the compact layout. */
   collapsible?: boolean;
 }) {
   const tone = status === "active" ? "green" : status === "rejected" ? "red" : "gray";
   const label = status === "active" ? "活跃" : status === "rejected" ? "已拦截" : "完成";
   return (
-    <span className="flex items-center gap-1.5" title={label}>
-      <StatusDot tone={selected ? "white" : tone} />
-      <span className={cn(selected && "text-white", collapsible && "hidden @[560px]:inline")}>
+    <span className="flex items-center gap-1.5 whitespace-nowrap" title={label}>
+      <StatusDot tone={tone} />
+      <span className={cn(collapsible && "hidden @[520px]:inline")}>
         {label}
       </span>
     </span>
@@ -587,27 +665,6 @@ function StatusCell({
 /** `DOMAIN-SUFFIX,openai.com,Proxy` → `DOMAIN-SUFFIX` */
 function ruleType(raw: string): string {
   return raw.split(",")[0].trim();
-}
-
-/** Quiet neutral policy tag; only REJECT carries colour. */
-function NodeTag({
-  node,
-  chain,
-  onAccent,
-}: {
-  node: string;
-  chain: string[];
-  onAccent: boolean;
-}) {
-  return (
-    <Tag
-      tone={policyTone(node)}
-      onAccent={onAccent}
-      title={chain.length > 1 ? chain.join(" ▸ ") : node}
-    >
-      {node}
-    </Tag>
-  );
 }
 
 function MetaRow({

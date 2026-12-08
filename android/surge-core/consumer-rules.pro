@@ -1,0 +1,9 @@
+-keep class com.sun.jna.** { *; }
+-keep class uniffi.surge_uniffi.** { *; }
+-keep class io.nekohasekai.libbox.** { *; }
+-keep class go.** { *; }
+-dontwarn com.sun.jna.**
+-dontwarn uniffi.surge_uniffi.**
+-dontwarn io.nekohasekai.libbox.**
+-dontwarn go.**
+-keepattributes RuntimeVisibleAnnotations, Signature, InnerClasses, EnclosingMethod

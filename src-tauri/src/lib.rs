@@ -1,37 +1,96 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use surge_conf::{RuleEvalInput, RuleTraceResult};
 use surge_engine::{
-    CaExportPayload, ExternalResourceKind, ExternalResourceRefreshResult,
-    ExternalResourceRefreshTrigger, ExternalResourcesSnapshot, KernelStatus, MitmCaInfo,
-    OutboundMode, PersistentStoreEntrySummary, ProfileSummary, RawHeaderEntry, RefreshFilter,
-    RuntimeStatus, ScriptLogsSnapshot, SurgeRuntime, TelemetrySnapshot,
+    AppliedModuleRecord, CaExportPayload, CapturedBodyPayload, ExternalResourceKind,
+    ExternalResourceRefreshResult, ExternalResourceRefreshTrigger, ExternalResourcesSnapshot,
+    KernelStatus, MitmCaInfo, OutboundMode, PersistentStoreEntrySummary, ProfileSummary,
+    RawHeaderEntry, RefreshFilter, RuntimeStatus, ScriptLogsSnapshot, SurgeRuntime,
+    TelemetrySnapshot,
 };
-use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent,
-};
-use tokio::sync::{broadcast::error::RecvError, OnceCell};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tokio::sync::{broadcast::error::RecvError, Mutex, MutexGuard, OnceCell};
+
+mod desktop_prefs;
+mod tray;
+mod updater;
+#[cfg(windows)]
+mod windows_desktop;
+
+use desktop_prefs::{DesktopPreferences, PreferencesStore};
 
 const DEFAULT_CONF_TEMPLATE: &str = include_str!("../../profiles/default.conf");
 
 pub struct AppState {
     pub runtime: Arc<SurgeRuntime>,
     runtime_events: tauri::async_runtime::JoinHandle<()>,
+    preferences: PreferencesStore,
+    is_quitting: AtomicBool,
+    desktop_ops: Mutex<()>,
     shutdown: OnceCell<()>,
+    #[cfg(windows)]
+    single_instance: parking_lot::Mutex<Option<std::os::windows::io::OwnedHandle>>,
 }
 
 impl AppState {
+    async fn operation(&self) -> CmdResult<MutexGuard<'_, ()>> {
+        let guard = self.desktop_ops.lock().await;
+        if self.is_quitting.load(Ordering::Acquire) {
+            return Err("Surge 正在退出。".into());
+        }
+        Ok(guard)
+    }
+
+    fn mark_quitting(&self) {
+        self.is_quitting.store(true, Ordering::Release);
+    }
+
     async fn shutdown(&self) {
+        self.mark_quitting();
         self.shutdown
             .get_or_init(|| async {
+                let _guard = self.desktop_ops.lock().await;
                 self.runtime.shutdown_background_updater();
                 self.runtime_events.abort();
-                let _ = self.runtime.stop_engine().await;
+                if let Err(error) = self.runtime.stop_engine().await {
+                    tracing::error!(%error, "Failed to stop the proxy engine during exit");
+                    if let Err(error) = self.runtime.set_system_proxy(false).await {
+                        tracing::error!(%error, "Failed to restore the system proxy during exit");
+                    }
+                }
             })
             .await;
+    }
+
+    async fn exit(&self, app: &AppHandle, release_for_relaunch: bool) {
+        self.shutdown().await;
+        #[cfg(windows)]
+        if release_for_relaunch {
+            self.single_instance.lock().take();
+        }
+        #[cfg(not(windows))]
+        let _ = release_for_relaunch;
+        app.exit(0);
+    }
+
+    async fn engine_command(
+        &self,
+        app: &AppHandle,
+        command: impl std::future::Future<Output = anyhow::Result<RuntimeStatus>>,
+    ) -> CmdResult<RuntimeStatus> {
+        let _guard = self.operation().await?;
+        let result = command.await;
+        self.refresh_after_command(app, &result).await;
+        result.map_err(map_err)
+    }
+
+    async fn refresh_after_command(&self, app: &AppHandle, result: &anyhow::Result<RuntimeStatus>) {
+        match result {
+            Ok(status) => tray::refresh(app, status, true),
+            Err(_) => tray::refresh(app, &self.runtime.status().await, true),
+        }
     }
 }
 
@@ -42,17 +101,124 @@ fn map_err<E: std::fmt::Display>(err: E) -> String {
 }
 
 #[tauri::command]
-async fn get_runtime_status(state: State<'_, AppState>) -> CmdResult<RuntimeStatus> {
-    Ok(state.runtime.status().await)
+async fn get_runtime_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<RuntimeStatus> {
+    let _guard = state.operation().await?;
+    let status = state.runtime.status().await;
+    tray::refresh(&app, &status, false);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn clear_last_error(state: State<'_, AppState>) -> CmdResult<RuntimeStatus> {
+    let _guard = state.operation().await?;
+    Ok(state.runtime.clear_last_error().await)
+}
+
+#[tauri::command]
+fn get_desktop_preferences(state: State<'_, AppState>) -> CmdResult<DesktopPreferences> {
+    state
+        .preferences
+        .get()
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn update_desktop_preferences(
+    state: State<'_, AppState>,
+    prefs: DesktopPreferences,
+) -> CmdResult<DesktopPreferences> {
+    let _guard = state.operation().await?;
+    state
+        .preferences
+        .update(prefs)
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn relaunch_as_admin(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    #[cfg(windows)]
+    {
+        let operation = state.operation().await?;
+        windows_desktop::relaunch()
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        state.mark_quitting();
+        drop(operation);
+        state.exit(&app, true).await;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state);
+        Err("以管理员身份重启仅适用于 Windows。".into())
+    }
 }
 
 #[tauri::command]
 async fn set_mitm_enabled(state: State<'_, AppState>, enabled: bool) -> CmdResult<RuntimeStatus> {
+    let _guard = state.operation().await?;
     state
         .runtime
         .set_mitm_enabled(enabled)
         .await
         .map_err(map_err)
+}
+
+#[tauri::command]
+async fn set_http_capture_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> CmdResult<RuntimeStatus> {
+    let _guard = state.operation().await?;
+    Ok(state.runtime.set_http_capture_enabled(enabled).await)
+}
+
+#[tauri::command]
+fn get_request_body(
+    state: State<'_, AppState>,
+    request_id: String,
+    phase: String,
+) -> Option<CapturedBodyPayload> {
+    state.runtime.get_request_body(&request_id, &phase)
+}
+
+#[tauri::command]
+async fn add_mitm_hostname(
+    state: State<'_, AppState>,
+    hostname: String,
+) -> CmdResult<ProfileSummary> {
+    let _guard = state.operation().await?;
+    state.runtime.add_mitm_hostname(&hostname).await
+}
+
+#[tauri::command]
+async fn open_data_dir(state: State<'_, AppState>) -> CmdResult<String> {
+    let _guard = state.operation().await?;
+    let directory = state.runtime.data_dir().to_owned();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        std::fs::create_dir_all(&directory)?;
+        let directory = std::fs::canonicalize(directory)?;
+        #[cfg(windows)]
+        let directory = updater::shell_command_path(&directory);
+        #[cfg(windows)]
+        windows_desktop::open_directory(&directory)?;
+        #[cfg(not(windows))]
+        {
+            let opener = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            std::process::Command::new(opener).arg(&directory).spawn()?;
+        }
+        Ok(directory.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -65,6 +231,7 @@ async fn generate_mitm_ca(
     state: State<'_, AppState>,
     force_reset: Option<bool>,
 ) -> CmdResult<MitmCaInfo> {
+    let _guard = state.operation().await?;
     state
         .runtime
         .generate_mitm_ca(force_reset.unwrap_or(false))
@@ -74,11 +241,13 @@ async fn generate_mitm_ca(
 
 #[tauri::command]
 async fn install_mitm_ca_trust(state: State<'_, AppState>) -> CmdResult<MitmCaInfo> {
+    let _guard = state.operation().await?;
     state.runtime.install_mitm_ca_trust().await.map_err(map_err)
 }
 
 #[tauri::command]
 async fn uninstall_mitm_ca_trust(state: State<'_, AppState>) -> CmdResult<MitmCaInfo> {
+    let _guard = state.operation().await?;
     state
         .runtime
         .uninstall_mitm_ca_trust()
@@ -91,6 +260,7 @@ async fn export_mitm_ca_pem(
     state: State<'_, AppState>,
     destination_path: Option<String>,
 ) -> CmdResult<CaExportPayload> {
+    let _guard = state.operation().await?;
     let path = state
         .runtime
         .export_mitm_ca_pem(destination_path.as_deref().map(Path::new))
@@ -108,7 +278,8 @@ fn get_script_logs(
 }
 
 #[tauri::command]
-fn clear_script_logs(state: State<'_, AppState>) -> CmdResult<()> {
+async fn clear_script_logs(state: State<'_, AppState>) -> CmdResult<()> {
+    let _guard = state.operation().await?;
     state.runtime.clear_script_logs();
     Ok(())
 }
@@ -121,7 +292,8 @@ fn list_persistent_store_entries(
 }
 
 #[tauri::command]
-fn delete_persistent_store_key(state: State<'_, AppState>, key: String) -> CmdResult<bool> {
+async fn delete_persistent_store_key(state: State<'_, AppState>, key: String) -> CmdResult<bool> {
+    let _guard = state.operation().await?;
     state
         .runtime
         .delete_persistent_store_key(&key)
@@ -129,7 +301,8 @@ fn delete_persistent_store_key(state: State<'_, AppState>, key: String) -> CmdRe
 }
 
 #[tauri::command]
-fn clear_persistent_store(state: State<'_, AppState>) -> CmdResult<()> {
+async fn clear_persistent_store(state: State<'_, AppState>) -> CmdResult<()> {
+    let _guard = state.operation().await?;
     state.runtime.clear_persistent_store().map_err(map_err)
 }
 
@@ -157,6 +330,7 @@ async fn refresh_all_external_resources(
     state: State<'_, AppState>,
     force: Option<bool>,
 ) -> CmdResult<ExternalResourceRefreshResult> {
+    let _guard = state.operation().await?;
     Ok(state
         .runtime
         .refresh_external_resources(
@@ -173,6 +347,7 @@ async fn refresh_external_resources_by_kind(
     kinds: Vec<ExternalResourceKind>,
     force: Option<bool>,
 ) -> CmdResult<ExternalResourceRefreshResult> {
+    let _guard = state.operation().await?;
     Ok(state
         .runtime
         .refresh_external_resources(
@@ -189,6 +364,7 @@ async fn refresh_external_resource(
     resource_id: String,
     force: Option<bool>,
 ) -> CmdResult<ExternalResourceRefreshResult> {
+    let _guard = state.operation().await?;
     Ok(state
         .runtime
         .refresh_external_resources(
@@ -205,13 +381,15 @@ fn get_telemetry_snapshot(state: State<'_, AppState>) -> CmdResult<TelemetrySnap
 }
 
 #[tauri::command]
-fn clear_recent_requests(state: State<'_, AppState>) -> CmdResult<()> {
+async fn clear_recent_requests(state: State<'_, AppState>) -> CmdResult<()> {
+    let _guard = state.operation().await?;
     state.runtime.clear_requests();
     Ok(())
 }
 
 #[tauri::command]
 async fn close_active_connection(state: State<'_, AppState>, conn_id: String) -> CmdResult<()> {
+    let _guard = state.operation().await?;
     state
         .runtime
         .close_connection(&conn_id)
@@ -230,11 +408,67 @@ fn list_profiles(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
 }
 
 #[tauri::command]
+async fn delete_profile(
+    state: State<'_, AppState>,
+    profile_name: String,
+) -> CmdResult<Vec<String>> {
+    let _guard = state.operation().await?;
+    state.runtime.delete_profile(&profile_name).await
+}
+
+#[tauri::command]
+async fn import_profile_from_url(
+    state: State<'_, AppState>,
+    url: String,
+    profile_name: Option<String>,
+) -> CmdResult<ProfileSummary> {
+    let _guard = state.operation().await?;
+    state
+        .runtime
+        .import_profile_from_url(&url, profile_name.as_deref())
+        .await
+}
+
+#[tauri::command]
+async fn update_managed_profile(state: State<'_, AppState>) -> CmdResult<ProfileSummary> {
+    let _guard = state.operation().await?;
+    state.runtime.update_managed_profile().await
+}
+
+#[tauri::command]
+fn list_applied_modules(state: State<'_, AppState>) -> CmdResult<Vec<AppliedModuleRecord>> {
+    Ok(state.runtime.list_applied_modules())
+}
+
+#[tauri::command]
+async fn toggle_applied_module(
+    state: State<'_, AppState>,
+    module_id: String,
+    enabled: bool,
+) -> CmdResult<ProfileSummary> {
+    let _guard = state.operation().await?;
+    state
+        .runtime
+        .toggle_applied_module(&module_id, enabled)
+        .await
+}
+
+#[tauri::command]
+async fn remove_applied_module(
+    state: State<'_, AppState>,
+    module_id: String,
+) -> CmdResult<ProfileSummary> {
+    let _guard = state.operation().await?;
+    state.runtime.remove_applied_module(&module_id).await
+}
+
+#[tauri::command]
 async fn save_profile(
     state: State<'_, AppState>,
     profile_name: String,
     raw_content: String,
 ) -> CmdResult<ProfileSummary> {
+    let _guard = state.operation().await?;
     state
         .runtime
         .save_and_apply_profile(&profile_name, &raw_content)
@@ -247,6 +481,7 @@ async fn switch_profile(
     state: State<'_, AppState>,
     profile_name: String,
 ) -> CmdResult<ProfileSummary> {
+    let _guard = state.operation().await?;
     state
         .runtime
         .switch_profile(&profile_name)
@@ -260,6 +495,7 @@ async fn apply_sgmodule(
     module_text: String,
     args: BTreeMap<String, String>,
 ) -> CmdResult<ProfileSummary> {
+    let _guard = state.operation().await?;
     state
         .runtime
         .apply_sgmodule_to_active(&module_text, args)
@@ -276,48 +512,62 @@ fn evaluate_rule_trace(
 }
 
 #[tauri::command]
-async fn start_engine(state: State<'_, AppState>) -> CmdResult<RuntimeStatus> {
-    state.runtime.start_engine().await.map_err(map_err)
-}
-
-#[tauri::command]
-async fn stop_engine(state: State<'_, AppState>) -> CmdResult<RuntimeStatus> {
-    state.runtime.stop_engine().await.map_err(map_err)
-}
-
-#[tauri::command]
-async fn restart_engine(state: State<'_, AppState>) -> CmdResult<RuntimeStatus> {
-    state.runtime.restart_engine().await.map_err(map_err)
-}
-
-#[tauri::command]
-async fn set_system_proxy(state: State<'_, AppState>, enabled: bool) -> CmdResult<RuntimeStatus> {
+async fn start_engine(app: AppHandle, state: State<'_, AppState>) -> CmdResult<RuntimeStatus> {
     state
-        .runtime
-        .set_system_proxy(enabled)
+        .engine_command(&app, state.runtime.start_engine())
         .await
-        .map_err(map_err)
 }
 
 #[tauri::command]
-async fn set_tun_mode(state: State<'_, AppState>, enabled: bool) -> CmdResult<RuntimeStatus> {
+async fn stop_engine(app: AppHandle, state: State<'_, AppState>) -> CmdResult<RuntimeStatus> {
     state
-        .runtime
-        .set_tun_enabled(enabled)
+        .engine_command(&app, state.runtime.stop_engine())
         .await
-        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn restart_engine(app: AppHandle, state: State<'_, AppState>) -> CmdResult<RuntimeStatus> {
+    state
+        .engine_command(&app, state.runtime.restart_engine())
+        .await
+}
+
+#[tauri::command]
+async fn set_system_proxy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> CmdResult<RuntimeStatus> {
+    state
+        .engine_command(&app, state.runtime.set_system_proxy(enabled))
+        .await
+}
+
+#[tauri::command]
+async fn set_tun_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> CmdResult<RuntimeStatus> {
+    state
+        .engine_command(&app, state.runtime.set_tun_enabled(enabled))
+        .await
 }
 
 #[tauri::command]
 async fn set_outbound_mode(
+    app: AppHandle,
     state: State<'_, AppState>,
     mode: OutboundMode,
 ) -> CmdResult<RuntimeStatus> {
-    state.runtime.set_outbound_mode(mode).await.map_err(map_err)
+    state
+        .engine_command(&app, state.runtime.set_outbound_mode(mode))
+        .await
 }
 
 #[tauri::command]
 async fn set_demo_mode(state: State<'_, AppState>, enabled: bool) -> CmdResult<RuntimeStatus> {
+    let _guard = state.operation().await?;
     state.runtime.set_demo_mode(enabled).await.map_err(map_err)
 }
 
@@ -327,6 +577,7 @@ async fn select_policy_group(
     group_name: String,
     policy_name: String,
 ) -> CmdResult<RuntimeStatus> {
+    let _guard = state.operation().await?;
     state
         .runtime
         .select_policy(&group_name, &policy_name)
@@ -348,122 +599,8 @@ async fn test_group_latencies(
 
 #[tauri::command]
 async fn install_singbox_kernel(state: State<'_, AppState>) -> CmdResult<KernelStatus> {
+    let _guard = state.operation().await?;
     state.runtime.install_kernel().await.map_err(map_err)
-}
-
-fn setup_tray(app: &AppHandle, runtime: Arc<SurgeRuntime>) -> anyhow::Result<()> {
-    let show_item = MenuItem::with_id(app, "show", "打开 Surge 控制台", true, None::<&str>)?;
-    let sep1 = PredefinedMenuItem::separator(app)?;
-    let mode_rule = MenuItem::with_id(
-        app,
-        "mode_rule",
-        "出站模式: 规则判定 (Rule)",
-        true,
-        None::<&str>,
-    )?;
-    let mode_global = MenuItem::with_id(
-        app,
-        "mode_global",
-        "出站模式: 全局代理 (Global)",
-        true,
-        None::<&str>,
-    )?;
-    let mode_direct = MenuItem::with_id(
-        app,
-        "mode_direct",
-        "出站模式: 直接连接 (Direct)",
-        true,
-        None::<&str>,
-    )?;
-    let sep2 = PredefinedMenuItem::separator(app)?;
-    let toggle_sys = MenuItem::with_id(
-        app,
-        "toggle_sys_proxy",
-        "切换 Windows 系统代理",
-        true,
-        None::<&str>,
-    )?;
-    let sep3 = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出并清理系统代理", true, None::<&str>)?;
-
-    let menu = Menu::with_items(
-        app,
-        &[
-            &show_item,
-            &sep1,
-            &mode_rule,
-            &mode_global,
-            &mode_direct,
-            &sep2,
-            &toggle_sys,
-            &sep3,
-            &quit_item,
-        ],
-    )?;
-
-    let mut tray_builder = TrayIconBuilder::new()
-        .menu(&menu)
-        .tooltip("Surge for Windows")
-        .on_menu_event(move |app_handle, event| {
-            let rt = Arc::clone(&runtime);
-            match event.id.as_ref() {
-                "show" => {
-                    if let Some(win) = app_handle.get_webview_window("main") {
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
-                }
-                "mode_rule" => {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = rt.set_outbound_mode(OutboundMode::Rule).await;
-                    });
-                }
-                "mode_global" => {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = rt.set_outbound_mode(OutboundMode::Global).await;
-                    });
-                }
-                "mode_direct" => {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = rt.set_outbound_mode(OutboundMode::Direct).await;
-                    });
-                }
-                "toggle_sys_proxy" => {
-                    tauri::async_runtime::spawn(async move {
-                        let status = rt.status().await;
-                        let _ = rt.set_system_proxy(!status.system_proxy.enabled).await;
-                    });
-                }
-                "quit" => {
-                    let app_clone = app_handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        app_clone.state::<AppState>().shutdown().await;
-                        app_clone.exit(0);
-                    });
-                }
-                _ => {}
-            }
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                if let Some(win) = tray.app_handle().get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-            }
-        });
-
-    if let Some(default_icon) = app.default_window_icon().cloned() {
-        tray_builder = tray_builder.icon(default_icon);
-    }
-
-    let _ = tray_builder.build(app)?;
-    Ok(())
 }
 
 fn resolve_runtime_data_dir(app: &AppHandle) -> PathBuf {
@@ -478,9 +615,22 @@ fn resolve_runtime_data_dir(app: &AppHandle) -> PathBuf {
 pub fn run() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
+    #[cfg(windows)]
+    let single_instance = match windows_desktop::acquire_instance() {
+        Ok(Some(handle)) => handle,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::error!(%error, "Could not acquire the Surge single-instance mutex");
+            return;
+        }
+    };
+
     tauri::Builder::default()
-        .setup(|app| {
+        .manage(updater::UpdateState::default())
+        .setup(move |app| {
             let data_dir = resolve_runtime_data_dir(app.handle());
+            let preferences = PreferencesStore::open(&data_dir);
+            let startup = preferences.stored();
             let runtime = SurgeRuntime::new(data_dir, DEFAULT_CONF_TEMPLATE)?;
             let mut rx = runtime.subscribe_events();
             let app_handle = app.handle().clone();
@@ -501,25 +651,99 @@ pub fn run() {
                 runtime.start_background_updater();
             }
             app.manage(AppState {
-                runtime: Arc::clone(&runtime),
+                runtime,
                 runtime_events,
+                preferences,
+                is_quitting: AtomicBool::new(false),
+                desktop_ops: Mutex::new(()),
                 shutdown: OnceCell::new(),
+                #[cfg(windows)]
+                single_instance: parking_lot::Mutex::new(Some(single_instance)),
             });
-            let _ = setup_tray(app.handle(), runtime);
+            tray::setup(app.handle())?;
+            #[cfg(windows)]
+            let handoff = windows_desktop::is_handoff();
+            #[cfg(not(windows))]
+            let handoff = false;
+            if handoff || !startup.start_minimized {
+                if let Some(window) = app.get_webview_window("main") {
+                    window.show()?;
+                }
+            }
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app_handle.state::<AppState>();
+                let Ok(_guard) = state.operation().await else {
+                    return;
+                };
+                let status = state.runtime.status().await;
+                tray::refresh(&app_handle, &status, false);
+                if startup.auto_start_engine && status.kernel.installed && !status.engine_running {
+                    let result = state.runtime.start_engine().await;
+                    let result = match result {
+                        Ok(status) if status.engine_running && startup.auto_enable_system_proxy => {
+                            state.runtime.set_system_proxy(true).await
+                        }
+                        result => result,
+                    };
+                    if let Err(error) = &result {
+                        state
+                            .runtime
+                            .record_last_error(format!("自动启动引擎失败：{error:#}"));
+                    }
+                    state.refresh_after_command(&app_handle, &result).await;
+                }
+            });
+            if startup.auto_sync_on_startup {
+                let app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    let state = app.state::<AppState>();
+                    let Ok(guard) = state.operation().await else {
+                        return;
+                    };
+                    // The runtime cancels background refreshes on shutdown.
+                    drop(guard);
+                    state
+                        .runtime
+                        .refresh_external_resources(
+                            RefreshFilter::All,
+                            false,
+                            ExternalResourceRefreshTrigger::Startup,
+                        )
+                        .await;
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::Destroyed = event {
-                if window.label() == "main" {
-                    if let Some(state) = window.try_state::<AppState>() {
-                        tauri::async_runtime::block_on(state.shutdown());
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main"
+                    && window.try_state::<AppState>().is_some_and(|state| {
+                        state
+                            .preferences
+                            .should_hide_on_close(state.is_quitting.load(Ordering::Acquire))
+                    })
+                {
+                    match window.hide() {
+                        Ok(()) => api.prevent_close(),
+                        Err(error) => tracing::error!(%error, "Could not hide the main window"),
                     }
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
+            updater::check_app_update,
+            updater::download_app_update,
+            updater::cancel_app_update_download,
+            updater::install_downloaded_update,
+            updater::open_update_portal,
             get_runtime_status,
             set_mitm_enabled,
+            set_http_capture_enabled,
+            get_request_body,
+            add_mitm_hostname,
+            open_data_dir,
             get_mitm_ca_status,
             generate_mitm_ca,
             install_mitm_ca_trust,
@@ -554,7 +778,41 @@ pub fn run() {
             select_policy_group,
             test_group_latencies,
             install_singbox_kernel,
+            clear_last_error,
+            get_desktop_preferences,
+            update_desktop_preferences,
+            relaunch_as_admin,
+            delete_profile,
+            import_profile_from_url,
+            update_managed_profile,
+            list_applied_modules,
+            toggle_applied_module,
+            remove_applied_module,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Surge for Windows");
+        .build(tauri::generate_context!())
+        .expect("error while building Surge for Windows")
+        .run(|app, event| match event {
+            RunEvent::ExitRequested {
+                code: None, api, ..
+            } => {
+                let Some(state) = app.try_state::<AppState>() else {
+                    return;
+                };
+                api.prevent_exit();
+                if !state.is_quitting.swap(true, Ordering::AcqRel) {
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        app.state::<AppState>().exit(&app, false).await;
+                    });
+                }
+            }
+            RunEvent::Exit => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    tauri::async_runtime::block_on(state.shutdown());
+                    #[cfg(windows)]
+                    state.single_instance.lock().take();
+                }
+            }
+            _ => {}
+        });
 }

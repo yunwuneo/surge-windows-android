@@ -165,6 +165,7 @@ pub enum RuleKind {
     GeoIp,
     ProcessName,
     ProcessPath,
+    PackageName,
     DestPort,
     SrcIp,
     Protocol,
@@ -175,6 +176,16 @@ pub enum RuleKind {
     Not,
     Final,
     Unknown,
+}
+
+pub fn is_valid_android_package_name(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && !pattern.starts_with('.')
+        && !pattern.ends_with('.')
+        && !pattern.contains("..")
+        && pattern
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

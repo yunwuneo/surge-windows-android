@@ -4,18 +4,27 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["quickjs"]
+quickjs = ["surge-mitm/quickjs"]
+
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 ipnet.workspace = true
+lru.workspace = true
 parking_lot.workspace = true
+percent-encoding = "2.3"
+rand.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 surge-conf = { path = "../surge-conf" }
-surge-mitm = { path = "../surge-mitm" }
+surge-mitm = { path = "../surge-mitm", default-features = false }
 tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true
@@ -32,5 +41,6 @@ windows-sys = { version = "0.59", features = [
   "Win32_Security_Cryptography",
   "Win32_Security_Authorization",
   "Win32_System_Threading",
+  "Win32_System_JobObjects",
   "Win32_UI_Shell",
 ] }

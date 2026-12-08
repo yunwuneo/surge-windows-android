@@ -22,7 +22,7 @@ use surge_mitm::{
     HttpPipelineStepOutcome, MitmCredentials, MitmEngineHandle, MitmEngineOptions, MitmEventSink,
     MitmRequestEvent, PersistentStore, QuickJsExecutor, ScriptExecutor, ScriptFuture,
     ScriptLogStore, ScriptRequest, ScriptRequestResult, ScriptResponse, ScriptResponseResult,
-    Socks5UpstreamDialer, UpstreamDialError,
+    Socks5UpstreamDialer, UpstreamDialError, MAX_CAPTURED_BODY_BYTES,
 };
 use tempfile::TempDir;
 use tokio::{
@@ -304,6 +304,7 @@ impl Fixture {
     }
 }
 
+#[cfg(feature = "quickjs")]
 #[tokio::test]
 async fn quickjs_edits_decoded_https_response_and_fails_open_on_timeout() {
     let mut test = Fixture::with_scripts(Some(BTreeMap::from([
@@ -349,6 +350,25 @@ async fn quickjs_edits_decoded_https_response_and_fails_open_on_timeout() {
         HttpPipelineStepOutcome::Timeout
     );
     assert!(event.http.pipeline[0].script_log_id.is_some());
+    test.shut_down().await;
+}
+
+#[cfg(not(feature = "quickjs"))]
+#[tokio::test]
+async fn disabled_quickjs_reports_unavailability_and_forwards_the_response() {
+    let mut test = Fixture::with_scripts(Some(BTreeMap::from([(
+        "compressed.js".into(),
+        "$done({ status: 202, body: 'altered by QuickJS' });".into(),
+    )])))
+    .await;
+    let response = test.get("/compressed").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+    let event = test.event("/compressed").await;
+    let script = &event.http.pipeline[0];
+    assert_eq!(script.outcome, HttpPipelineStepOutcome::Error);
+    assert_eq!(script.summary, "QuickJS feature is disabled");
+    assert!(script.script_log_id.is_none());
     test.shut_down().await;
 }
 
@@ -778,6 +798,62 @@ async fn intercepts_https_and_http_with_ordered_rules_scripts_and_redacted_event
 }
 
 #[tokio::test]
+async fn toggles_capture_for_new_http2_requests_on_the_same_connection() {
+    let mut test = Fixture::new().await;
+    let stream = test.tls("inspect.test", false, true).await;
+    let (mut client, connection) =
+        conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    for enabled in [false, true, false] {
+        test.engine.set_capture_enabled(enabled);
+        let body = Bytes::from(vec![b'q'; MAX_CAPTURED_BODY_BYTES + 5]);
+        let response = client
+            .send_request(
+                Request::builder()
+                    .method("POST")
+                    .uri("https://inspect.test/capture")
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .header(header::CONTENT_ENCODING, "identity")
+                    .body(full(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let returned = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(returned.ends_with(&body));
+        let event = test.event("/capture").await;
+        let json = serde_json::to_value(&event).unwrap();
+        assert!(json.get("capturedRequestBody").is_none());
+        assert!(json.get("capturedResponseBody").is_none());
+        assert_eq!(event.http.protocol_version, "HTTP/2");
+        assert_eq!(event.http.request_body_size, Some(body.len() as u64));
+        assert_eq!(
+            event.http.request_content_type.as_deref(),
+            Some("text/plain")
+        );
+        assert_eq!(
+            event.http.request_content_encoding.as_deref(),
+            Some("identity")
+        );
+        assert_eq!(event.http.response_body_size, Some(returned.len() as u64));
+        assert_eq!(event.http.has_captured_request_body, enabled);
+        assert_eq!(event.http.has_captured_response_body, enabled);
+        assert!(event.http.timing_ttfb_ms.is_some());
+        if enabled {
+            let request = event.captured_request_body.unwrap();
+            assert_eq!(request.bytes, &body[..MAX_CAPTURED_BODY_BYTES]);
+            assert!(request.truncated);
+            let response = event.captured_response_body.unwrap();
+            assert_eq!(response.bytes, &returned[..MAX_CAPTURED_BODY_BYTES]);
+            assert!(response.truncated);
+        }
+    }
+    test.shut_down().await;
+}
+
+#[tokio::test]
 async fn streams_websocket_sse_oversized_and_encoded_bodies() {
     let mut test = Fixture::new().await;
     let stream = test.tls("inspect.test", false, false).await;
@@ -804,6 +880,7 @@ async fn streams_websocket_sse_oversized_and_encoded_bodies() {
     assert_eq!(event.http.status_code, Some(101));
     assert!(event.upload_bytes > 0 && event.download_bytes > 0);
 
+    test.engine.set_capture_enabled(true);
     let body = test
         .get("/large")
         .await
@@ -818,6 +895,13 @@ async fn streams_websocket_sse_oversized_and_encoded_bodies() {
     }
     let event = test.event("/large").await;
     assert_eq!(event.download_bytes as usize, body.len());
+    assert_eq!(event.http.response_body_size, Some(body.len() as u64));
+    assert!(event.http.has_captured_response_body);
+    assert!(event.http.timing_ttfb_ms.is_some());
+    let captured = event.captured_response_body.unwrap();
+    assert_eq!(captured.bytes, &body[..MAX_CAPTURED_BODY_BYTES]);
+    assert!(captured.truncated);
+    assert_eq!(captured.total_bytes, body.len() as u64);
     assert_eq!(
         event.http.pipeline[0].outcome,
         HttpPipelineStepOutcome::MatchedNoop
@@ -871,7 +955,14 @@ async fn streams_websocket_sse_oversized_and_encoded_bodies() {
     assert_eq!(event.into_data().unwrap(), "data: first\n\n");
     test.release_sse.notify_one();
     assert_eq!(sse.collect().await.unwrap().to_bytes(), "data: second\n\n");
-    let steps = test.event("/sse").await.http.pipeline;
+    let event = test.event("/sse").await;
+    assert!(!event.http.has_captured_response_body);
+    assert!(event.captured_response_body.is_none());
+    assert_eq!(
+        event.http.response_body_size,
+        Some(b"data: first\n\ndata: second\n\n".len() as u64)
+    );
+    let steps = event.http.pipeline;
     assert_eq!(steps.len(), 3);
     assert_eq!(steps[0].outcome, HttpPipelineStepOutcome::Applied);
     assert_eq!(steps[2].name, "sse-header-only");
@@ -1044,9 +1135,13 @@ buffered = type=http-response, pattern=/buffered$, script-path=buffered.js, requ
         ("/map-empty", StatusCode::NO_CONTENT, None),
         ("/framed", StatusCode::OK, Some("inspect.test|/framed||||")),
         ("/buffered", StatusCode::OK, Some("buffered")),
+        #[cfg(feature = "quickjs")]
         ("/terminal", StatusCode::CREATED, Some("script")),
+        #[cfg(feature = "quickjs")]
         ("/terminal-empty", StatusCode::NOT_MODIFIED, None),
+        #[cfg(feature = "quickjs")]
         ("/modify", StatusCode::OK, Some("edited")),
+        #[cfg(feature = "quickjs")]
         ("/modify-empty", StatusCode::NO_CONTENT, None),
     ] {
         let responses = [

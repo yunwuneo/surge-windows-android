@@ -1,3 +1,5 @@
+#![cfg(feature = "quickjs")]
+
 use bytes::Bytes;
 use http::{header, HeaderMap, Method, StatusCode};
 use std::{

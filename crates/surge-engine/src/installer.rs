@@ -2,9 +2,16 @@ use crate::write_atomic;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Cursor;
+use std::future::Future;
+use std::io::{self, Cursor, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
+use std::process::Stdio;
+use std::sync::LazyLock;
+use std::time::{Duration, SystemTime};
+use tokio::io::AsyncReadExt;
+use tokio::sync::Mutex;
+use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,7 +65,7 @@ pub async fn ensure_geoip_cn_srs(data_dir: &Path) -> bool {
     }
 
     let client = match reqwest::Client::builder()
-        .user_agent("surge-windows/0.1.0")
+        .user_agent(concat!("surge-windows/", env!("CARGO_PKG_VERSION")))
         .no_proxy()
         .timeout(std::time::Duration::from_secs(12))
         .build()
@@ -130,21 +137,7 @@ pub async fn probe_kernel_status(data_dir: &Path) -> KernelStatus {
         };
     };
 
-    let mut cmd = Command::new(&bin_path);
-    cmd.arg("version");
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let version = match cmd.output().await {
-        Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            text.lines().next().map(|l| l.trim().to_string())
-        }
-        _ => None,
-    };
+    let version = cached_kernel_version(&bin_path).await;
 
     KernelStatus {
         installed: true,
@@ -152,6 +145,103 @@ pub async fn probe_kernel_status(data_dir: &Path) -> KernelStatus {
         version,
         geoip_srs_installed,
     }
+}
+
+type BinaryKey = (PathBuf, Option<SystemTime>, u64);
+
+async fn cached_kernel_version(path: &Path) -> Option<String> {
+    cached_version(path, || probe_version(path)).await
+}
+
+async fn cached_version<F: Future<Output = Option<String>>>(
+    path: &Path,
+    probe: impl FnOnce() -> F,
+) -> Option<String> {
+    static VERSIONS: LazyLock<Mutex<lru::LruCache<BinaryKey, String>>> =
+        LazyLock::new(|| Mutex::new(lru::LruCache::new(NonZeroUsize::new(16).unwrap())));
+    let metadata = fs::metadata(path).ok()?;
+    let key = (path.to_owned(), metadata.modified().ok(), metadata.len());
+    let mut versions = VERSIONS.lock().await;
+    if let Some(version) = versions.get(&key) {
+        return Some(version.clone());
+    }
+    let version = tokio::time::timeout(Duration::from_secs(3), probe())
+        .await
+        .ok()
+        .flatten();
+    if let Some(version) = &version {
+        versions.put(key, version.clone());
+    }
+    version
+}
+
+async fn probe_version(path: &Path) -> Option<String> {
+    let mut child = crate::driver::singbox_command(path)
+        .arg("version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take().expect("version stdout piped");
+    let mut bytes = Vec::new();
+    (&mut stdout)
+        .take(1024)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    tokio::io::copy(&mut stdout, &mut tokio::io::sink())
+        .await
+        .ok()?;
+    if !child.wait().await.ok()?.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .next()
+        .map(str::trim)
+        .map(str::to_owned)
+}
+
+const MAX_ZIP_SIZE: usize = 64 * 1024 * 1024;
+const MAX_EXE_SIZE: u64 = 128 * 1024 * 1024;
+
+fn allowed_download_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url
+            .host_str()
+            .is_some_and(|host| host == "github.com" || host.ends_with(".githubusercontent.com"))
+}
+
+fn valid_tag(tag: &str) -> bool {
+    let mut bytes = tag.bytes();
+    tag.len() <= 100
+        && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+async fn read_download(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|bytes| bytes <= limit as u64),
+        "GitHub 下载超出大小限制"
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        anyhow::ensure!(
+            chunk.len() <= limit - bytes.len(),
+            "GitHub 下载超出大小限制"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Download the latest stable official `sing-box` release for Windows (`amd64` / `arm64`)
@@ -163,8 +253,15 @@ pub async fn download_official_singbox(data_dir: &Path) -> Result<KernelStatus> 
     fs::create_dir_all(&ruleset_dir)?;
 
     let client = reqwest::Client::builder()
-        .user_agent("surge-windows/0.1.0")
-        .timeout(std::time::Duration::from_secs(90))
+        .user_agent(concat!("surge-windows/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 5 || !allowed_download_url(attempt.url()) {
+                attempt.error("sing-box 下载重定向目标不受信任")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .timeout(Duration::from_secs(90))
         .build()?;
 
     let arch_suffix = if cfg!(target_arch = "aarch64") {
@@ -175,17 +272,19 @@ pub async fn download_official_singbox(data_dir: &Path) -> Result<KernelStatus> 
 
     let download_url = resolve_singbox_download_url(&client, arch_suffix).await?;
 
+    let url = Url::parse(&download_url).context("无效的 sing-box 下载地址")?;
+    anyhow::ensure!(allowed_download_url(&url), "sing-box 下载目标不受信任");
     let zip_resp = client
-        .get(&download_url)
+        .get(url)
         .send()
         .await
-        .with_context(|| format!("下载 sing-box 压缩包失败 ({download_url})"))?;
+        .map_err(reqwest::Error::without_url)
+        .context("下载 sing-box 压缩包失败")?;
     let zip_status = zip_resp.status();
     if !zip_status.is_success() {
-        anyhow::bail!("下载 sing-box 压缩包返回 HTTP {zip_status} ({download_url})");
+        anyhow::bail!("下载 sing-box 压缩包返回 HTTP {zip_status}");
     }
-    let zip_bytes = zip_resp
-        .bytes()
+    let zip_bytes = read_download(zip_resp, MAX_ZIP_SIZE)
         .await
         .context("读取 sing-box 压缩包数据失败")?;
 
@@ -220,7 +319,7 @@ async fn resolve_singbox_download_url(
 
 async fn resolve_via_web_redirect(arch_suffix: &str) -> Result<String> {
     let no_redirect_client = reqwest::Client::builder()
-        .user_agent("surge-windows/0.1.0")
+        .user_agent(concat!("surge-windows/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(20))
         .build()?;
@@ -231,6 +330,10 @@ async fn resolve_via_web_redirect(arch_suffix: &str) -> Result<String> {
         .await
         .context("请求 GitHub Releases 页面失败")?;
 
+    anyhow::ensure!(
+        resp.status().is_redirection(),
+        "GitHub Releases 页面未返回版本跳转"
+    );
     let location = resp
         .headers()
         .get(reqwest::header::LOCATION)
@@ -241,17 +344,16 @@ async fn resolve_via_web_redirect(arch_suffix: &str) -> Result<String> {
 }
 
 fn build_release_asset_url_from_tag_location(location: &str, arch_suffix: &str) -> Result<String> {
-    let clean = location
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(location)
-        .trim_end_matches('/');
-    let tag = clean
-        .rsplit('/')
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "latest")
-        .with_context(|| format!("无法从跳转地址解析版本号: {location}"))?;
+    let url = Url::parse(GITHUB_RELEASES_LATEST_WEB)?.join(location)?;
+    anyhow::ensure!(
+        allowed_download_url(&url) && url.host_str() == Some("github.com"),
+        "无效的 GitHub 版本跳转目标"
+    );
+    let tag = url
+        .path()
+        .strip_prefix("/SagerNet/sing-box/releases/tag/")
+        .filter(|tag| *tag != "latest" && valid_tag(tag))
+        .context("无效的 sing-box 版本号")?;
 
     let version = tag.strip_prefix('v').unwrap_or(tag);
     Ok(format!(
@@ -272,7 +374,10 @@ async fn resolve_via_github_api(client: &reqwest::Client, arch_suffix: &str) -> 
         anyhow::bail!("GitHub API 返回 HTTP {status}");
     }
 
-    let release: GithubRelease = resp.json().await.context("解析 GitHub Release JSON 失败")?;
+    let release: GithubRelease =
+        serde_json::from_slice(&read_download(resp, 2 * 1024 * 1024).await?)
+            .context("解析 GitHub Release JSON 失败")?;
+    anyhow::ensure!(valid_tag(&release.tag_name), "无效的 sing-box 版本号");
 
     let asset = release
         .assets
@@ -291,6 +396,11 @@ async fn resolve_via_github_api(client: &reqwest::Client, arch_suffix: &str) -> 
             )
         })?;
 
+    let asset_url = Url::parse(&asset.browser_download_url)?;
+    anyhow::ensure!(
+        allowed_download_url(&asset_url),
+        "sing-box 下载目标不受信任"
+    );
     Ok(asset.browser_download_url.clone())
 }
 
@@ -302,9 +412,20 @@ fn extract_singbox_exe(zip_bytes: &[u8], target_exe: &Path) -> Result<()> {
         let mut entry = archive.by_index(i)?;
         let name = entry.name().replace('\\', "/");
         if name.ends_with("/sing-box.exe") || name == "sing-box.exe" {
-            let mut out_file = fs::File::create(target_exe)
-                .with_context(|| format!("无法写入 {}", target_exe.display()))?;
-            std::io::copy(&mut entry, &mut out_file)?;
+            anyhow::ensure!(entry.size() <= MAX_EXE_SIZE, "sing-box.exe 超出大小限制");
+            let mut magic = [0u8; 2];
+            entry.read_exact(&mut magic)?;
+            anyhow::ensure!(&magic == b"MZ", "sing-box.exe 缺少 PE 文件头");
+            let mut temporary = tempfile::NamedTempFile::new_in(
+                target_exe.parent().context("无效的内核安装目录")?,
+            )?;
+            temporary.write_all(&magic)?;
+            let size = io::copy(&mut entry.take(MAX_EXE_SIZE - 1), &mut temporary)? + 2;
+            anyhow::ensure!(size <= MAX_EXE_SIZE, "sing-box.exe 超出大小限制");
+            temporary.as_file().sync_all()?;
+            temporary
+                .persist(target_exe)
+                .with_context(|| format!("无法替换 {}", target_exe.display()))?;
             return Ok(());
         }
     }
@@ -315,6 +436,91 @@ fn extract_singbox_exe(zip_bytes: &[u8], target_exe: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn caches_concurrent_version_probes_and_invalidates_replaced_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kernel");
+        fs::write(&path, "first").unwrap();
+        let runs = std::cell::Cell::new(0);
+        let probe = || async {
+            runs.set(runs.get() + 1);
+            tokio::task::yield_now().await;
+            Some(format!("version {}", runs.get()))
+        };
+        let (first, second) =
+            tokio::join!(cached_version(&path, probe), cached_version(&path, probe));
+        assert_eq!(first.as_deref(), Some("version 1"));
+        assert_eq!(second, first);
+        fs::write(&path, "a replaced kernel").unwrap();
+        assert_eq!(
+            cached_version(&path, probe).await.as_deref(),
+            Some("version 2")
+        );
+        assert_eq!(runs.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn unsuccessful_version_probe_is_retried() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert_eq!(cached_version(file.path(), || async { None }).await, None);
+        assert_eq!(
+            cached_version(file.path(), || async { Some("retry".into()) })
+                .await
+                .as_deref(),
+            Some("retry")
+        );
+        assert_eq!(
+            cached_version(file.path(), || async { None })
+                .await
+                .as_deref(),
+            Some("retry")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_github_hosts_and_tags() {
+        for url in [
+            "http://github.com/a",
+            "https://github.com.evil.test/a",
+            "https://github.com@evil.test/a",
+            "https://github.com:8443/a",
+        ] {
+            assert!(!allowed_download_url(&Url::parse(url).unwrap()), "{url}");
+        }
+        assert!(allowed_download_url(
+            &Url::parse("https://release-assets.githubusercontent.com/file").unwrap()
+        ));
+        for tag in ["..", "v1%2Fother", "v1/other", "v1+metadata", " latest"] {
+            assert!(!valid_tag(tag), "{tag}");
+        }
+        assert!(build_release_asset_url_from_tag_location(
+            "https://evil.test/SagerNet/sing-box/releases/tag/v1.0",
+            "windows-amd64.zip"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn replaces_executable_only_after_archive_and_magic_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sing-box.exe");
+        fs::write(&target, b"MZ previous").unwrap();
+        let zip_with = |payload: &[u8]| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(
+                "nested/sing-box.exe",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(payload).unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+        assert!(extract_singbox_exe(&zip_with(b"invalid"), &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"MZ previous");
+        extract_singbox_exe(&zip_with(b"MZ candidate"), &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"MZ candidate");
+    }
 
     #[tokio::test]
     async fn reuses_staged_geoip_ruleset() {

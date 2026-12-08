@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["quickjs"]
+quickjs = ["dep:rquickjs"]
+
 [dependencies]
 surge-conf = { path = "../surge-conf" }
 anyhow.workspace = true
@@ -22,7 +26,7 @@ parking_lot.workspace = true
 rand.workspace = true
 rcgen.workspace = true
 regex.workspace = true
-rquickjs.workspace = true
+rquickjs = { workspace = true, optional = true }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
@@ -41,7 +45,7 @@ x509-parser.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
-rquickjs = { workspace = true, features = ["bindgen"] }
+rquickjs = { workspace = true, optional = true, features = ["bindgen"] }
 
 [dev-dependencies]
 tokio-tungstenite.workspace = true

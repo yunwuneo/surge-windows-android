@@ -105,6 +105,16 @@ export function ResourceCheckTime({ item, nowMs, showUpdate }: { item: ExternalR
 const COLUMNS = "grid grid-cols-[80px_minmax(130px,1fr)_52px_40px_96px_78px_24px] items-center gap-x-2 px-3.5";
 const NUM = "text-end tabular-nums";
 
+export function ExternalResourceStats({ summary }: { summary: ExternalResourcesSummary }) {
+  const pending = summary.fallbackCount + summary.uncachedCount + summary.syncingCount;
+  return <div className="flex flex-wrap gap-2" aria-label="外部资源统计">
+    <Tag>总计 {summary.total}</Tag>
+    <Tag tone="green">正常 {Math.max(0, summary.total - pending - summary.errorCount)}</Tag>
+    <Tag tone="orange">待检查/回退 {pending}</Tag>
+    <Tag tone="red">失败 {summary.errorCount}</Tag>
+  </div>;
+}
+
 export function ExternalResourceTable({ items, actions, label }: {
   items: ExternalResourceItem[];
   actions: ExternalResourceActions;
@@ -137,7 +147,7 @@ function ExternalResourceRow({ item, actions }: { item: ExternalResourceItem; ac
   const failed = item.status === "error" || item.status === "stale-fallback";
   const error = item.lastError ? sanitizeRemoteText(item.lastError) : RESOURCE_STATUS[item.status].label;
   return (
-    <div role="rowgroup">
+    <div role="rowgroup" className={cn(item.status === "stale-fallback" && "bg-orange/[0.04]", item.status === "error" && "bg-red/[0.04]")}>
       <div role="row" className={cn(COLUMNS, "min-h-10 py-1 text-xs hover:bg-hover")}>
         <span role="cell"><Tag tone={kind.tone} mono>{kind.label}</Tag></span>
         <div role="cell" className="min-w-0">
@@ -164,7 +174,7 @@ function ExternalResourceRow({ item, actions }: { item: ExternalResourceItem; ac
       </div>
       {failed && (
         <div role="row">
-          <div role="cell" aria-colspan={7} className={cn("pr-3.5 pb-1.5 pl-[102px] text-caption", item.status === "error" ? "text-red" : "text-orange")}>
+          <div role="cell" aria-colspan={7} className={cn("pr-3.5 pb-1.5 pl-[102px] text-caption", item.status === "error" ? "text-red-fg" : "text-orange-fg")}>
             {error}{item.status === "stale-fallback" && " · 正在使用本地缓存"}
           </div>
         </div>

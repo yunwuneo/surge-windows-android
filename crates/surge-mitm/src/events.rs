@@ -70,6 +70,22 @@ pub struct HttpInspectionInfo {
     pub status_code: Option<u16>,
     pub status_text: Option<String>,
     pub content_type: Option<String>,
+    #[serde(default)]
+    pub request_content_type: Option<String>,
+    #[serde(default)]
+    pub request_content_encoding: Option<String>,
+    #[serde(default)]
+    pub response_content_encoding: Option<String>,
+    #[serde(default)]
+    pub request_body_size: Option<u64>,
+    #[serde(default)]
+    pub response_body_size: Option<u64>,
+    #[serde(default)]
+    pub has_captured_request_body: bool,
+    #[serde(default)]
+    pub has_captured_response_body: bool,
+    #[serde(default)]
+    pub timing_ttfb_ms: Option<u64>,
     pub request_headers: Vec<HttpHeaderSummary>,
     pub response_headers: Vec<HttpHeaderSummary>,
     pub pipeline: Vec<HttpPipelineStep>,
@@ -77,6 +93,27 @@ pub struct HttpInspectionInfo {
     pub has_map_local: bool,
     pub has_script: bool,
     pub script_failed: bool,
+}
+
+pub const MAX_CAPTURED_BODY_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
+pub struct CapturedBodyData {
+    pub bytes: Vec<u8>,
+    pub total_bytes: u64,
+    pub truncated: bool,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+}
+
+impl std::fmt::Debug for CapturedBodyData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapturedBodyData")
+            .field("captured_bytes", &self.bytes.len())
+            .field("total_bytes", &self.total_bytes)
+            .field("truncated", &self.truncated)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,6 +135,10 @@ pub struct MitmRequestEvent {
     pub raw_request_headers: Vec<RawHeaderEntry>,
     #[serde(skip)]
     pub raw_response_headers: Vec<RawHeaderEntry>,
+    #[serde(skip)]
+    pub captured_request_body: Option<CapturedBodyData>,
+    #[serde(skip)]
+    pub captured_response_body: Option<CapturedBodyData>,
 }
 
 pub trait MitmEventSink: Send + Sync + 'static {

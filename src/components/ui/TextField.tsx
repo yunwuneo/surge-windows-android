@@ -53,6 +53,7 @@ export function SearchField({ value, onChange, placeholder, title, className }: 
     >
       <Search className="pointer-events-none absolute left-2 size-3 text-tertiary" strokeWidth={2} />
       <input
+        data-search-input
         type="text"
         role="searchbox"
         value={value}
@@ -93,9 +94,9 @@ export function TextArea({ className, ...rest }: TextareaHTMLAttributes<HTMLText
   );
 }
 
-export function Select({ className = "w-full", ...rest }: SelectHTMLAttributes<HTMLSelectElement>) {
+export function Select({ className = "w-full", size = "md", ...rest }: Omit<SelectHTMLAttributes<HTMLSelectElement>, "size"> & { size?: "sm" | "md" }) {
   return (
-    <select className={cn(FIELD, "h-7 px-2 text-body", className)} {...rest} />
+    <select className={cn(FIELD, "native-select pr-7 pl-2", size === "sm" ? "h-6 text-xs" : "h-7 text-body", className)} {...rest} />
   );
 }
 

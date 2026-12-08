@@ -1,0 +1,4 @@
+[bindings.kotlin]
+package_name = "uniffi.surge_uniffi"
+cdylib_name = "surge_uniffi"
+android_cleaner = true

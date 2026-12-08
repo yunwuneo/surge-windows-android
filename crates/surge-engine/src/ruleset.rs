@@ -7,7 +7,7 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use surge_conf::{CachedRuleSet, RuleKind, SurgeConfig};
+use surge_conf::{is_valid_android_package_name, CachedRuleSet, RuleKind, SurgeConfig};
 
 #[derive(Debug, Clone, Default)]
 pub struct ParsedRuleSet {
@@ -16,6 +16,7 @@ pub struct ParsedRuleSet {
     pub domain_keywords: Vec<String>,
     pub ip_cidrs: Vec<String>,
     pub process_names: Vec<String>,
+    pub package_names: Vec<String>,
 }
 
 impl ParsedRuleSet {
@@ -25,6 +26,7 @@ impl ParsedRuleSet {
             && self.domain_keywords.is_empty()
             && self.ip_cidrs.is_empty()
             && self.process_names.is_empty()
+            && self.package_names.is_empty()
     }
 
     pub fn to_singbox_source_json(&self) -> Value {
@@ -35,6 +37,7 @@ impl ParsedRuleSet {
             ("domain_keyword", &self.domain_keywords),
             ("ip_cidr", &self.ip_cidrs),
             ("process_name", &self.process_names),
+            ("package_name", &self.package_names),
         ]
         .into_iter()
         .filter(|(_, patterns)| !patterns.is_empty())
@@ -46,13 +49,14 @@ impl ParsedRuleSet {
 
 impl From<ParsedRuleSet> for CachedRuleSet {
     fn from(parsed: ParsedRuleSet) -> Self {
-        Self {
-            domains: parsed.domains,
-            domain_suffixes: parsed.domain_suffixes,
-            domain_keywords: parsed.domain_keywords,
-            ip_cidrs: parsed.ip_cidrs,
-            process_names: parsed.process_names,
-        }
+        Self::new(
+            parsed.domains,
+            parsed.domain_suffixes,
+            parsed.domain_keywords,
+            parsed.ip_cidrs,
+            parsed.process_names,
+            parsed.package_names,
+        )
     }
 }
 
@@ -126,6 +130,7 @@ pub(crate) fn read_ruleset_json(bytes: &[u8]) -> Option<ParsedRuleSet> {
             "domain_keyword" => &mut parsed.domain_keywords,
             "ip_cidr" => &mut parsed.ip_cidrs,
             "process_name" => &mut parsed.process_names,
+            "package_name" => &mut parsed.package_names,
             _ => return None,
         };
         let patterns = patterns.as_array()?;
@@ -138,6 +143,7 @@ pub(crate) fn read_ruleset_json(bytes: &[u8]) -> Option<ParsedRuleSet> {
                 "domain" => valid_domain(pattern),
                 "domain_suffix" => valid_domain(pattern.strip_prefix('.').unwrap_or(pattern)),
                 "ip_cidr" => pattern.parse::<IpNet>().is_ok(),
+                "package_name" => is_valid_android_package_name(pattern),
                 _ => !pattern.trim().is_empty() && !pattern.chars().any(char::is_control),
             };
             if !valid {
@@ -196,6 +202,7 @@ pub fn parse_surge_ruleset_list(raw: &str) -> ParsedRuleSet {
     let mut keywords = BTreeSet::new();
     let mut ip_cidrs = BTreeSet::new();
     let mut process_names = BTreeSet::new();
+    let mut package_names = BTreeSet::new();
 
     let lines = raw
         .trim_start_matches('\u{feff}')
@@ -270,6 +277,9 @@ pub fn parse_surge_ruleset_list(raw: &str) -> ParsedRuleSet {
                 "PROCESS-NAME" if !pattern.chars().any(char::is_control) => {
                     process_names.insert(pattern.to_string());
                 }
+                "PACKAGE-NAME" if is_valid_android_package_name(pattern) => {
+                    package_names.insert(pattern.to_string());
+                }
                 _ => {}
             }
         } else if clean.contains('.') && valid_domain(clean.strip_prefix('.').unwrap_or(clean)) {
@@ -290,7 +300,35 @@ pub fn parse_surge_ruleset_list(raw: &str) -> ParsedRuleSet {
         domain_keywords: keywords.into_iter().collect(),
         ip_cidrs: ip_cidrs.into_iter().collect(),
         process_names: process_names.into_iter().collect(),
+        package_names: package_names.into_iter().collect(),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn package_entries_round_trip_through_ruleset_json_and_cache() {
+    let parsed = parse_surge_ruleset_list(
+        "PACKAGE-NAME,android\nPACKAGE-NAME,com.Exact\nPACKAGE-NAME,com.exact\n\
+         PACKAGE-NAME,com.*\nPACKAGE-NAME,com.?\nPACKAGE-NAME,com..invalid",
+    );
+    assert_eq!(parsed.package_names, ["android", "com.Exact", "com.exact"]);
+    let json = parsed.to_singbox_source_json();
+    assert_eq!(
+        json["rules"][0],
+        json!({"package_name": ["android", "com.Exact", "com.exact"]})
+    );
+    let reparsed = read_ruleset_json(&serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(
+        CachedRuleSet::from(reparsed).package_names,
+        parsed.package_names
+    );
+    assert!(read_ruleset_json(br#"{"version":3,"rules":[{"package_name":["com.*"]}]}"#).is_none());
+    let legacy =
+        r#"{"domains":0,"domainSuffixes":0,"domainKeywords":0,"ipCidrs":0,"processNames":0}"#;
+    let mut breakdown: remote_cache::RuleSetEntryBreakdown = serde_json::from_str(legacy).unwrap();
+    assert_eq!(serde_json::to_string(&breakdown).unwrap(), legacy);
+    breakdown.package_names = parsed.package_names.len();
+    assert_eq!(serde_json::to_value(breakdown).unwrap()["packageNames"], 3);
 }
 
 fn valid_domain(value: &str) -> bool {
@@ -429,7 +467,10 @@ PROCESS-NAME,ChatGPT.exe
         fs::remove_file(&json_path).unwrap();
         fs::write(&list_path, ".suffix.example\n").unwrap();
         let cached = load_cached_surge_rulesets(&config, dir.path());
-        assert_eq!(cached[url].domain_suffixes, ["suffix.example"]);
+        assert_eq!(
+            cached[url].domain_suffixes,
+            ["suffix.example".to_string()].into()
+        );
         assert!(load_cached_ruleset_json_map(&config, dir.path())[url].is_file());
     }
 
@@ -440,8 +481,7 @@ PROCESS-NAME,ChatGPT.exe
 
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(remote_ruleset_dir(dir.path())).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (listener, origin) = crate::remote_cache::tests::listener().await;
         let cached_url = format!("{origin}/cached.list");
         let missing_url = format!("{origin}/missing.list");
         let config = surge_conf::parse_surge_conf(&format!(
@@ -476,8 +516,17 @@ PROCESS-NAME,ChatGPT.exe
         .await
         .unwrap();
         let cached = load_cached_surge_rulesets(&config, dir.path());
-        assert_eq!(cached[&cached_url].domain_suffixes, ["cached.example"]);
-        assert_eq!(cached[&missing_url].domains, ["download.example"]);
-        assert_eq!(cached[&missing_url].ip_cidrs, ["203.0.113.0/24"]);
+        assert_eq!(
+            cached[&cached_url].domain_suffixes,
+            ["cached.example".to_string()].into()
+        );
+        assert_eq!(
+            cached[&missing_url].domains,
+            ["download.example".to_string()].into()
+        );
+        assert_eq!(
+            cached[&missing_url].ip_cidrs,
+            ["203.0.113.0/24".parse::<ipnet::IpNet>().unwrap()]
+        );
     }
 }

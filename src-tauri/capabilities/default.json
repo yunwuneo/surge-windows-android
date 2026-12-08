@@ -4,6 +4,7 @@
   "description": "Default capability for Surge for Windows main dashboard window",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-set-theme"
   ]
 }

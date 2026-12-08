@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.Surge" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowBackground">#E9E9EB</item>
+    </style>
+</resources>

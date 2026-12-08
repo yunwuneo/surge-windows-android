@@ -1,0 +1,7 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+/libbox/libbox.aar
+/surge-core/libs/*.aar
+/surge-core/src/main/jniLibs/

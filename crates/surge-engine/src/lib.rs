@@ -1,4 +1,5 @@
 pub mod compiler;
+pub mod driver;
 pub mod installer;
 pub mod platform;
 pub mod remote_cache;
@@ -7,7 +8,12 @@ pub mod runtime;
 pub mod telemetry;
 
 pub use compiler::{
-    compile_to_singbox, CompileOptions, CompiledSingBoxPlan, MitmCompileBridge, OutboundMode,
+    compile_to_singbox, CompileOptions, CompileTarget, CompiledSingBoxPlan, MitmCompileBridge,
+    OutboundMode,
+};
+pub use driver::{
+    DriverFuture, ExternalKernelBridge, ExternalKernelDriver, KernelDriver, KernelRunningState,
+    KernelStartRequest, ProcessKernelDriver,
 };
 pub use installer::{locate_singbox_binary, probe_kernel_status, KernelStatus};
 pub use platform::{
@@ -20,8 +26,8 @@ pub use remote_cache::{
     ExternalResourcesSummary, RefreshFilter, RuleSetEntryBreakdown,
 };
 pub use runtime::{
-    CaExportPayload, MitmCaInfo, MitmRuntimeStatus, ProfileSummary, RuntimeEvent, RuntimeStatus,
-    SurgeRuntime,
+    AppliedModuleRecord, CaExportPayload, MitmCaInfo, MitmRuntimeStatus, ProfileSummary,
+    RuntimeEvent, RuntimeStatus, SurgeRuntime, SurgeRuntimeOptions,
 };
 pub use surge_mitm::{
     HttpHeaderSummary, HttpInspectionInfo, HttpPipelineStep, HttpPipelineStepKind,
@@ -29,7 +35,8 @@ pub use surge_mitm::{
     ScriptLogEntry, ScriptLogsSnapshot, ScriptNotificationRecord, ScriptRunOutcome,
 };
 pub use telemetry::{
-    RequestStatus, TelemetrySnapshot, TelemetryStore, TrackedRequest, TrafficPoint,
+    CapturedBodyPayload, RequestStatus, TelemetrySnapshot, TelemetryStore, TrackedRequest,
+    TrafficPoint,
 };
 
 fn write_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
@@ -41,6 +48,7 @@ fn write_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> 
         .unwrap_or_else(|| std::path::Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     temporary.write_all(contents)?;
+    temporary.as_file().sync_all()?;
     temporary.persist(path)?;
     Ok(())
 }

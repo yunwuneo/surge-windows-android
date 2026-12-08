@@ -1,20 +1,5 @@
 @import "tailwindcss";
 
-/*
- * Design tokens — mapped to the named colours of Surge for macOS 6.12 (Assets.car) plus the
- * system appearance. Raw values live on :root as `light-dark(light, dark)` pairs, so a single
- * declaration covers both appearances and `[data-theme="light|dark"]` on <html> overrides
- * `prefers-color-scheme` (it just pins `color-scheme`). @theme exposes the values to Tailwind as
- * semantic utilities (bg-window, text-secondary, …). The default Tailwind palette, type scale,
- * weights and radii are intentionally reset so components cannot fall back to raw utilities.
- *
- * Window structure (SGMMainBackgroundVisualEffectView + MainViewBackgroundColor):
- *   backdrop  — the "material" behind everything; the sidebar sits directly on it
- *   window    — MainViewBackgroundColor (white 80% / black 20%) as an rgba over the backdrop, so it
- *               can later sit on a real Mica / vibrancy window; used by the inset main panel
- *   surface   — ActivityCardBackground, one step apart from the panel (never stack a third level)
- */
-
 @theme inline {
   --color-*: initial;
   --color-white: #fff;
@@ -26,13 +11,17 @@
   --color-panel-solid: var(--panel-solid);
   --color-edge: var(--edge);
   --color-surface: var(--surface);
+  --color-surface-subtle: var(--surface-subtle);
+  --color-surface-raised: var(--surface-raised);
   --color-control: var(--control);
   --color-field: var(--field);
   --color-outline: var(--outline);
+  --color-outline-strong: var(--outline-strong);
   --color-separator: var(--separator);
   --color-table-header: var(--table-header);
   --color-hover: var(--hover);
   --color-pressed: var(--pressed);
+  --color-selected-soft: var(--selected-soft);
   --color-seg-track: var(--seg-track);
   --color-seg-thumb: var(--seg-thumb);
   --color-switch-off: var(--switch-off);
@@ -47,14 +36,21 @@
 
   /* native AppKit accent + semantic system colours */
   --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
   --color-green: var(--green);
+  --color-green-fg: var(--green-fg);
   --color-orange: var(--orange);
+  --color-orange-fg: var(--orange-fg);
   --color-red: var(--red);
+  --color-red-fg: var(--red-fg);
   --color-purple: var(--purple);
+  --color-purple-fg: var(--purple-fg);
   --color-teal: var(--teal);
+  --color-teal-fg: var(--teal-fg);
 
   /* Surge brand / data colours */
   --color-sky: var(--sky);
+  --color-sky-fg: var(--sky-fg);
   --color-cyan: var(--cyan);
   --color-download: var(--download);
 
@@ -63,7 +59,7 @@
     sans-serif;
   --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, "PingFang SC",
     "Microsoft YaHei UI", sans-serif;
-  --font-mono: Consolas, ui-monospace, "Cascadia Mono", monospace;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace, monospace;
 
   --text-*: initial;
   --text-caption: 11px;
@@ -96,54 +92,61 @@
 :root {
   color-scheme: light dark;
 
-  /* material backdrop and the panel / card fills composited over it */
-  --backdrop: light-dark(#e9e9eb, #2a2a2c);
-  --window: light-dark(rgba(255, 255, 255, 0.8), rgba(0, 0, 0, 0.2));
-  /* opaque equivalents (window over backdrop) for sticky layers that must not show content through */
-  --panel-solid: light-dark(#fbfbfb, #222224);
-  --edge: light-dark(#e8e2e0, #534b44);
-  --surface: light-dark(rgba(255, 255, 255, 0.8), rgba(0, 0, 0, 0.2));
+  --backdrop: light-dark(#eceef2, #1c1d20);
+  --window: light-dark(rgba(247, 248, 250, 0.94), rgba(31, 32, 36, 0.95));
+  --panel-solid: light-dark(#f6f7f9, #1f2024);
+  --surface: light-dark(#ffffff, #27292e);
+  --surface-subtle: light-dark(#f2f4f7, #222429);
+  --surface-raised: light-dark(#ffffff, #2e3138);
 
-  --control: light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.06));
-  --field: light-dark(#ffffff, rgba(255, 255, 255, 0.06));
-  --outline: light-dark(rgba(0, 0, 0, 0.1), rgba(255, 255, 255, 0.12));
-  --separator: light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.12));
-  --table-header: light-dark(rgba(0, 0, 0, 0.04), rgba(255, 255, 255, 0.12));
-  --hover: light-dark(rgba(0, 0, 0, 0.1), rgba(255, 255, 255, 0.1));
-  --pressed: light-dark(rgba(0, 0, 0, 0.15), rgba(255, 255, 255, 0.15));
-  --seg-track: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.07));
-  --seg-thumb: light-dark(#ffffff, rgba(255, 255, 255, 0.17));
-  /* light-dark() only accepts colors, so shadows switch the color, not the whole value. */
-  --seg-shadow: 0 0.5px 2px light-dark(rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0.4));
-  --switch-off: light-dark(rgba(0, 0, 0, 0.16), rgba(255, 255, 255, 0.18));
+  --edge: light-dark(rgba(15, 23, 42, 0.09), rgba(255, 255, 255, 0.09));
+  --outline: light-dark(rgba(15, 23, 42, 0.08), rgba(255, 255, 255, 0.08));
+  --outline-strong: light-dark(rgba(15, 23, 42, 0.16), rgba(255, 255, 255, 0.16));
+  --separator: light-dark(rgba(15, 23, 42, 0.07), rgba(255, 255, 255, 0.07));
+  --card-top-sheen: light-dark(rgba(255, 255, 255, 0.9), rgba(255, 255, 255, 0.05));
 
-  /* MainViewTextColor / MainViewLabelColor / MainViewSecondaryLabelColor.
-     Secondary is lifted for legibility; the raw Surge value (#B3B3B3 / #7F838F) is the tertiary. */
-  --label-1: light-dark(#131417, #eaeaea);
-  --label-row: light-dark(#202327, #dddddd);
-  --label-2: light-dark(#6e7177, #9a9ea8);
-  --label-3: light-dark(#b3b3b3, #7f838f);
-  --sidebar-title: light-dark(#131417, #ffffff);
-  --sidebar-header: light-dark(rgba(19, 20, 23, 0.5), rgba(255, 255, 255, 0.5));
+  --table-header: light-dark(rgba(15, 23, 42, 0.03), rgba(255, 255, 255, 0.04));
+  --selected-soft: light-dark(rgba(0, 112, 243, 0.085), rgba(45, 148, 255, 0.15));
+  --control: light-dark(rgba(15, 23, 42, 0.045), rgba(255, 255, 255, 0.06));
+  --field: light-dark(#ffffff, #1d1f23);
+  --hover: light-dark(rgba(15, 23, 42, 0.055), rgba(255, 255, 255, 0.075));
+  --pressed: light-dark(rgba(15, 23, 42, 0.095), rgba(255, 255, 255, 0.12));
+  --seg-track: light-dark(rgba(15, 23, 42, 0.07), rgba(255, 255, 255, 0.06));
+  --seg-thumb: light-dark(#ffffff, #34373f);
+  --seg-shadow: 0 1px 3px light-dark(rgba(15, 23, 42, 0.16), rgba(0, 0, 0, 0.36));
+  --switch-off: light-dark(#727986, #555d6a);
 
-  /* AppKit system accent: switches, focus rings, selected rows, primary buttons */
-  --accent: light-dark(#007aff, #0a84ff);
-  --green: light-dark(#34c759, #30d158);
-  --orange: light-dark(#ff9500, #ff9f0a);
-  --red: light-dark(#ff3b30, #ff453a);
-  --purple: light-dark(#af52de, #bf5af2);
-  --teal: light-dark(#30b0c7, #40c8e0);
+  --label-1: light-dark(#111318, #eef0f4);
+  --label-row: light-dark(#1d2129, #dfe3ea);
+  --label-2: light-dark(#545b67, #9aa1ae);
+  --label-3: light-dark(#6c7482, #7a8291);
+  --sidebar-title: var(--label-1);
+  --sidebar-header: var(--label-2);
 
-  /* Surge brand + traffic colours (Sky, Cyan, Download) */
-  --sky: light-dark(#06b5f4, #16b4ee);
-  --cyan: light-dark(#20cdcd, #26c0c0);
-  --download: #0cbeff;
+  --accent: light-dark(#0070f3, #2d94ff);
+  --green: light-dark(#22b04c, #32d75e);
+  --orange: light-dark(#f08800, #ffa41b);
+  --red: light-dark(#e53935, #ff5147);
+  --purple: light-dark(#8b46d9, #b975ff);
+  --teal: light-dark(#129cb8, #2fc6e0);
+  --sky: light-dark(#029fe0, #24b6f0);
+  --sky-fg: light-dark(#00658f, #71d0f7);
+  --cyan: light-dark(#12a9a9, #2ad0c8);
+  --download: light-dark(#0099eb, #1eb8ff);
+
+  --accent-fg: light-dark(#0058c4, #5cb0ff);
+  --green-fg: light-dark(#137a33, #4ae072);
+  --orange-fg: light-dark(#9e5200, #ffb84d);
+  --red-fg: light-dark(#bd2126, #ff7068);
+  --purple-fg: light-dark(#6d28b5, #cc96ff);
+  --teal-fg: light-dark(#0c6e84, #5ad8ed);
 
   --chart-grid: light-dark(rgba(0, 0, 0, 0.07), rgba(255, 255, 255, 0.07));
   --scroll-thumb: light-dark(rgba(0, 0, 0, 0.22), rgba(255, 255, 255, 0.22));
   --scroll-thumb-hover: light-dark(rgba(0, 0, 0, 0.38), rgba(255, 255, 255, 0.38));
-  --card-shadow: 0 0.5px 1px light-dark(rgba(0, 0, 0, 0.05), transparent);
-  --panel-shadow: 0 1px 4px light-dark(rgba(0, 0, 0, 0.06), transparent);
+  --card-shadow: 0 1px 2px light-dark(rgba(15, 23, 42, 0.06), rgba(0, 0, 0, 0.16));
+  --panel-shadow: 0 2px 8px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.24));
+  --overlay-shadow: 0 12px 36px light-dark(rgba(15, 23, 42, 0.18), rgba(0, 0, 0, 0.5));
 }
 
 /* The data-theme attribute overrides prefers-color-scheme. */
@@ -157,13 +160,33 @@
 
 /* Compose with Tailwind's ring layers so `ring-*` (e.g. the selected policy tile) is not overridden. */
 @utility shadow-card {
-  --tw-shadow: var(--card-shadow);
-  box-shadow: var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow);
+  --tw-shadow: inset 0 1px 0 var(--card-top-sheen), var(--card-shadow);
+  box-shadow:
+    var(--tw-inset-shadow, 0 0 #0000),
+    var(--tw-inset-ring-shadow, 0 0 #0000),
+    var(--tw-ring-offset-shadow, 0 0 #0000),
+    var(--tw-ring-shadow, 0 0 #0000),
+    var(--tw-shadow);
 }
 
 @utility shadow-panel {
-  --tw-shadow: var(--panel-shadow);
-  box-shadow: var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow);
+  --tw-shadow: inset 0 1px 0 var(--card-top-sheen), var(--panel-shadow);
+  box-shadow:
+    var(--tw-inset-shadow, 0 0 #0000),
+    var(--tw-inset-ring-shadow, 0 0 #0000),
+    var(--tw-ring-offset-shadow, 0 0 #0000),
+    var(--tw-ring-shadow, 0 0 #0000),
+    var(--tw-shadow);
+}
+
+@utility shadow-overlay {
+  --tw-shadow: inset 0 1px 0 var(--card-top-sheen), var(--overlay-shadow);
+  box-shadow:
+    var(--tw-inset-shadow, 0 0 #0000),
+    var(--tw-inset-ring-shadow, 0 0 #0000),
+    var(--tw-ring-offset-shadow, 0 0 #0000),
+    var(--tw-ring-shadow, 0 0 #0000),
+    var(--tw-shadow);
 }
 
 @utility shadow-segment {
@@ -255,10 +278,66 @@
   outline-offset: 1px;
 }
 
-/*
- * Forced colours (Windows High Contrast): pattern after windows-desktop.css — selection and
- * pressed state are expressed with Highlight outlines, since fills are overridden by the system.
- */
+dialog::backdrop {
+  background: light-dark(rgb(15 23 42 / 28%), rgb(0 0 0 / 46%));
+  backdrop-filter: blur(2px);
+  animation: backdrop-in 140ms ease-out;
+}
+
+.native-select {
+  appearance: none;
+  color-scheme: inherit;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' fill='none' stroke='%237a8291' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-position: right 0.45rem center;
+  background-repeat: no-repeat;
+  background-size: 14px;
+}
+
+.native-select option,
+.native-select optgroup {
+  color: var(--label-1);
+  background: var(--panel-solid);
+}
+
+.toast-enter {
+  animation: toast-in 180ms ease-out;
+}
+
+.progress-stripes {
+  background-color: var(--accent);
+  background-image: repeating-linear-gradient(135deg, transparent 0 7px, rgb(255 255 255 / 24%) 7px 14px);
+  background-size: 20px 20px;
+  animation: progress-stripes 850ms linear infinite;
+}
+
+.running-dot {
+  animation: running-pulse 2.6s ease-in-out infinite;
+}
+
+@keyframes backdrop-in {
+  from { opacity: 0; }
+}
+
+@keyframes toast-in {
+  from { opacity: 0; transform: translateX(10px); }
+}
+
+@keyframes progress-stripes {
+  to { background-position: 20px 0; }
+}
+
+@keyframes running-pulse {
+  50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 22%, transparent); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after, dialog::backdrop {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 @media (forced-colors: active) {
   :focus-visible,
   .search-field:has(input:focus-visible) {
@@ -282,5 +361,24 @@
 
   [role="separator"] {
     background: ButtonText;
+  }
+
+  [role="switch"] {
+    border: 1px solid ButtonText;
+  }
+
+  [role="switch"][aria-checked="true"] {
+    border-color: Highlight;
+  }
+
+  .native-select {
+    appearance: auto;
+    background-image: none;
+  }
+
+  .progress-stripes {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    background-image: repeating-linear-gradient(135deg, transparent 0 7px, Highlight 7px 14px);
   }
 }

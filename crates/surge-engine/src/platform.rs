@@ -1,7 +1,10 @@
+use crate::compiler::CompileTarget;
 use anyhow::Result;
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
+use surge_conf::GeneralConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -11,14 +14,143 @@ pub struct SystemProxyState {
     pub bypass: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct SystemProxyGuard {
+    owned: bool,
+    managed_server: String,
+    previous: Option<SystemProxyState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_server: Option<String>,
+}
+
+impl SystemProxyGuard {
+    fn path(data_dir: &Path) -> std::path::PathBuf {
+        data_dir.join("system-proxy-guard.json")
+    }
+
+    fn read(data_dir: &Path) -> Result<Self> {
+        let path = Self::path(data_dir);
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(guard) => Ok(guard),
+                Err(error) => {
+                    let backup = path.with_extension(format!(
+                        "json.corrupt.{}",
+                        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                    ));
+                    if let Err(backup_error) = std::fs::rename(path, backup) {
+                        tracing::warn!(%backup_error, "Could not back up corrupt system proxy state");
+                    }
+                    tracing::warn!(%error, "Discarding corrupt system proxy state");
+                    Ok(Self::default())
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn write(&self, data_dir: &Path) -> Result<()> {
+        Ok(crate::write_atomic(
+            &Self::path(data_dir),
+            &serde_json::to_vec(self)?,
+        )?)
+    }
+
+    fn owns(&self, current: &SystemProxyState) -> bool {
+        self.owned
+            && current.enabled
+            && (current.server == self.managed_server
+                || self.pending_server.as_deref() == Some(current.server.as_str()))
+    }
+
+    pub(crate) fn is_current_owner(
+        data_dir: &Path,
+        platform: &dyn PlatformNetworkHooks,
+    ) -> Result<bool> {
+        let guard = Self::read(data_dir)?;
+        Ok(guard.owned && guard.owns(&platform.get_system_proxy()?))
+    }
+
+    pub(crate) fn restore(data_dir: &Path, platform: &dyn PlatformNetworkHooks) -> Result<()> {
+        let guard = Self::read(data_dir)?;
+        if !guard.owned {
+            return Ok(());
+        }
+        if guard.owns(&platform.get_system_proxy()?) {
+            platform.restore_system_proxy(&guard.previous.unwrap_or_default())?;
+        }
+        Self::default().write(data_dir)
+    }
+
+    pub(crate) fn enable(
+        data_dir: &Path,
+        platform: &dyn PlatformNetworkHooks,
+        server: &str,
+        bypass: &[String],
+        only_if_owned: bool,
+    ) -> Result<()> {
+        let original = Self::read(data_dir)?;
+        if only_if_owned && !original.owned {
+            return Ok(());
+        }
+        let current = platform.get_system_proxy()?;
+        let mut next = if original.owns(&current) {
+            Self {
+                managed_server: current.server.clone(),
+                ..original.clone()
+            }
+        } else if only_if_owned {
+            return Self::default().write(data_dir);
+        } else {
+            Self {
+                owned: true,
+                managed_server: server.to_owned(),
+                previous: Some(current.clone()),
+                pending_server: None,
+            }
+        };
+        if next.managed_server != server {
+            next.pending_server = Some(server.to_owned());
+        }
+        next.write(data_dir)?;
+        if let Err(error) = platform.set_system_proxy(true, server, bypass) {
+            platform
+                .restore_system_proxy(&current)
+                .and_then(|_| original.write(data_dir))
+                .map_err(|rollback| anyhow::anyhow!("{error:#}；恢复系统代理失败: {rollback:#}"))?;
+            return Err(error);
+        }
+        if next.pending_server.take().is_some() {
+            next.managed_server = server.to_owned();
+            if let Err(error) = next.write(data_dir) {
+                platform
+                    .restore_system_proxy(&current)
+                    .and_then(|_| original.write(data_dir))
+                    .map_err(|rollback| {
+                        anyhow::anyhow!("{error:#}；恢复系统代理失败: {rollback:#}")
+                    })?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunDescriptor {
     pub interface_name: String,
     pub ipv4_cidr: String,
+    #[serde(default)]
+    pub ipv6_cidr: Option<String>,
     pub mtu: u16,
     pub included_routes: Vec<String>,
     pub excluded_routes: Vec<String>,
+    #[serde(default)]
+    pub http_proxy_port: Option<u16>,
+    #[serde(default)]
+    pub http_proxy_bypass_domains: Vec<String>,
 }
 
 impl Default for TunDescriptor {
@@ -26,9 +158,51 @@ impl Default for TunDescriptor {
         Self {
             interface_name: "SurgeTun".to_string(),
             ipv4_cidr: "172.19.0.1/30".to_string(),
+            ipv6_cidr: None,
             mtu: 9000,
             included_routes: vec!["0.0.0.0/0".to_string()],
             excluded_routes: Vec::new(),
+            http_proxy_port: None,
+            http_proxy_bypass_domains: Vec::new(),
+        }
+    }
+}
+
+impl TunDescriptor {
+    pub fn from_general(general: &GeneralConfig, target: &CompileTarget, mixed_port: u16) -> Self {
+        let (mtu, http_proxy_port) = match target {
+            CompileTarget::Desktop => (9000, None),
+            CompileTarget::AndroidLibbox {
+                tun_mtu,
+                enable_http_proxy,
+                ..
+            } => (
+                (*tun_mtu).clamp(1280, 9000),
+                enable_http_proxy.then_some(mixed_port),
+            ),
+        };
+        let routes = |items: &[String]| {
+            items
+                .iter()
+                .filter_map(|item| item.trim().parse::<IpNet>().ok())
+                .filter(|net| general.ipv6 || matches!(net, IpNet::V4(_)))
+                .map(|net| net.to_string())
+                .collect()
+        };
+        Self {
+            ipv6_cidr: general.ipv6.then(|| "fdfe:dcba:9876::1/126".to_owned()),
+            mtu,
+            included_routes: routes(&general.tun_included_routes),
+            excluded_routes: routes(&general.tun_excluded_routes),
+            http_proxy_port,
+            http_proxy_bypass_domains: general
+                .skip_proxy
+                .iter()
+                .map(|item| item.trim())
+                .filter(|item| !item.is_empty() && !item.contains('/'))
+                .map(str::to_owned)
+                .collect(),
+            ..Self::default()
         }
     }
 }
@@ -37,6 +211,8 @@ impl Default for TunDescriptor {
 pub enum TunPreparation {
     /// Desktop (`WinTun` on Windows): `sing-box` creates and routes the interface directly.
     ManagedByCore,
+    /// libbox creates the VPN through its own platform interface.
+    ManagedByPlatformInterface,
     /// Mobile (`Android VpnService`): Host OS establishes VPN session and hands `tun_fd` to core.
     ProvidedFd(i32),
 }
@@ -58,7 +234,22 @@ pub trait PlatformNetworkHooks: Send + Sync {
     fn is_elevated(&self) -> bool;
     fn get_system_proxy(&self) -> Result<SystemProxyState>;
     fn set_system_proxy(&self, enabled: bool, server: &str, bypass: &[String]) -> Result<()>;
+    fn restore_system_proxy(&self, previous: &SystemProxyState) -> Result<()> {
+        let bypass: Vec<_> = previous
+            .bypass
+            .split(';')
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect();
+        self.set_system_proxy(previous.enabled, &previous.server, &bypass)
+    }
+    fn check_tun_available(&self) -> Result<()> {
+        Ok(())
+    }
     fn prepare_tun(&self, descriptor: &TunDescriptor) -> Result<TunPreparation>;
+    fn resolve_package_by_uid(&self, _uid: u32) -> Option<String> {
+        None
+    }
     fn protect_outbound_socket(&self, _raw_fd: i32) -> Result<()> {
         Ok(())
     }
@@ -88,9 +279,23 @@ pub trait PlatformNetworkHooks: Send + Sync {
 
 /// Reserved Android `VpnService` callback contract for Phase 3 JNI / UniFFI integration.
 pub trait AndroidVpnBridge: Send + Sync {
-    fn establish_vpn_fd(&self, descriptor: &TunDescriptor) -> Result<i32>;
+    fn is_vpn_prepared(&self) -> bool;
+    fn establish_vpn_fd(&self, _descriptor: &TunDescriptor) -> Result<i32> {
+        anyhow::bail!("libbox establishes the VPN through its platform interface")
+    }
     fn protect_fd(&self, fd: i32) -> Result<()>;
     fn resolve_package_by_uid(&self, uid: u32) -> Option<String>;
+    fn is_ca_cert_installed(&self, _sha256_fingerprint: &str) -> bool {
+        false
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AndroidVpnNotReady {
+    #[error("Android VpnService bridge has not been registered yet")]
+    BridgeMissing,
+    #[error("Android VpnService has not been authorized")]
+    NotAuthorized,
 }
 
 pub struct AndroidPlatformHooks {
@@ -110,7 +315,9 @@ impl PlatformNetworkHooks for AndroidPlatformHooks {
 
     fn is_elevated(&self) -> bool {
         // Android uses user-consented VpnService instead of root elevation.
-        self.bridge.is_some()
+        self.bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.is_vpn_prepared())
     }
 
     fn get_system_proxy(&self) -> Result<SystemProxyState> {
@@ -122,12 +329,38 @@ impl PlatformNetworkHooks for AndroidPlatformHooks {
         Ok(())
     }
 
-    fn prepare_tun(&self, descriptor: &TunDescriptor) -> Result<TunPreparation> {
-        let Some(ref bridge) = self.bridge else {
-            anyhow::bail!("Android VpnService bridge has not been registered yet");
-        };
-        let fd = bridge.establish_vpn_fd(descriptor)?;
-        Ok(TunPreparation::ProvidedFd(fd))
+    fn check_tun_available(&self) -> Result<()> {
+        let bridge = self
+            .bridge
+            .as_ref()
+            .ok_or(AndroidVpnNotReady::BridgeMissing)?;
+        anyhow::ensure!(bridge.is_vpn_prepared(), AndroidVpnNotReady::NotAuthorized);
+        Ok(())
+    }
+
+    fn prepare_tun(&self, _descriptor: &TunDescriptor) -> Result<TunPreparation> {
+        self.check_tun_available()?;
+        Ok(TunPreparation::ManagedByPlatformInterface)
+    }
+
+    fn resolve_package_by_uid(&self, uid: u32) -> Option<String> {
+        self.bridge.as_ref()?.resolve_package_by_uid(uid)
+    }
+
+    fn check_ca_trust(&self, _cert_der: &[u8], sha256_fingerprint: &str) -> Result<CaTrustStatus> {
+        if !sha256_fingerprint.is_empty()
+            && self
+                .bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.is_ca_cert_installed(sha256_fingerprint))
+        {
+            return Ok(CaTrustStatus::Trusted);
+        }
+        Ok(CaTrustStatus::ManualRequired)
+    }
+
+    fn trust_store_location(&self) -> Option<&'static str> {
+        Some("Android Settings > Security > User credentials (manual CA installation)")
     }
 
     fn protect_outbound_socket(&self, raw_fd: i32) -> Result<()> {
@@ -136,6 +369,32 @@ impl PlatformNetworkHooks for AndroidPlatformHooks {
         }
         Ok(())
     }
+}
+
+#[cfg(any(windows, test))]
+fn wininet_proxy_bypass(bypass: &[String]) -> String {
+    let mut items = Vec::new();
+    for entry in bypass
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+    {
+        match entry {
+            "127.0.0.0/8" => items.push("127.*".to_owned()),
+            "10.0.0.0/8" => items.push("10.*".to_owned()),
+            "192.168.0.0/16" => items.push("192.168.*".to_owned()),
+            "172.16.0.0/12" => items.extend((16..=31).map(|part| format!("172.{part}.*"))),
+            item if !item.contains('/') => items.push(item.to_owned()),
+            _ => {}
+        }
+    }
+    if !items
+        .iter()
+        .any(|item| item.eq_ignore_ascii_case("<local>"))
+    {
+        items.push("<local>".to_owned());
+    }
+    items.join(";")
 }
 
 #[cfg(windows)]
@@ -198,45 +457,47 @@ impl PlatformNetworkHooks for WindowsPlatformHooks {
     }
 
     fn set_system_proxy(&self, enabled: bool, server: &str, bypass: &[String]) -> Result<()> {
+        self.restore_system_proxy(&SystemProxyState {
+            enabled,
+            server: server.to_owned(),
+            bypass: wininet_proxy_bypass(bypass),
+        })
+    }
+
+    fn restore_system_proxy(&self, previous: &SystemProxyState) -> Result<()> {
         use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
         use winreg::RegKey;
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let settings = hkcu.open_subkey_with_flags(
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
             KEY_SET_VALUE,
         )?;
 
-        let enable_val: u32 = if enabled { 1 } else { 0 };
-        settings.set_value("ProxyEnable", &enable_val)?;
-
-        if enabled {
-            settings.set_value("ProxyServer", &server)?;
-            let mut override_items: Vec<String> = bypass
-                .iter()
-                .filter(|item| !item.contains('/'))
-                .cloned()
-                .collect();
-            if !override_items
-                .iter()
-                .any(|x| x.eq_ignore_ascii_case("<local>"))
-            {
-                override_items.push("<local>".to_string());
-            }
-            let joined = override_items.join(";");
-            settings.set_value("ProxyOverride", &joined)?;
+        // Point WinInet at the endpoint before enabling it.
+        if !previous.enabled {
+            settings.set_value("ProxyEnable", &0u32)?;
         }
-
+        settings.set_value("ProxyServer", &previous.server)?;
+        settings.set_value("ProxyOverride", &previous.bypass)?;
+        if previous.enabled {
+            settings.set_value("ProxyEnable", &1u32)?;
+        }
         Self::notify_wininet_refresh();
         Ok(())
     }
 
-    fn prepare_tun(&self, _descriptor: &TunDescriptor) -> Result<TunPreparation> {
+    fn check_tun_available(&self) -> Result<()> {
         if !self.is_elevated() {
             anyhow::bail!(
                 "开启增强模式 (WinTun) 需要管理员权限，请以管理员身份运行客户端后再开启 TUN。"
             );
         }
+        Ok(())
+    }
+
+    fn prepare_tun(&self, _descriptor: &TunDescriptor) -> Result<TunPreparation> {
+        self.check_tun_available()?;
         Ok(TunPreparation::ManagedByCore)
     }
 
@@ -592,5 +853,29 @@ pub fn default_platform_hooks() -> Arc<dyn PlatformNetworkHooks> {
     #[cfg(not(windows))]
     {
         Arc::new(AndroidPlatformHooks::new(None))
+    }
+}
+
+#[cfg(test)]
+mod proxy_bypass_tests {
+    use super::*;
+
+    #[test]
+    fn expands_private_cidrs_for_wininet() {
+        let bypass: Vec<_> = [
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "192.168.0.0/16",
+            "172.16.0.0/12",
+            "*.corp.example",
+            "2001:db8::/32",
+        ]
+        .map(str::to_owned)
+        .into();
+        let output = wininet_proxy_bypass(&bypass);
+        let items: Vec<_> = output.split(';').collect();
+        assert_eq!(&items[..4], ["127.*", "10.*", "192.168.*", "172.16.*"]);
+        assert_eq!(items[18..], ["172.31.*", "*.corp.example", "<local>"]);
+        assert_eq!(wininet_proxy_bypass(&["<LOCAL>".into()]), "<LOCAL>");
     }
 }

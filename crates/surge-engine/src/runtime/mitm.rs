@@ -1,7 +1,6 @@
 use super::*;
 use crate::{compiler::MitmCompileBridge, platform::CaTrustStatus};
 use chrono::DateTime;
-use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Component;
 use surge_mitm::{
@@ -210,7 +209,7 @@ impl SurgeRuntime {
             state.mitm_enabled = enabled;
             state.mitm_override = Some(enabled);
         }
-        let running = self.supervisor.lock().await.running();
+        let running = self.engine_is_running().await;
         if running && previous != enabled {
             if let Err(error) = self.load_engine_locked().await {
                 {
@@ -300,6 +299,18 @@ impl SurgeRuntime {
             let pem = ca.cert_pem().context("Missing MITM CA certificate")?;
             write_atomic(&target, pem.as_bytes())?;
             Ok(path)
+        })
+        .await?
+    }
+
+    pub async fn mitm_ca_cert_pem(&self) -> Result<String> {
+        let ca = self.ca.clone();
+        let lock = self.ca_op_lock.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock.lock();
+            anyhow::ensure!(ca.is_present_on_disk()?, "MITM CA has not been generated");
+            ca.ensure_or_load()?;
+            ca.cert_pem().context("Missing MITM CA certificate")
         })
         .await?
     }
@@ -464,6 +475,10 @@ impl SurgeRuntime {
             }),
         })
         .await?;
+        handle.set_capture_enabled(
+            self.http_capture_enabled
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         let listen_port = handle.listen_addr().port();
         executor.block_control_port(listen_port);
         drop(reserved);
@@ -481,14 +496,6 @@ impl SurgeRuntime {
                 redact_secrets_for_preview: false,
             },
         }))
-    }
-
-    pub(super) fn write_engine_config(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-        let mut temporary = tempfile::NamedTempFile::new_in(&self.data_dir)?;
-        self.platform.restrict_private_key_file(temporary.path())?;
-        temporary.write_all(bytes)?;
-        temporary.persist(path)?;
-        Ok(())
     }
 }
 
@@ -772,16 +779,25 @@ mod tests {
             [Script]\nfixture = type=http-request, pattern=/bridge, script-path=bridge.js\n\
             [Rule]\nFINAL,DIRECT"
         );
-        let runtime = SurgeRuntime::new(dir.path().to_owned(), &profile).unwrap();
+        let (runtime, _) = super::super::tests::process_runtime(
+            dir.path(),
+            &profile,
+            Arc::new(super::super::tests::TestProxy::default()),
+        );
         runtime.state.write().controller_addr = controller_addr;
         drop(mixed);
         drop(controller);
         assert!(runtime.start_engine().await.unwrap().engine_running);
         let active = runtime.set_mitm_enabled(true).await.unwrap();
         assert!(active.mitm.active);
+        assert!(!active.http_capture_enabled);
         let first_listen = active.mitm.listen_port.unwrap();
+        let capture = runtime.set_http_capture_enabled(true).await;
+        assert!(capture.http_capture_enabled);
+        assert_eq!(capture.mitm.listen_port, Some(first_listen));
         let preview = runtime.current_profile_summary().compiled_singbox_json;
-        assert_eq!(preview.matches("<redacted>").count(), 4);
+        assert_eq!(preview.matches("<redacted>").count(), 5);
+        assert!(!preview.contains(&runtime.controller_secret));
         let generated = fs::read_to_string(dir.path().join("sing-box.generated.json")).unwrap();
         let json: serde_json::Value = serde_json::from_str(&generated).unwrap();
         let mitm_in = json["inbounds"]
@@ -856,9 +872,10 @@ mod tests {
             .contains("fixture-secret"));
         let cookie = request
             .http
+            .as_ref()
             .unwrap()
             .response_headers
-            .into_iter()
+            .iter()
             .find(|header| header.name == "set-cookie")
             .unwrap();
         assert_eq!(
@@ -881,6 +898,14 @@ mod tests {
         }
         assert!(notified);
 
+        let body = runtime.get_request_body(&request.id, "response").unwrap();
+        assert_eq!(body.text_preview.as_deref(), Some("live"));
+        assert_eq!(body.total_bytes, 4);
+        assert!(request.http.as_ref().unwrap().timing_ttfb_ms.is_some());
+        let capture = runtime.set_http_capture_enabled(false).await;
+        assert!(!capture.http_capture_enabled);
+        assert_eq!(capture.mitm.listen_port, Some(first_listen));
+
         // Check succeeds with a valid config, then the new kernel fails to bind its reinjection port.
         let (mut opts, trace) = {
             let state = runtime.state.read();
@@ -899,25 +924,28 @@ mod tests {
         assert_ne!(candidate_listen, first_listen);
         opts.mitm = Some(candidate.bridge.clone());
         let plan = compile_to_singbox(&trace.config, &opts);
-        let bytes = serde_json::to_vec_pretty(&plan.config_json).unwrap();
+        let config_json = serde_json::to_string_pretty(&plan.config_json).unwrap();
         runtime
-            .check_candidate(&local_bin, &bytes, trace.generation, trace.revision)
+            .driver
+            .check_config(&config_json, trace.generation, trace.revision)
             .await
             .unwrap();
         let conflict = TcpListener::bind((Ipv4Addr::LOCALHOST, reinject)).unwrap();
-        assert!(runtime
+        let reload_error = runtime
             .run_checked(
                 &plan,
-                &bytes,
+                &config_json,
                 None,
                 Some(EngineActivation {
                     trace,
-                    mitm: Some(candidate)
+                    mitm: Some(candidate),
                 }),
-                |path| runtime.engine_command(&local_bin, path),
             )
             .await
-            .is_err());
+            .unwrap_err()
+            .to_string();
+        assert!(reload_error.contains("bind"), "{reload_error}");
+        assert!(!reload_error.contains(&runtime.controller_secret));
         drop(conflict);
         let restored = runtime.status().await;
         assert!(restored.engine_running && restored.mitm.active);

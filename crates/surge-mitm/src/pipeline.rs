@@ -2,7 +2,7 @@ mod body;
 mod rewrite;
 
 use self::{
-    body::{full, read_prefix, script_body, track_body, BodyError, MeteredIo, ProxyBody},
+    body::{full, read_prefix, script_body, track_body, BodyError, Capture, MeteredIo, ProxyBody},
     rewrite::{
         apply_header_rewrites, apply_map_local, apply_url_rewrite, compile_header_rules,
         compile_rules, HeaderRule, UrlAction,
@@ -35,7 +35,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -234,6 +234,7 @@ pub(crate) struct ConnectionContext {
     pub dialer: Socks5UpstreamDialer,
     pub scripts: Arc<dyn ScriptExecutor>,
     pub events: Arc<dyn MitmEventSink>,
+    pub capture_enabled: Arc<AtomicBool>,
     pub stop: watch::Receiver<()>,
 }
 
@@ -246,6 +247,9 @@ struct Exchange {
     response_changes: HeaderChanges,
     upload: Arc<AtomicU64>,
     download: Arc<AtomicU64>,
+    request_capture: Option<Capture>,
+    response_capture: Option<Capture>,
+    upstream_sse: bool,
     sink: Arc<dyn MitmEventSink>,
 }
 
@@ -257,6 +261,8 @@ impl Exchange {
             Version::HTTP_2 => "HTTP/2",
             _ => "HTTP/1.1",
         };
+        let headers = request.headers();
+        let capture_enabled = connection.capture_enabled.load(Ordering::Relaxed);
         Self {
             event: MitmRequestEvent {
                 request_id: format!("mitm-{}", NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)),
@@ -273,16 +279,24 @@ impl Exchange {
                     mitm_decrypted: connection.encrypted,
                     protocol_version: protocol_version.to_string(),
                     method: request.method().to_string(),
+                    request_content_type: header_text(headers, header::CONTENT_TYPE),
+                    request_content_encoding: content_encoding(headers),
+                    request_body_size: body_size_hint(headers, request.body()),
                     ..HttpInspectionInfo::default()
                 },
                 raw_request_headers: Vec::new(),
                 raw_response_headers: Vec::new(),
+                captured_request_body: None,
+                captured_response_body: None,
             },
             started: Instant::now(),
             request_changes: HashMap::new(),
             response_changes: HashMap::new(),
             upload: Arc::new(AtomicU64::new(0)),
             download: Arc::new(AtomicU64::new(0)),
+            request_capture: (capture_enabled && !is_sse(headers)).then(Capture::default),
+            response_capture: capture_enabled.then(Capture::default),
+            upstream_sse: false,
             sink: Arc::clone(&connection.events),
         }
     }
@@ -318,11 +332,18 @@ impl Exchange {
         let status = response.status();
         self.event.http.status_code = Some(status.as_u16());
         self.event.http.status_text = status.canonical_reason().map(str::to_string);
-        self.event.http.content_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
+        let headers = response.headers();
+        self.event.http.content_type = header_text(headers, header::CONTENT_TYPE);
+        self.event.http.response_content_encoding = content_encoding(headers);
+        self.event.http.response_body_size =
+            if self.event.http.method == Method::HEAD.as_str() || status_disallows_body(status) {
+                Some(0)
+            } else {
+                body_size_hint(headers, response.body())
+            };
+        if self.upstream_sse || is_sse(headers) {
+            self.response_capture = None;
+        }
         (
             self.event.http.response_headers,
             self.event.raw_response_headers,
@@ -330,11 +351,60 @@ impl Exchange {
     }
 
     fn complete(mut self) {
+        let upload = self.upload.load(Ordering::Relaxed);
+        let download = self.download.load(Ordering::Relaxed);
+        let http = &mut self.event.http;
+        http.request_body_size = Some(http.request_body_size.unwrap_or(0).max(upload));
+        http.response_body_size = Some(http.response_body_size.unwrap_or(0).max(download));
+        if let Some(capture) = &self.request_capture {
+            self.event.captured_request_body = capture.lock().take(
+                http.request_body_size.unwrap_or_default(),
+                &http.request_content_type,
+                &http.request_content_encoding,
+            );
+            http.has_captured_request_body = self.event.captured_request_body.is_some();
+        }
+        if let Some(capture) = &self.response_capture {
+            self.event.captured_response_body = capture.lock().take(
+                http.response_body_size.unwrap_or_default(),
+                &http.content_type,
+                &http.response_content_encoding,
+            );
+            http.has_captured_response_body = self.event.captured_response_body.is_some();
+        }
+        self.publish();
+    }
+
+    fn publish(mut self) {
         self.event.upload_bytes = self.upload.load(Ordering::Relaxed);
         self.event.download_bytes = self.download.load(Ordering::Relaxed);
         self.event.duration_ms = elapsed_ms(self.started);
         self.sink.on_request_event(self.event);
     }
+}
+
+fn header_text(headers: &HeaderMap, name: HeaderName) -> Option<String> {
+    headers.get(name)?.to_str().ok().map(str::to_owned)
+}
+
+fn content_encoding(headers: &HeaderMap) -> Option<String> {
+    let values: Vec<_> = headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    (!values.is_empty()).then(|| values.join(", "))
+}
+
+fn body_size_hint(headers: &HeaderMap, body: &impl Body) -> Option<u64> {
+    body.size_hint().exact().or_else(|| {
+        headers
+            .get(header::CONTENT_LENGTH)?
+            .to_str()
+            .ok()?
+            .parse()
+            .ok()
+    })
 }
 
 fn summarize(
@@ -432,12 +502,14 @@ pub(crate) async fn serve_request(
                 _ = stop.changed() => {},
                 _ = tunnel => {},
             }
-            exchange.complete();
+            // Upgrade traffic contributes to connection counters, separate from HTTP body sizes.
+            exchange.publish();
         });
         return response;
     }
     let bytes = Arc::clone(&exchange.download);
-    response.map(|body| track_body(body, bytes, Some(Box::new(|| exchange.complete()))))
+    let capture = exchange.response_capture.clone();
+    response.map(|body| track_body(body, bytes, capture, Some(Box::new(|| exchange.complete()))))
 }
 
 type PipelineResult = Result<(Response<ProxyBody>, Option<(OnUpgrade, OnUpgrade)>), StatusCode>;
@@ -469,8 +541,15 @@ async fn process_request(
     let body = body
         .map_err(|err| Box::new(err) as BodyError)
         .boxed_unsync();
-    let mut request =
-        Request::from_parts(parts, track_body(body, Arc::clone(&exchange.upload), None));
+    let mut request = Request::from_parts(
+        parts,
+        track_body(
+            body,
+            Arc::clone(&exchange.upload),
+            exchange.request_capture.clone(),
+            None,
+        ),
+    );
     if run_pipeline {
         if let Some(mapped) = apply_map_local(plan, &url, exchange) {
             return Ok((mapped, None));
@@ -544,6 +623,7 @@ async fn process_request(
     };
     let mut response =
         dial_and_forward(request, &url, origin_changed, context, plan, exchange).await?;
+    exchange.event.http.timing_ttfb_ms = Some(elapsed_ms(exchange.started));
     let upgraded = if websocket
         && response.status() == StatusCode::SWITCHING_PROTOCOLS
         && is_websocket(response.headers())
@@ -553,6 +633,7 @@ async fn process_request(
         None
     };
     let sse = is_sse(response.headers());
+    exchange.upstream_sse = sse;
     let (parts, body) = response.into_parts();
     let body = body
         .map_err(|err| Box::new(err) as BodyError)
@@ -639,6 +720,23 @@ fn rewrite_url(base: &Url, value: &str) -> Option<(Url, Uri, HeaderValue)> {
     url.set_fragment(None);
     let (uri, authority) = url_route(&url)?;
     Some((url, uri, authority))
+}
+
+fn script_rewrite_permitted(script: &ScriptEntry, from: &Url, to: &Url) -> bool {
+    let remote =
+        Url::parse(&script.script_path).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
+    if !remote || from.origin() == to.origin() {
+        return true;
+    }
+    match to.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            host.contains('.') && !host.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => crate::script::is_public_http_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => crate::script::is_public_http_ip(ip.into()),
+        None => false,
+    }
 }
 
 fn url_route(url: &Url) -> Option<(Uri, HeaderValue)> {
@@ -872,6 +970,9 @@ fn script_timeout(script: &ScriptEntry) -> Duration {
 }
 
 fn script_failure(error: &anyhow::Error) -> (Outcome, &'static str, Option<String>) {
+    if error.is::<crate::script::QuickJsDisabled>() {
+        return (Outcome::Error, "QuickJS feature is disabled", None);
+    }
     let failure = error.downcast_ref::<crate::script::ScriptRunFailure>();
     let id = failure.map(|failure| failure.log_id.clone());
     if failure.is_some_and(|failure| failure.timed_out) {
@@ -1039,14 +1140,16 @@ async fn run_request_scripts(
             }
         };
         let route = if let Some(updated) = updated_url {
-            let Some(route) = rewrite_url(&url, &updated) else {
+            let Some(route) = rewrite_url(&url, &updated)
+                .filter(|(target, ..)| script_rewrite_permitted(script, &url, target))
+            else {
                 script_step(
                     exchange,
                     script,
                     "request",
                     started,
                     Outcome::Error,
-                    "Invalid script URL",
+                    "Invalid or blocked script URL",
                     script_log_id,
                 );
                 continue;
@@ -1254,4 +1357,43 @@ async fn run_response_scripts(
         normalize_response_framing(&mut response, false, head_length);
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod script_rewrite_tests {
+    use super::*;
+
+    #[test]
+    fn remote_scripts_block_cross_origin_private_literals_and_keep_local_script_compatibility() {
+        let source = Url::parse("https://example.test/").unwrap();
+        let remote = ScriptEntry {
+            script_path: "https://script.test/request.js".into(),
+            ..Default::default()
+        };
+        for url in [
+            "http://LOCALHOST./",
+            "http://child.localhost/",
+            "http://127.1/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://169.254.0.2/",
+            "http://[::]/",
+            "https://192.168.1.10/",
+        ] {
+            let destination = Url::parse(url).unwrap();
+            assert!(
+                !script_rewrite_permitted(&remote, &source, &destination),
+                "{url}"
+            );
+            assert!(script_rewrite_permitted(
+                &ScriptEntry::default(),
+                &source,
+                &destination
+            ));
+        }
+        assert!(script_rewrite_permitted(
+            &remote,
+            &source,
+            &Url::parse("https://8.8.8.8/").unwrap()
+        ));
+    }
 }

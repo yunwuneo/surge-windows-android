@@ -1,13 +1,17 @@
-import type { Tone } from "../components/ui/Tag";
+export type PolicyTone = "red" | "green" | "accent";
 
-/**
- * Policy colouring used consistently across the app: colour only carries a semantic state.
- * REJECT is red; DIRECT and every proxy policy stay quiet and neutral.
- */
-export function policyTone(policy: string): Tone {
-  return policy.toUpperCase() === "REJECT" ? "red" : "gray";
+export function policyTone(policy: string): PolicyTone {
+  if (isRejectPolicy(policy)) return "red";
+  return isDirectPolicy(policy) ? "green" : "accent";
 }
 
-export function isReject(policy: string): boolean {
-  return policy.toUpperCase() === "REJECT";
+export function isRejectPolicy(policy: string): boolean {
+  const name = policy.toUpperCase();
+  return name === "REJECT" || name.startsWith("REJECT-");
 }
+
+export function isDirectPolicy(policy: string): boolean {
+  return policy.toUpperCase() === "DIRECT";
+}
+
+export { isRejectPolicy as isReject };

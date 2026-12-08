@@ -11,4 +11,5 @@ export { StatusDot } from "./StatusDot";
 export { SyncStatusToast } from "./SyncStatusToast";
 export { Switch } from "./Switch";
 export { Tag } from "./Tag";
+export { ToastProvider, useToast, type ToastOptions, type ToastTone } from "./ToastProvider";
 export { Field, SearchField, Select, TextArea, TextField } from "./TextField";

@@ -5,10 +5,10 @@ import { cn } from "./cn";
 type BannerTone = "red" | "orange" | "green" | "gray";
 
 const TONES: Record<BannerTone, string> = {
-  red: "bg-red/10 text-red",
-  orange: "bg-orange/10 text-orange",
-  green: "bg-green/10 text-green",
-  gray: "bg-control text-secondary",
+  red: "border-red/20 bg-red/10 text-red-fg",
+  orange: "border-orange/20 bg-orange/10 text-orange-fg",
+  green: "border-green/20 bg-green/10 text-green-fg",
+  gray: "border-outline bg-control text-secondary",
 };
 
 interface BannerProps {
@@ -19,12 +19,11 @@ interface BannerProps {
   children: ReactNode;
 }
 
-/** Quiet inline bar: tinted text on a 10% tinted background. */
 export function Banner({ tone = "red", icon, onDismiss, className, children }: BannerProps) {
   return (
     <div
       className={cn(
-        "flex items-start gap-2 rounded-lg px-3 py-2 text-xs",
+        "flex items-start gap-2 rounded-lg border px-3 py-2 text-xs",
         TONES[tone],
         className
       )}
@@ -36,7 +35,7 @@ export function Banner({ tone = "red", icon, onDismiss, className, children }: B
           type="button"
           onClick={onDismiss}
           aria-label="关闭"
-          className="mt-px shrink-0 rounded-sm opacity-70 transition-colors duration-120 hover:opacity-100"
+          className="-my-1 -mr-1 flex size-6 shrink-0 items-center justify-center rounded-md opacity-85 transition-colors duration-120 hover:bg-current/10 hover:opacity-100"
         >
           <X className="size-3.5" />
         </button>

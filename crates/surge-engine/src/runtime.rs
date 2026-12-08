@@ -1,50 +1,67 @@
 use crate::compiler::{
-    compile_to_singbox, is_reject_policy, parse_listen_port, CompileOptions, CompiledSingBoxPlan,
-    OutboundMode,
+    compile_to_singbox, is_reject_policy, parse_listen_port, CompileOptions, CompileTarget,
+    CompiledSingBoxPlan, OutboundMode,
+};
+use crate::driver::{
+    clash_authorization, local_clash_client, KernelDriver, KernelStartRequest, ProcessKernelDriver,
 };
 use crate::installer::{
-    download_official_singbox, ensure_geoip_cn_srs, geoip_cn_srs_path, locate_singbox_binary,
-    probe_kernel_status, KernelStatus,
+    download_official_singbox, ensure_geoip_cn_srs, geoip_cn_srs_path, KernelStatus,
 };
 use crate::platform::{
-    default_platform_hooks, PlatformNetworkHooks, SystemProxyState, TunDescriptor, TunPreparation,
+    default_platform_hooks, PlatformNetworkHooks, SystemProxyGuard, SystemProxyState,
+    TunDescriptor, TunPreparation,
 };
 use crate::remote_cache::{
     self, CacheError, ExternalResourceRefreshResult, ExternalResourceRefreshTrigger,
     ExternalResourceSyncStatus, ExternalResourcesSnapshot, RefreshFilter, ResolvedResources,
     Resources, StagedResource,
 };
-use crate::telemetry::{ClashConnectionsFrame, TelemetrySnapshot, TelemetryStore};
+use crate::telemetry::{
+    CapturedBodyPayload, ClashConnectionsFrame, TelemetrySnapshot, TelemetryStore,
+};
 use crate::write_atomic;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use futures_util::StreamExt;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Weak,
+};
+use std::time::{Duration, Instant};
 use surge_conf::{
-    evaluate_rules_with_rulesets, parse_surge_conf_raw, redact_mitm_ca_values,
-    restore_mitm_ca_values, CachedRuleSet, RuleEvalInput, RuleKind, RuleTraceResult, SurgeConfig,
+    evaluate_rules_with_rulesets, is_valid_android_package_name, parse_surge_conf_raw,
+    redact_mitm_ca_values, restore_mitm_ca_values, CachedRuleSet, RuleEvalInput, RuleKind,
+    RuleTraceResult, SurgeConfig,
 };
 use surge_mitm::{CaManager, PersistentStore, ScriptLogStore};
-use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, watch, Mutex};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+#[cfg(test)]
+mod android_tests;
 mod mitm;
+mod profiles;
 
 use mitm::{ActiveMitm, EngineTraceContext};
 pub use mitm::{CaExportPayload, MitmCaInfo, MitmRuntimeStatus};
+pub use profiles::AppliedModuleRecord;
+use profiles::{ModuleManifest, RuntimePrefs};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeStatus {
     pub engine_running: bool,
     pub demo_mode: bool,
+    #[serde(default)]
+    pub http_capture_enabled: bool,
     pub outbound_mode: OutboundMode,
     pub system_proxy: SystemProxyState,
     pub tun_enabled: bool,
@@ -110,6 +127,8 @@ struct StateData {
     raw_conf: String,
     base_conf: SurgeConfig,
     parsed_conf: SurgeConfig,
+    applied_modules: Vec<AppliedModuleRecord>,
+    module_warnings: Vec<String>,
     remote_ruleset_paths: BTreeMap<String, PathBuf>,
     cached_rulesets: Arc<BTreeMap<String, CachedRuleSet>>,
     outbound_mode: OutboundMode,
@@ -151,8 +170,9 @@ impl StateData {
     }
 }
 
-struct ProcessSupervisor {
-    child: Option<Child>,
+#[derive(Default)]
+struct EngineSupervisor {
+    engine_active: bool,
     active_outbound_tags: Vec<String>,
     ws_tasks: Vec<JoinHandle<()>>,
     demo_task: Option<JoinHandle<()>>,
@@ -162,7 +182,7 @@ struct ProcessSupervisor {
     mitm: Option<ActiveMitm>,
     controller_addr: Option<String>,
     trace: Option<Arc<EngineTraceContext>>,
-    config_bytes: Option<Vec<u8>>,
+    config_json: Option<String>,
 }
 
 struct EngineActivation {
@@ -170,34 +190,25 @@ struct EngineActivation {
     mitm: Option<ActiveMitm>,
 }
 
-impl ProcessSupervisor {
-    fn running(&mut self) -> bool {
-        self.child
-            .as_mut()
-            .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
-    }
-
-    async fn stop_child(&mut self) -> Result<()> {
-        if let Some(child) = self.child.as_mut() {
-            if child.try_wait()?.is_none() {
-                child.kill().await?;
-            }
-            self.child.take();
-        }
-        for handle in &self.ws_tasks {
-            handle.abort();
-        }
-        for handle in self.ws_tasks.drain(..) {
-            let _ = handle.await;
-        }
+impl EngineSupervisor {
+    fn clear_engine(&mut self) -> Vec<JoinHandle<()>> {
+        self.engine_active = false;
         self.active_outbound_tags.clear();
         self.tun_fd = None;
         self.mixed_port = None;
         self.controller_addr = None;
         self.trace = None;
-        self.config_bytes = None;
-        Ok(())
+        self.config_json = None;
+        std::mem::take(&mut self.ws_tasks)
     }
+}
+
+#[derive(Clone, Default)]
+pub struct SurgeRuntimeOptions {
+    /// Overrides the default loopback controller address. Port zero selects a free port.
+    pub controller_addr: Option<String>,
+    /// An omitted secret is generated for libbox and empty for the desktop process driver.
+    pub controller_secret: Option<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -208,16 +219,41 @@ struct SchedulerSignal {
     shutdown: bool,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DelayTestKey {
+    group: String,
+    engine_epoch: u64,
+    generation: u64,
+    revision: u64,
+}
+
+struct DelayTestReservation<'a> {
+    key: DelayTestKey,
+    active: &'a parking_lot::Mutex<HashSet<DelayTestKey>>,
+}
+
+impl Drop for DelayTestReservation<'_> {
+    fn drop(&mut self) {
+        self.active.lock().remove(&self.key);
+    }
+}
+
 pub struct SurgeRuntime {
     data_dir: PathBuf,
     profiles_dir: PathBuf,
+    persist_runtime_prefs: bool,
     platform: Arc<dyn PlatformNetworkHooks>,
+    driver: Arc<dyn KernelDriver>,
+    controller_secret: String,
     state: Arc<RwLock<StateData>>,
     // When nested, acquire sync_lock, engine_op_lock, supervisor, then state.
     sync_lock: Arc<Mutex<()>>,
     engine_op_lock: Mutex<()>,
-    supervisor: Mutex<ProcessSupervisor>,
+    supervisor: Mutex<EngineSupervisor>,
     telemetry: Arc<TelemetryStore>,
+    http_capture_enabled: AtomicBool,
+    engine_epoch: watch::Sender<u64>,
+    delay_tests: parking_lot::Mutex<HashSet<DelayTestKey>>,
     scheduler: watch::Sender<SchedulerSignal>,
     events: broadcast::Sender<RuntimeEvent>,
     ca: Arc<CaManager>,
@@ -228,18 +264,101 @@ pub struct SurgeRuntime {
 
 impl SurgeRuntime {
     pub fn new(data_dir: PathBuf, default_conf_text: &str) -> Result<Arc<Self>> {
+        Self::with_options(data_dir, default_conf_text, SurgeRuntimeOptions::default())
+    }
+
+    pub fn with_options(
+        data_dir: PathBuf,
+        default_conf_text: &str,
+        options: SurgeRuntimeOptions,
+    ) -> Result<Arc<Self>> {
+        let data_dir = std::path::absolute(data_dir)?;
+        let platform = default_platform_hooks();
+        let driver = Arc::new(ProcessKernelDriver::new(data_dir.clone(), platform.clone()));
+        Self::with_platform_and_driver(data_dir, default_conf_text, options, platform, driver)
+    }
+
+    pub fn with_platform_and_driver(
+        data_dir: PathBuf,
+        default_conf_text: &str,
+        options: SurgeRuntimeOptions,
+        platform: Arc<dyn PlatformNetworkHooks>,
+        driver: Arc<dyn KernelDriver>,
+    ) -> Result<Arc<Self>> {
+        let persist_runtime_prefs = matches!(driver.compile_target(), CompileTarget::Desktop);
+        Self::initialize(
+            data_dir,
+            default_conf_text,
+            options,
+            platform,
+            driver,
+            false,
+            None,
+            persist_runtime_prefs,
+        )
+    }
+
+    /// Sets the initial mode before the host attaches bridges or starts background tasks.
+    pub fn with_initial_settings(
+        data_dir: PathBuf,
+        default_conf_text: &str,
+        options: SurgeRuntimeOptions,
+        platform: Arc<dyn PlatformNetworkHooks>,
+        driver: Arc<dyn KernelDriver>,
+        tun_enabled: bool,
+        mitm_enabled: Option<bool>,
+    ) -> Result<Arc<Self>> {
+        Self::initialize(
+            data_dir,
+            default_conf_text,
+            options,
+            platform,
+            driver,
+            tun_enabled,
+            mitm_enabled,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn initialize(
+        data_dir: PathBuf,
+        default_conf_text: &str,
+        options: SurgeRuntimeOptions,
+        platform: Arc<dyn PlatformNetworkHooks>,
+        driver: Arc<dyn KernelDriver>,
+        tun_enabled: bool,
+        mitm_enabled: Option<bool>,
+        persist_runtime_prefs: bool,
+    ) -> Result<Arc<Self>> {
+        driver.compile_target().validate()?;
+        let controller_addr = controller_address(options.controller_addr)?;
+        let controller_secret = match options.controller_secret {
+            Some(secret) => secret,
+            None => random_controller_secret()?,
+        };
+        clash_authorization(&controller_secret)?;
         let data_dir = std::path::absolute(data_dir)?;
         let profiles_dir = data_dir.join("profiles");
-        fs::create_dir_all(&profiles_dir)?;
-
-        let default_profile_path = profiles_dir.join("default.conf");
-        if !default_profile_path.exists() {
-            fs::write(&default_profile_path, default_conf_text)?;
-        }
-
-        let raw_conf = fs::read_to_string(&default_profile_path)
-            .unwrap_or_else(|_| default_conf_text.to_string());
-        let base_conf = parse_surge_conf_raw(&raw_conf);
+        profiles::ensure_directory(&profiles_dir)?;
+        let prefs = if persist_runtime_prefs {
+            RuntimePrefs::load(&data_dir)
+        } else {
+            RuntimePrefs::default()
+        };
+        let (active_profile_name, raw_conf) = profiles::initial_profile(
+            &profiles_dir,
+            &prefs.active_profile_name,
+            default_conf_text,
+            persist_runtime_prefs,
+        )?;
+        let manifest = ModuleManifest::load(&data_dir).unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not read the module manifest");
+            ModuleManifest::default()
+        });
+        let modules = manifest.for_profile(&active_profile_name);
+        let (base_conf, module_warnings) =
+            modules.compose(parse_surge_conf_raw(&raw_conf), &data_dir);
         let resources = remote_cache::load_resources(&base_conf, &data_dir);
         let ResolvedResources {
             config: parsed_conf,
@@ -252,7 +371,6 @@ impl SurgeRuntime {
 
         let preferred_policies = load_selected_policies(&data_dir);
         let selected_policies = selections_for_config(&parsed_conf, &preferred_policies);
-        let platform = default_platform_hooks();
         let file_protection = platform.clone();
         let ca = Arc::new(
             CaManager::new(&data_dir).with_private_file_protection(move |path| {
@@ -265,7 +383,9 @@ impl SurgeRuntime {
             platform.as_ref(),
         );
         let mitm_override = mitm::load_mitm_override(&data_dir);
-        let mitm_enabled = mitm_override.unwrap_or(base_conf.mitm.enable);
+        let mitm_enabled = mitm_override
+            .or(mitm_enabled)
+            .unwrap_or(base_conf.mitm.enable);
         let store_protection = platform.clone();
         let persistent_store = Arc::new(PersistentStore::open_with_file_restriction(
             &data_dir,
@@ -276,26 +396,38 @@ impl SurgeRuntime {
             },
         )?);
 
+        let mut last_error = persistent_store.recovery_warning().map(str::to_owned);
+        if driver.is_stopped_at_initialization() {
+            if let Err(error) = SystemProxyGuard::restore(&data_dir, platform.as_ref()) {
+                append_runtime_error(&mut last_error, format!("恢复系统代理失败: {error:#}"));
+            }
+        }
+
         Ok(Arc::new(Self {
             data_dir,
             profiles_dir,
+            persist_runtime_prefs,
             platform,
+            driver,
+            controller_secret,
             state: Arc::new(RwLock::new(StateData {
-                active_profile_name: "default.conf".to_string(),
+                active_profile_name,
                 raw_conf,
                 base_conf,
                 parsed_conf,
+                applied_modules: modules.records(),
+                module_warnings,
                 remote_ruleset_paths,
                 cached_rulesets: Arc::new(cached_rulesets),
-                outbound_mode: OutboundMode::Rule,
-                tun_enabled: false,
+                outbound_mode: prefs.outbound_mode,
+                tun_enabled,
                 demo_mode: false,
                 preferred_policies,
                 selected_policies,
                 mixed_port,
                 socks_port,
-                controller_addr: "127.0.0.1:19090".to_string(),
-                last_error: None,
+                controller_addr,
+                last_error,
                 config_generation: 0,
                 profile_revision: 1,
                 external_resources_revision: 0,
@@ -309,20 +441,11 @@ impl SurgeRuntime {
             })),
             sync_lock: Arc::new(Mutex::new(())),
             engine_op_lock: Mutex::new(()),
-            supervisor: Mutex::new(ProcessSupervisor {
-                child: None,
-                active_outbound_tags: Vec::new(),
-                ws_tasks: Vec::new(),
-                demo_task: None,
-                tun_fd: None,
-                mixed_port: None,
-                outbound_mode: OutboundMode::Rule,
-                mitm: None,
-                controller_addr: None,
-                trace: None,
-                config_bytes: None,
-            }),
+            supervisor: Mutex::new(EngineSupervisor::default()),
             telemetry: TelemetryStore::new(),
+            http_capture_enabled: AtomicBool::new(false),
+            engine_epoch: watch::Sender::new(0),
+            delay_tests: parking_lot::Mutex::new(HashSet::new()),
             scheduler: watch::Sender::new(SchedulerSignal::default()),
             events: broadcast::channel(32).0,
             ca,
@@ -336,8 +459,57 @@ impl SurgeRuntime {
         &self.data_dir
     }
 
+    pub async fn set_http_capture_enabled(&self, enabled: bool) -> RuntimeStatus {
+        {
+            let _op = self.engine_op_lock.lock().await;
+            self.http_capture_enabled.store(enabled, Ordering::Relaxed);
+            if let Some(active) = &self.supervisor.lock().await.mitm {
+                active.handle.set_capture_enabled(enabled);
+            }
+        }
+        self.status().await
+    }
+
+    pub fn get_request_body(&self, request_id: &str, phase: &str) -> Option<CapturedBodyPayload> {
+        self.telemetry.get_request_body(request_id, phase)
+    }
+
     pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
         self.telemetry.snapshot()
+    }
+
+    pub fn request_http_inspection(
+        &self,
+        request_id: &str,
+    ) -> Option<surge_mitm::HttpInspectionInfo> {
+        self.telemetry.request_http_inspection(request_id)
+    }
+
+    pub fn policy_groups(&self) -> Vec<(surge_conf::ProxyGroup, Option<String>)> {
+        let state = self.state.read();
+        state
+            .parsed_conf
+            .proxy_groups
+            .iter()
+            .map(|group| {
+                (
+                    group.clone(),
+                    state.selected_policies.get(&group.name).cloned(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn proxy_nodes(&self) -> Vec<surge_conf::ProxyNode> {
+        self.state.read().parsed_conf.proxies.clone()
+    }
+
+    /// Scrubs free-text diagnostics that can contain a fragment of a foreign kernel's config.
+    pub fn redact_controller_secret(&self, message: String) -> String {
+        if self.controller_secret.is_empty() {
+            return message;
+        }
+        message.replace(&self.controller_secret, "<redacted>")
     }
 
     pub fn clear_requests(&self) {
@@ -520,12 +692,7 @@ impl SurgeRuntime {
             staged = futures_util::stream::iter(resources)
                 .map(|resource| remote_cache::fetch(&data_dir, resource, force, async {
                     let runtime = owner.upgrade()?;
-                    let mut supervisor = runtime.supervisor.lock().await;
-                    if supervisor.outbound_mode != OutboundMode::Direct && supervisor.running() {
-                        supervisor.mixed_port
-                    } else {
-                        None
-                    }
+                    runtime.mixed_port_for_remote_fetch().await
                 }))
                 .buffer_unordered(8)
                 .collect() => staged,
@@ -577,10 +744,8 @@ impl SurgeRuntime {
         let mut candidate = None;
         let mut replacement = None;
         if staged.iter().any(StagedResource::needs_resolution) {
-            let (running, tun_fd) = {
-                let mut sup = self.supervisor.lock().await;
-                (sup.running(), sup.tun_fd)
-            };
+            let running = self.engine_is_running().await;
+            let tun_fd = self.supervisor.lock().await.tun_fd;
             let (resolved, opts, activation, enabled) = {
                 let state = self.state.read();
                 let mut resources = state.in_memory_resource_meta.clone();
@@ -609,8 +774,6 @@ impl SurgeRuntime {
             });
             if running && requires_restart {
                 let check = async {
-                    let bin =
-                        locate_singbox_binary(&self.data_dir).context("sing-box unavailable")?;
                     let mut opts = opts;
                     let mitm = self
                         .prepare_mitm(
@@ -622,14 +785,10 @@ impl SurgeRuntime {
                         .await?;
                     opts.mitm = mitm.as_ref().map(|active| active.bridge.clone());
                     let plan = compile_to_singbox(&resolved.config, &opts);
-                    let bytes = serde_json::to_vec_pretty(&plan.config_json)?;
+                    let config_json = serde_json::to_string_pretty(&plan.config_json)?;
                     if let Err(error) = self
-                        .check_candidate(
-                            &bin,
-                            &bytes,
-                            initial.config_generation,
-                            activation.revision,
-                        )
+                        .driver
+                        .check_config(&config_json, initial.config_generation, activation.revision)
                         .await
                     {
                         if let Some(mitm) = mitm {
@@ -638,9 +797,8 @@ impl SurgeRuntime {
                         return Err(error);
                     }
                     Ok::<_, anyhow::Error>((
-                        bin,
                         plan,
-                        bytes,
+                        config_json,
                         tun_fd,
                         EngineActivation {
                             trace: activation,
@@ -656,7 +814,9 @@ impl SurgeRuntime {
                     }
                     result = check => match result {
                         Ok(validated) => replacement = Some(validated),
-                        Err(_) => {
+                        Err(error) => {
+                            self.state.write().last_error =
+                                Some(self.redact_controller_secret(format!("{error:#}")));
                             reload_error = Some(CacheError::CheckFailed.message().to_string());
                             for update in staged.iter_mut().filter(|update| update.content_changed) {
                                 update.reject(CacheError::CheckFailed);
@@ -695,12 +855,10 @@ impl SurgeRuntime {
             reload_error = Some(CacheError::CacheWrite.message().to_string());
         }
         let mut reloaded_controller = None;
-        if let Some((bin, plan, bytes, tun_fd, activation)) = replacement {
-            if self.supervisor.lock().await.running() {
+        if let Some((plan, config_json, tun_fd, activation)) = replacement {
+            if self.engine_is_running().await {
                 match self
-                    .run_checked(&plan, &bytes, tun_fd, Some(activation), |path| {
-                        self.engine_command(&bin, path)
-                    })
+                    .run_checked(&plan, &config_json, tun_fd, Some(activation))
                     .await
                 {
                     Ok(()) => reloaded_controller = Some(plan.controller_addr),
@@ -803,6 +961,8 @@ impl SurgeRuntime {
     }
 
     fn emit_profile_revision(&self, reason: &str) {
+        self.cancel_delay_tests();
+        self.telemetry.clear_node_delays();
         let state = self.state.read();
         let _ = self.events.send(RuntimeEvent::ProfileRevisionChanged {
             profile_revision: state.profile_revision,
@@ -822,46 +982,31 @@ impl SurgeRuntime {
     }
 
     pub async fn status(&self) -> RuntimeStatus {
-        let kernel = probe_kernel_status(&self.data_dir).await;
-        let mut sup = self.supervisor.lock().await;
-        if let Some(ref mut child) = sup.child {
-            if let Ok(Some(exit_status)) = child.try_wait() {
-                sup.child = None;
-                sup.active_outbound_tags.clear();
-                sup.mixed_port = None;
-                sup.tun_fd = None;
-                sup.trace = None;
-                sup.controller_addr = None;
-                sup.config_bytes = None;
-                let was_mitm = sup.mitm.take().is_some();
-                for t in sup.ws_tasks.drain(..) {
-                    t.abort();
-                }
-                self.state.write().last_error =
-                    Some(format!("sing-box 进程已退出 (状态码: {exit_status})"));
-                self.telemetry.reset_on_stop();
-                if was_mitm {
-                    self.state.write().mitm_preview = None;
-                    self.emit_mitm_status();
-                }
-                if self
-                    .platform
-                    .get_system_proxy()
-                    .is_ok_and(|proxy| proxy.enabled)
-                {
-                    let _ = self.platform.set_system_proxy(false, "", &[]);
-                }
-            }
+        let kernel = self.driver.probe_status().await;
+        let _op = self.engine_op_lock.lock().await;
+        let driver_state = self.driver.running_state().await;
+        let active = self.supervisor.lock().await.engine_active;
+        if active && !driver_state.running {
+            let reason = driver_state
+                .last_exit_error
+                .unwrap_or_else(|| "sing-box 内核已退出".into());
+            self.clean_up_stopped_engine(true, Some(reason)).await;
+        } else if !driver_state.running {
+            self.restore_system_proxy();
         }
-        let running = sup.child.is_some();
+        let running = active && driver_state.running;
         let sys_proxy = self.platform.get_system_proxy().unwrap_or_default();
-        let is_elevated = self.platform.is_elevated();
+        let platform = self.platform.clone();
+        let is_elevated = tokio::task::spawn_blocking(move || platform.is_elevated())
+            .await
+            .unwrap_or(false);
         let platform_name = self.platform.platform_name().to_string();
 
         let guard = self.state.read();
         RuntimeStatus {
             engine_running: running,
             demo_mode: guard.demo_mode,
+            http_capture_enabled: self.http_capture_enabled.load(Ordering::Relaxed),
             outbound_mode: guard.outbound_mode,
             system_proxy: sys_proxy,
             tun_enabled: guard.tun_enabled,
@@ -879,35 +1024,36 @@ impl SurgeRuntime {
         }
     }
 
+    pub async fn clear_last_error(&self) -> RuntimeStatus {
+        self.state.write().last_error = None;
+        self.status().await
+    }
+
+    pub fn record_last_error(&self, reason: String) {
+        let reason = self.redact_controller_secret(reason);
+        append_runtime_error(&mut self.state.write().last_error, reason);
+    }
+
     pub fn list_profiles(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        if let Ok(entries) = fs::read_dir(&self.profiles_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("conf") {
-                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        names.push(name.to_string());
-                    }
-                }
-            }
-        }
-        names.sort();
-        names
+        profiles::list_profiles(&self.profiles_dir)
     }
 
     pub fn current_profile_summary(&self) -> ProfileSummary {
         let guard = self.state.read();
         let mut opts = self.build_compile_opts(&guard, None);
+        opts.redact_controller_secret_for_preview = !self.controller_secret.is_empty();
         opts.mitm = guard.mitm_preview.clone();
         let plan = compile_to_singbox(&guard.parsed_conf, &opts);
         let pretty_json = serde_json::to_string_pretty(&plan.config_json).unwrap_or_default();
 
+        let mut compiler_warnings = guard.module_warnings.clone();
+        compiler_warnings.extend(plan.warnings);
         ProfileSummary {
             name: guard.active_profile_name.clone(),
             raw_content: redact_mitm_ca_values(&guard.raw_conf),
             parsed: guard.parsed_conf.clone(),
             compiled_singbox_json: pretty_json,
-            compiler_warnings: plan.warnings,
+            compiler_warnings,
             profile_revision: guard.profile_revision,
         }
     }
@@ -917,34 +1063,31 @@ impl SurgeRuntime {
         profile_name: &str,
         raw_content: &str,
     ) -> Result<ProfileSummary> {
-        validate_profile_name(profile_name)?;
-        let name = if profile_name.ends_with(".conf") {
-            profile_name.to_string()
-        } else {
-            format!("{profile_name}.conf")
-        };
         let _op = self.engine_op_lock.lock().await;
+        self.save_and_apply_profile_locked(profile_name, raw_content)
+            .await
+    }
+
+    async fn save_and_apply_profile_locked(
+        &self,
+        profile_name: &str,
+        raw_content: &str,
+    ) -> Result<ProfileSummary> {
         let raw_content = restore_mitm_ca_values(raw_content, &self.state.read().raw_conf)
             .context("无法恢复配置中的 MITM CA 占位符，请重新加载配置后保存")?;
-        let base = parse_surge_conf_raw(&raw_content);
-        write_atomic(&self.profiles_dir.join(&name), raw_content.as_bytes())?;
-        self.apply_base_change(base, Some((name, raw_content)), "profile-saved")
-            .await
+        self.save_profile_locked(profile_name, raw_content).await
     }
 
     pub async fn switch_profile(self: &Arc<Self>, profile_name: &str) -> Result<ProfileSummary> {
         validate_profile_name(profile_name)?;
+        anyhow::ensure!(has_conf_suffix(profile_name), "配置文件必须以 .conf 结尾");
         let _op = self.engine_op_lock.lock().await;
-        let path = self.profiles_dir.join(profile_name);
+        let name = profiles::profile_name_on_disk(&self.profiles_dir, profile_name)?;
+        let path = self.profiles_dir.join(&name);
+        anyhow::ensure!(profile_file_exists(&path)?, "配置文件不存在");
         let content = fs::read_to_string(&path)
             .with_context(|| format!("读取配置文件 {} 失败", path.display()))?;
-        let base = parse_surge_conf_raw(&content);
-        self.apply_base_change(
-            base,
-            Some((profile_name.to_string(), content)),
-            "profile-switched",
-        )
-        .await
+        self.apply_profile(name, content, "profile-switched").await
     }
 
     pub async fn apply_sgmodule_to_active(
@@ -953,18 +1096,19 @@ impl SurgeRuntime {
         args: BTreeMap<String, String>,
     ) -> Result<ProfileSummary> {
         let _op = self.engine_op_lock.lock().await;
-        let mut base = self.state.read().base_conf.clone();
-        base.apply_sgmodule_raw(module_text, &args);
-        self.apply_base_change(base, None, "sgmodule-applied").await
+        self.install_module_locked(module_text, args).await
     }
 
     async fn apply_base_change(
         &self,
         base: SurgeConfig,
-        profile: Option<(String, String)>,
+        profile: (String, String),
+        applied_modules: Vec<AppliedModuleRecord>,
+        module_warnings: Vec<String>,
         reason: &str,
     ) -> Result<ProfileSummary> {
         let generation = self.state.read().config_generation + 1;
+        self.cancel_delay_tests();
         self.scheduler
             .send_modify(|signal| signal.config_generation = generation);
         let resources = remote_cache::load_resources(&base, &self.data_dir);
@@ -972,10 +1116,9 @@ impl SurgeRuntime {
         let previous = self.state.read().clone();
         {
             let mut state = self.state.write();
-            if let Some((name, content)) = profile {
-                state.active_profile_name = name;
-                state.raw_conf = content;
-            }
+            (state.active_profile_name, state.raw_conf) = profile;
+            state.applied_modules = applied_modules;
+            state.module_warnings = module_warnings;
             state.mixed_port = parse_listen_port(&base.general.http_listen, 6152);
             state.socks_port = Some(parse_listen_port(&base.general.socks5_listen, 6153));
             state.base_conf = base;
@@ -988,7 +1131,7 @@ impl SurgeRuntime {
             state.external_resources_revision += 1;
             state.syncing_resource_ids.clear();
         }
-        let running = self.supervisor.lock().await.running();
+        let running = self.engine_is_running().await;
         if running {
             if let Err(error) = self.load_engine_locked().await {
                 let mut state = self.state.write();
@@ -1003,6 +1146,40 @@ impl SurgeRuntime {
                 *state = restored;
                 self.scheduler.send_modify(|_| {});
                 return Err(error);
+            }
+            let (port, bypass) = {
+                let state = self.state.read();
+                (
+                    state.mixed_port,
+                    state.parsed_conf.general.skip_proxy.clone(),
+                )
+            };
+            if port != previous.mixed_port || bypass != previous.parsed_conf.general.skip_proxy {
+                if let Err(error) = SystemProxyGuard::enable(
+                    &self.data_dir,
+                    self.platform.as_ref(),
+                    &format!("127.0.0.1:{port}"),
+                    &bypass,
+                    true,
+                ) {
+                    *self.state.write() = StateData {
+                        config_generation: generation,
+                        syncing_resource_ids: BTreeSet::new(),
+                        ..previous
+                    };
+                    self.scheduler.send_modify(|_| {});
+                    if let Err(rollback) = self.load_engine_locked().await {
+                        let _ = self.stop_engine_internal(true).await;
+                        let reason = format!(
+                            "同步系统代理失败: {error:#}；恢复上一份内核配置失败: {rollback:#}"
+                        );
+                        self.state.write().last_error = Some(reason.clone());
+                        anyhow::bail!(reason);
+                    }
+                    let reason = format!("同步系统代理失败: {error:#}");
+                    self.state.write().last_error = Some(reason.clone());
+                    anyhow::bail!(reason);
+                }
             }
         } else if self.state.read().mitm_enabled != previous.mitm_enabled {
             self.emit_mitm_status();
@@ -1025,6 +1202,15 @@ impl SurgeRuntime {
     }
 
     pub async fn install_kernel(&self) -> Result<KernelStatus> {
+        let _op = self.engine_op_lock.lock().await;
+        anyhow::ensure!(
+            !self.driver.running_state().await.running,
+            "请先停止引擎再更新内核"
+        );
+        anyhow::ensure!(
+            self.driver.supports_kernel_install(),
+            "The external kernel is managed by the host app"
+        );
         let status = download_official_singbox(&self.data_dir).await?;
         self.state.write().last_error = None;
         Ok(status)
@@ -1072,7 +1258,10 @@ impl SurgeRuntime {
     pub async fn start_engine(self: &Arc<Self>) -> Result<RuntimeStatus> {
         let generation = {
             let _op = self.engine_op_lock.lock().await;
-            let bin = self.kernel_binary()?;
+            self.driver.ensure_available()?;
+            if !self.driver.running_state().await.running {
+                self.restore_system_proxy();
+            }
             self.set_demo_mode_internal(false).await;
             let needs_geoip = self.state.read().parsed_conf.rules.iter().any(|rule| {
                 rule.kind == RuleKind::GeoIp && rule.pattern.eq_ignore_ascii_case("CN")
@@ -1080,7 +1269,7 @@ impl SurgeRuntime {
             if needs_geoip {
                 ensure_geoip_cn_srs(&self.data_dir).await;
             }
-            self.load_engine_from(&bin).await?;
+            self.load_engine_locked().await?;
             self.state.read().config_generation
         };
         let runtime = Arc::downgrade(self);
@@ -1110,20 +1299,37 @@ impl SurgeRuntime {
         self.start_engine().await
     }
 
-    fn kernel_binary(&self) -> Result<PathBuf> {
-        locate_singbox_binary(&self.data_dir).context(
-            "未检测到 sing-box 内核。请先点击「一键下载官方 sing-box 内核」或将 sing-box.exe 放入环境变量 PATH。",
-        )
+    async fn engine_is_running(&self) -> bool {
+        let active = self.supervisor.lock().await.engine_active;
+        active && self.driver.running_state().await.running
+    }
+
+    async fn mixed_port_for_remote_fetch(&self) -> Option<u16> {
+        if !self.engine_is_running().await {
+            return None;
+        }
+        let supervisor = self.supervisor.lock().await;
+        (supervisor.outbound_mode != OutboundMode::Direct)
+            .then_some(supervisor.mixed_port)
+            .flatten()
     }
 
     async fn load_engine_locked(&self) -> Result<()> {
-        self.load_engine_from(&self.kernel_binary()?).await
-    }
-
-    async fn load_engine_from(&self, bin: &Path) -> Result<()> {
-        let tun_fd = if self.state.read().tun_enabled {
-            match self.platform.prepare_tun(&TunDescriptor::default())? {
-                TunPreparation::ManagedByCore => None,
+        self.driver.ensure_available()?;
+        let tun = {
+            let state = self.state.read();
+            state.tun_enabled.then(|| {
+                TunDescriptor::from_general(
+                    &state.parsed_conf.general,
+                    self.driver.compile_target(),
+                    state.mixed_port,
+                )
+            })
+        };
+        let tun_fd = if let Some(descriptor) = tun {
+            let platform = self.platform.clone();
+            match tokio::task::spawn_blocking(move || platform.prepare_tun(&descriptor)).await?? {
+                TunPreparation::ManagedByCore | TunPreparation::ManagedByPlatformInterface => None,
                 TunPreparation::ProvidedFd(fd) => Some(fd),
             }
         } else {
@@ -1147,66 +1353,37 @@ impl SurgeRuntime {
         let mitm = self.prepare_mitm(enabled, &trace, sources, &opts).await?;
         opts.mitm = mitm.as_ref().map(|active| active.bridge.clone());
         let plan = compile_to_singbox(&trace.config, &opts);
-        let bytes = serde_json::to_vec_pretty(&plan.config_json)?;
+        let config_json = serde_json::to_string_pretty(&plan.config_json)?;
         if let Err(error) = self
-            .check_candidate(bin, &bytes, generation, trace.revision)
+            .driver
+            .check_config(&config_json, generation, trace.revision)
             .await
         {
             if let Some(mitm) = mitm {
                 mitm.handle.shutdown().await;
             }
-            self.state.write().last_error = Some(CacheError::CheckFailed.message().to_string());
-            return Err(error);
+            let reason = self.redact_controller_secret(format!("{error:#}"));
+            self.state.write().last_error = Some(reason.clone());
+            anyhow::bail!(reason);
         }
         self.run_checked(
             &plan,
-            &bytes,
+            &config_json,
             tun_fd,
             Some(EngineActivation { trace, mitm }),
-            |path| self.engine_command(bin, path),
         )
         .await?;
         self.subscribe_to_engine(&plan.controller_addr).await;
         Ok(())
     }
 
-    async fn check_candidate(
-        &self,
-        bin: &Path,
-        bytes: &[u8],
-        generation: u64,
-        revision: u64,
-    ) -> Result<()> {
-        let path = self
-            .data_dir
-            .join(format!("sing-box.candidate.{generation}.{revision}.json"));
-        self.write_engine_config(&path, bytes)?;
-        let candidate = tempfile::TempPath::try_from_path(path)?;
-        let mut check = singbox_command(bin);
-        check
-            .arg("check")
-            .arg("-c")
-            .arg(&candidate)
-            .arg("-D")
-            .arg(&self.data_dir);
-        let output = tokio::time::timeout(Duration::from_secs(30), check.output()).await??;
-        anyhow::ensure!(
-            output.status.success(),
-            "{}",
-            CacheError::CheckFailed.message()
-        );
-        Ok(())
-    }
-
     async fn run_checked(
         &self,
         plan: &CompiledSingBoxPlan,
-        bytes: &[u8],
+        config_json: &str,
         tun_fd: Option<i32>,
         activation: Option<EngineActivation>,
-        command: impl Fn(&Path) -> Command,
     ) -> Result<()> {
-        let runtime_config = self.data_dir.join("sing-box.generated.json");
         let (mixed_port, outbound_mode, controller_addr) = {
             let state = self.state.read();
             (
@@ -1215,12 +1392,11 @@ impl SurgeRuntime {
                 state.controller_addr.clone(),
             )
         };
-        let mut sup = self.supervisor.lock().await;
-        let previous = if sup.running() {
-            sup.config_bytes
-                .clone()
-                .or_else(|| fs::read(&runtime_config).ok())
-                .map(|config| {
+        let running = self.engine_is_running().await;
+        let previous = {
+            let sup = self.supervisor.lock().await;
+            if running {
+                sup.config_json.clone().map(|config| {
                     (
                         config,
                         sup.mixed_port,
@@ -1231,50 +1407,60 @@ impl SurgeRuntime {
                         sup.trace.clone(),
                     )
                 })
-        } else {
-            None
+            } else {
+                None
+            }
         };
-        sup.stop_child().await?;
-        self.telemetry.reset_on_stop();
-        let wait_for_controller = activation.as_ref().map(|_| plan.controller_addr.as_str());
-        let suppress_kernel_output = activation
-            .as_ref()
-            .is_some_and(|activation| activation.mitm.is_some());
-        let start = async {
-            self.write_engine_config(&runtime_config, bytes)?;
-            start_engine_process_ready(
-                command(&runtime_config),
-                wait_for_controller,
-                suppress_kernel_output,
-            )
-            .await
+        if let Err(error) = self.driver.stop().await {
+            if let Some(mitm) = activation.and_then(|activation| activation.mitm) {
+                mitm.handle.shutdown().await;
+            }
+            return Err(error);
         }
-        .await;
+        self.cancel_delay_tests();
+        let old_tasks = self.supervisor.lock().await.clear_engine();
+        stop_subscribers(old_tasks).await;
+        self.telemetry.reset_on_stop();
+
+        let start = self
+            .driver
+            .start(KernelStartRequest {
+                config_json,
+                controller_addr: activation.as_ref().map(|_| plan.controller_addr.as_str()),
+                controller_secret: &self.controller_secret,
+                suppress_kernel_output: activation
+                    .as_ref()
+                    .is_some_and(|activation| activation.mitm.is_some()),
+                restoring: false,
+            })
+            .await;
         match start {
-            Ok(child) => {
-                sup.child = Some(child);
-                sup.tun_fd = tun_fd;
-                sup.mixed_port = Some(mixed_port);
-                sup.outbound_mode = outbound_mode;
-                sup.active_outbound_tags
-                    .clone_from(&plan.active_outbound_tags);
-                sup.config_bytes = Some(bytes.to_vec());
-                sup.controller_addr = Some(plan.controller_addr.clone());
+            Ok(()) => {
                 let activation = activation.unwrap_or_else(|| EngineActivation {
                     trace: Arc::new(EngineTraceContext::from_state(&self.state.read())),
                     mitm: None,
                 });
-                sup.trace = Some(activation.trace);
-                let old = std::mem::replace(&mut sup.mitm, activation.mitm);
-                let preview = sup.mitm.as_ref().map(ActiveMitm::preview);
-                let should_emit = old.is_some() || preview.is_some();
+                let (old_mitm, preview) = {
+                    let mut sup = self.supervisor.lock().await;
+                    sup.engine_active = true;
+                    sup.tun_fd = tun_fd;
+                    sup.mixed_port = Some(mixed_port);
+                    sup.outbound_mode = outbound_mode;
+                    sup.active_outbound_tags
+                        .clone_from(&plan.active_outbound_tags);
+                    sup.config_json = Some(config_json.to_owned());
+                    sup.controller_addr = Some(plan.controller_addr.clone());
+                    sup.trace = Some(activation.trace);
+                    let old = std::mem::replace(&mut sup.mitm, activation.mitm);
+                    (old, sup.mitm.as_ref().map(ActiveMitm::preview))
+                };
+                let should_emit = old_mitm.is_some() || preview.is_some();
                 {
                     let mut state = self.state.write();
                     state.last_error = None;
                     state.mitm_preview = preview;
                 }
-                drop(sup);
-                if let Some(old) = old {
+                if let Some(old) = old_mitm {
                     old.handle.shutdown().await;
                 }
                 if should_emit {
@@ -1297,36 +1483,34 @@ impl SurgeRuntime {
                     trace,
                 )) = previous
                 {
-                    let baseline = sup
+                    let baseline = self
+                        .supervisor
+                        .lock()
+                        .await
                         .mitm
                         .as_ref()
                         .map(|mitm| mitm.handle.traffic_counters().total());
                     let controller = previous_controller.unwrap_or(controller_addr);
-                    let restore = async {
-                        if let Err(error) = self.write_engine_config(&runtime_config, &config) {
-                            // An unsuccessful replace can leave the previous file intact.
-                            if fs::read(&runtime_config).ok().as_deref() != Some(config.as_slice())
-                            {
-                                return Err(error);
-                            }
-                        }
-                        start_engine_process_ready(
-                            command(&runtime_config),
-                            trace.as_ref().map(|_| controller.as_str()),
-                            baseline.is_some(),
-                        )
-                        .await
-                    }
-                    .await;
-                    if let Ok(child) = restore {
-                        sup.child = Some(child);
+                    let restore = self
+                        .driver
+                        .start(KernelStartRequest {
+                            config_json: &config,
+                            controller_addr: trace.as_ref().map(|_| controller.as_str()),
+                            controller_secret: &self.controller_secret,
+                            suppress_kernel_output: baseline.is_some(),
+                            restoring: true,
+                        })
+                        .await;
+                    if restore.is_ok() {
+                        let mut sup = self.supervisor.lock().await;
+                        sup.engine_active = true;
                         sup.tun_fd = tun_fd;
                         sup.mixed_port = mixed_port;
                         sup.outbound_mode = outbound_mode;
                         sup.active_outbound_tags = tags;
                         sup.controller_addr = Some(controller.clone());
                         sup.trace = trace;
-                        sup.config_bytes = Some(config);
+                        sup.config_json = Some(config);
                         if let (Some(mitm), Some(baseline)) = (sup.mitm.as_mut(), baseline) {
                             mitm.traffic_baseline = baseline;
                         }
@@ -1334,86 +1518,140 @@ impl SurgeRuntime {
                         restored = true;
                     }
                 }
-                if !restored {
-                    let mitm = sup.mitm.take();
-                    self.state.write().mitm_preview = None;
-                    if let Some(mitm) = mitm {
-                        mitm.handle.shutdown().await;
-                        self.emit_mitm_status();
-                    }
-                    let _ = self.platform.set_system_proxy(false, "", &[]);
-                    self.telemetry.reset_on_stop();
+                let context = if running {
+                    CacheError::ReloadFailed.message()
+                } else {
+                    "sing-box 启动失败"
+                };
+                let reason = self.redact_controller_secret(format!("{context}: {error:#}"));
+                if restored {
+                    self.state.write().last_error = Some(reason.clone());
+                } else {
+                    self.clean_up_stopped_engine(true, Some(reason.clone()))
+                        .await;
                 }
-                self.state.write().last_error =
-                    Some(CacheError::ReloadFailed.message().to_string());
-                Err(error)
+                Err(anyhow::anyhow!(reason))
             }
         }
     }
 
-    fn engine_command(&self, bin: &Path, runtime_config: &Path) -> Command {
-        let mut command = singbox_command(bin);
-        command
-            .arg("run")
-            .arg("-c")
-            .arg(runtime_config)
-            .arg("-D")
-            .arg(&self.data_dir);
-        command
-    }
-
     async fn subscribe_to_engine(&self, controller_addr: &str) {
         let mut sup = self.supervisor.lock().await;
-        if sup.child.is_some() {
+        if sup.engine_active {
             sup.ws_tasks = self.spawn_clash_ws_subscribers(controller_addr, &sup);
         }
     }
 
     async fn stop_engine_internal(&self, disable_sys_proxy: bool) -> Result<()> {
-        let mut sup = self.supervisor.lock().await;
-        sup.stop_child().await?;
-        let mitm = sup.mitm.take();
-        if mitm.is_some() {
-            self.state.write().mitm_preview = None;
-        }
-        drop(sup);
-        if let Some(mitm) = mitm {
-            mitm.handle.shutdown().await;
-            self.emit_mitm_status();
-        }
-
-        if disable_sys_proxy {
-            if let Ok(curr) = self.platform.get_system_proxy() {
-                if curr.enabled {
-                    let _ = self.platform.set_system_proxy(false, "", &[]);
-                }
-            }
-        }
-        self.telemetry.reset_on_stop();
+        self.driver.stop().await?;
+        self.clean_up_stopped_engine(disable_sys_proxy, None).await;
         Ok(())
     }
 
-    pub async fn set_system_proxy(&self, enabled: bool) -> Result<RuntimeStatus> {
-        let (server, bypass) = {
-            let guard = self.state.read();
-            (
-                format!("127.0.0.1:{}", guard.mixed_port),
-                guard.parsed_conf.general.skip_proxy.clone(),
-            )
+    async fn clean_up_stopped_engine(&self, disable_sys_proxy: bool, reason: Option<String>) {
+        self.cancel_delay_tests();
+        let (tasks, mitm) = {
+            let mut sup = self.supervisor.lock().await;
+            (sup.clear_engine(), sup.mitm.take())
         };
-        self.platform.set_system_proxy(enabled, &server, &bypass)?;
+        stop_subscribers(tasks).await;
+        if let Some(active) = mitm {
+            active.handle.shutdown().await;
+            self.state.write().mitm_preview = None;
+            self.emit_mitm_status();
+        }
+        if let Some(reason) = reason {
+            self.state.write().last_error = Some(reason);
+        }
+        if disable_sys_proxy {
+            self.restore_system_proxy();
+        }
+        self.telemetry.reset_on_stop();
+    }
+
+    pub fn owns_system_proxy(&self) -> Result<bool> {
+        SystemProxyGuard::is_current_owner(&self.data_dir, self.platform.as_ref())
+    }
+
+    fn restore_system_proxy(&self) {
+        if let Err(error) = SystemProxyGuard::restore(&self.data_dir, self.platform.as_ref()) {
+            append_runtime_error(
+                &mut self.state.write().last_error,
+                format!("恢复系统代理失败: {error:#}"),
+            );
+        }
+    }
+
+    pub async fn reset_network(&self) -> Result<()> {
+        let _op = self.engine_op_lock.lock().await;
+        self.driver.reset_network().await
+    }
+
+    pub async fn pause_engine(&self) -> Result<()> {
+        let _op = self.engine_op_lock.lock().await;
+        self.driver.pause().await
+    }
+
+    pub async fn wake_engine(&self) -> Result<()> {
+        let _op = self.engine_op_lock.lock().await;
+        self.driver.wake().await
+    }
+
+    pub async fn handle_external_kernel_stop(&self, reason: String) {
+        let _op = self.engine_op_lock.lock().await;
+        if self.supervisor.lock().await.engine_active {
+            self.clean_up_stopped_engine(true, Some(reason)).await;
+        }
+    }
+
+    pub async fn revoke_android_vpn(&self, reason: String) -> Result<()> {
+        let _op = self.engine_op_lock.lock().await;
+        let stopped = self.driver.stop().await;
+        if self.supervisor.lock().await.engine_active {
+            self.clean_up_stopped_engine(true, Some(reason)).await;
+        }
+        stopped
+    }
+
+    pub async fn set_system_proxy(&self, enabled: bool) -> Result<RuntimeStatus> {
+        let op = self.engine_op_lock.lock().await;
+        if enabled {
+            anyhow::ensure!(self.engine_is_running().await, "请先启动引擎再开启系统代理");
+            let (port, bypass) = {
+                let guard = self.state.read();
+                (
+                    guard.mixed_port,
+                    guard.parsed_conf.general.skip_proxy.clone(),
+                )
+            };
+            SystemProxyGuard::enable(
+                &self.data_dir,
+                self.platform.as_ref(),
+                &format!("127.0.0.1:{port}"),
+                &bypass,
+                false,
+            )?;
+        } else {
+            SystemProxyGuard::restore(&self.data_dir, self.platform.as_ref())?;
+        }
+        drop(op);
         Ok(self.status().await)
     }
 
     pub async fn set_tun_enabled(self: &Arc<Self>, enabled: bool) -> Result<RuntimeStatus> {
         let op = self.engine_op_lock.lock().await;
-        let running = self.supervisor.lock().await.running();
+        let running = self.engine_is_running().await;
         if enabled && !running {
-            let _ = self.platform.prepare_tun(&TunDescriptor::default())?;
+            let platform = self.platform.clone();
+            tokio::task::spawn_blocking(move || platform.check_tun_available()).await??;
         }
+        let previous = self.state.read().tun_enabled;
         self.state.write().tun_enabled = enabled;
         if running {
-            self.load_engine_locked().await?;
+            if let Err(error) = self.load_engine_locked().await {
+                self.state.write().tun_enabled = previous;
+                return Err(error);
+            }
         }
         drop(op);
         Ok(self.status().await)
@@ -1421,11 +1659,17 @@ impl SurgeRuntime {
 
     pub async fn set_outbound_mode(self: &Arc<Self>, mode: OutboundMode) -> Result<RuntimeStatus> {
         let op = self.engine_op_lock.lock().await;
-        self.state.write().outbound_mode = mode;
-        let running = self.supervisor.lock().await.running();
+        let profile = self.state.read().active_profile_name.clone();
+        let mut prefs = self.stage_runtime_prefs(&profile, mode)?;
+        let previous = std::mem::replace(&mut self.state.write().outbound_mode, mode);
+        let running = self.engine_is_running().await;
         if running {
-            self.load_engine_locked().await?;
+            if let Err(error) = self.load_engine_locked().await {
+                self.state.write().outbound_mode = previous;
+                return Err(FileCheckpoint::rollback_optional(&mut prefs, error));
+            }
         }
+        FileCheckpoint::commit_optional(&mut prefs);
         drop(op);
         Ok(self.status().await)
     }
@@ -1436,79 +1680,167 @@ impl SurgeRuntime {
         policy_name: &str,
     ) -> Result<RuntimeStatus> {
         let op = self.engine_op_lock.lock().await;
-        let (previous, current, controller) = {
-            let mut state = self.state.write();
-            let previous = state.selected_policies.get(group_name).cloned();
-            let mut preferences = state.preferred_policies.clone();
-            preferences.insert(group_name.to_string(), policy_name.to_string());
-            store_selected_policies(&self.data_dir, &preferences)?;
-            state.preferred_policies = preferences;
-            state.selected_policies =
-                selections_for_config(&state.parsed_conf, &state.preferred_policies);
+        let (previous, selected, preferences, controller, reload) = {
+            let state = self.state.read();
+            let previous = (
+                state.preferred_policies.clone(),
+                state.selected_policies.clone(),
+            );
+            let config = &state.parsed_conf;
+            let target = if policy_name.eq_ignore_ascii_case("DIRECT") {
+                "DIRECT"
+            } else {
+                policy_name
+            };
+            let global_default = if group_name == "GLOBAL" {
+                let plan = compile_to_singbox(config, &self.build_compile_opts(&state, None));
+                anyhow::ensure!(
+                    plan.active_outbound_tags.iter().any(|tag| tag == target) && target != "GLOBAL",
+                    "GLOBAL 策略不存在"
+                );
+                plan.config_json["outbounds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|outbound| outbound["tag"] == "GLOBAL")
+                    .and_then(|outbound| outbound["default"].as_str())
+                    .map(str::to_owned)
+            } else {
+                anyhow::ensure!(
+                    config
+                        .proxy_groups
+                        .iter()
+                        .any(|group| group.name == group_name),
+                    "策略组不存在"
+                );
+                None
+            };
+            let mut preferences = previous.0.clone();
+            preferences.insert(group_name.to_owned(), policy_name.to_owned());
+            let selected = selections_for_config(config, &preferences);
+            let reject_leaf = |selections: &BTreeMap<String, String>| {
+                let root = if group_name == "GLOBAL" {
+                    selections
+                        .get(group_name)
+                        .map(String::as_str)
+                        .or(global_default.as_deref())
+                        .unwrap_or("DIRECT")
+                } else {
+                    group_name
+                };
+                surge_conf::resolve_policy_chain(config, root, selections)
+                    .last()
+                    .is_some_and(|leaf| is_reject_policy(leaf))
+            };
+            let reload = reject_leaf(&previous.1) || reject_leaf(&selected);
             (
                 previous,
-                state.selected_policies.get(group_name).cloned(),
+                selected,
+                preferences,
                 state.controller_addr.clone(),
+                reload,
             )
         };
 
-        let running = self.supervisor.lock().await.running();
-        if previous != current && running {
-            if previous.as_deref().is_some_and(is_reject_policy)
-                || current.as_deref().is_some_and(is_reject_policy)
-            {
-                // REJECT is a route action in sing-box rather than a selector outbound.
-                self.load_engine_locked().await?;
+        let current = selected.get(group_name).cloned();
+        let mut checkpoint = FileCheckpoint::capture(self.data_dir.join(SELECTED_POLICIES_FILE))?;
+        store_selected_policies(&self.data_dir, &preferences)?;
+        checkpoint.armed = true;
+        {
+            let mut state = self.state.write();
+            state.preferred_policies = preferences;
+            state.selected_policies = selected;
+        }
+        if previous.1.get(group_name) != current.as_ref() && self.engine_is_running().await {
+            let result = if reload {
+                self.load_engine_locked().await
             } else if let Some(current) = current {
-                let url = format!(
-                    "http://{controller}/proxies/{}",
-                    urlencoding_segment(group_name)
-                );
-                let client = local_clash_client(5_000)?;
-                let target = if current.eq_ignore_ascii_case("DIRECT") {
-                    "DIRECT"
-                } else {
-                    current.as_str()
-                };
-                let _ = client
-                    .put(&url)
-                    .json(&serde_json::json!({ "name": target }))
-                    .send()
-                    .await;
+                self.put_policy(&controller, group_name, &current).await
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                let mut state = self.state.write();
+                (state.preferred_policies, state.selected_policies) = previous;
+                return Err(checkpoint.rollback_error(error));
             }
         }
+        checkpoint.armed = false;
         drop(op);
         Ok(self.status().await)
+    }
+
+    async fn put_policy(&self, controller: &str, group: &str, selected: &str) -> Result<()> {
+        let url = format!("http://{controller}/proxies/{}", urlencoding_segment(group));
+        let client = local_clash_client(5_000, &self.controller_secret)?;
+        let target = if selected.eq_ignore_ascii_case("DIRECT") {
+            "DIRECT"
+        } else {
+            selected
+        };
+        let response = client
+            .put(&url)
+            .json(&serde_json::json!({ "name": target }))
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "切换策略失败 (HTTP {})",
+            response.status()
+        );
+        Ok(())
+    }
+
+    fn cancel_delay_tests(&self) {
+        self.engine_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 
     pub async fn test_group_delays(
         &self,
         group_name: &str,
     ) -> Result<BTreeMap<String, Option<u64>>> {
-        let active_tags = {
-            let supervisor = self.supervisor.lock().await;
-            if supervisor.child.is_none() {
-                anyhow::bail!("请先启动内核后再测试节点延迟");
-            }
-            supervisor.active_outbound_tags.clone()
-        };
-        let (targets, timeout_ms, controller) = {
+        let op = self.engine_op_lock.lock().await;
+        anyhow::ensure!(
+            self.engine_is_running().await,
+            "请先启动内核后再测试节点延迟"
+        );
+        let active_tags = self.supervisor.lock().await.active_outbound_tags.clone();
+        let (key, targets, timeout_ms, controller) = {
             let guard = self.state.read();
             (
+                DelayTestKey {
+                    group: group_name.to_owned(),
+                    engine_epoch: *self.engine_epoch.borrow(),
+                    generation: guard.config_generation,
+                    revision: guard.profile_revision,
+                },
                 group_delay_targets(&guard.parsed_conf, group_name, &active_tags),
-                guard.parsed_conf.general.test_timeout_secs * 1000,
+                guard
+                    .parsed_conf
+                    .general
+                    .test_timeout_secs
+                    .saturating_mul(1000),
                 guard.controller_addr.clone(),
             )
         };
+        anyhow::ensure!(
+            self.delay_tests.lock().insert(key.clone()),
+            "此策略组正在测速"
+        );
+        let test = DelayTestReservation {
+            key,
+            active: &self.delay_tests,
+        };
+        let mut cancellation = self.engine_epoch.subscribe();
+        drop(op);
+        let client = local_clash_client(timeout_ms.saturating_add(1_500), &self.controller_secret)?;
 
-        let client = local_clash_client(timeout_ms + 1_500)?;
-        let telemetry = Arc::clone(&self.telemetry);
-
-        let pairs: Vec<(String, Option<u64>)> = futures_util::stream::iter(targets)
+        let probes = futures_util::stream::iter(targets)
             .map(|(member, tag, test_url)| {
                 let client = client.clone();
                 let controller = controller.clone();
-                let telemetry = Arc::clone(&telemetry);
                 async move {
                     let delay_url = format!(
                         "http://{controller}/proxies/{}/delay",
@@ -1532,40 +1864,71 @@ impl SurgeRuntime {
                         _ => None,
                     };
 
-                    telemetry.record_node_delay(member.clone(), delay);
                     (member, delay)
                 }
             })
             .buffer_unordered(16)
-            .collect()
-            .await;
+            .collect::<BTreeMap<_, _>>();
+        let results = tokio::select! {
+            biased;
+            _ = cancellation.changed() => return Ok(BTreeMap::new()),
+            results = probes => results,
+        };
 
-        let mut results = BTreeMap::new();
-        for (member, delay) in pairs {
-            results.insert(member, delay);
+        let _op = self.engine_op_lock.lock().await;
+        let still_running = self.engine_is_running().await;
+        let guard = self.state.read();
+        if !still_running
+            || test.key.engine_epoch != *self.engine_epoch.borrow()
+            || test.key.generation != guard.config_generation
+            || test.key.revision != guard.profile_revision
+        {
+            return Ok(BTreeMap::new());
         }
-
+        for (member, delay) in &results {
+            self.telemetry.record_node_delay(member.clone(), *delay);
+        }
         Ok(results)
     }
 
     pub async fn close_connection(&self, conn_id: &str) -> Result<()> {
+        anyhow::ensure!(
+            !conn_id.is_empty()
+                && conn_id != "."
+                && !conn_id.contains("..")
+                && !conn_id.contains(['/', '\\', '?', '#'])
+                && !conn_id.chars().any(char::is_control),
+            "连接 ID 无效"
+        );
         let controller = self.state.read().controller_addr.clone();
-        let url = format!("http://{controller}/connections/{conn_id}");
-        let client = local_clash_client(3_000)?;
-        let _ = client.delete(&url).send().await;
+        let segment = urlencoding_segment(conn_id);
+        let url = format!("http://{controller}/connections/{segment}");
+        let client = local_clash_client(3_000, &self.controller_secret)?;
+        let response = client
+            .delete(&url)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "关闭连接失败 (HTTP {})",
+            response.status()
+        );
         Ok(())
     }
 
     fn build_compile_opts(&self, guard: &StateData, tun_fd: Option<i32>) -> CompileOptions {
         let srs = geoip_cn_srs_path(&self.data_dir);
         CompileOptions {
+            target: self.driver.compile_target().clone(),
             outbound_mode: guard.outbound_mode,
             tun_enabled: guard.tun_enabled,
             tun_file_descriptor: tun_fd,
             mixed_port: guard.mixed_port,
             socks_port: guard.socks_port,
             controller_addr: guard.controller_addr.clone(),
-            controller_secret: String::new(),
+            controller_secret: self.controller_secret.clone(),
+            redact_controller_secret_for_preview: false,
             selected_policies: guard.selected_policies.clone(),
             local_geoip_cn_srs: srs.is_file().then_some(srs),
             remote_rule_sets: guard.remote_ruleset_paths.clone(),
@@ -1576,11 +1939,13 @@ impl SurgeRuntime {
     fn spawn_clash_ws_subscribers(
         &self,
         controller_addr: &str,
-        supervisor: &ProcessSupervisor,
+        supervisor: &EngineSupervisor,
     ) -> Vec<JoinHandle<()>> {
         let traffic_url = format!("ws://{controller_addr}/traffic");
         let mut conn_url = format!("ws://{controller_addr}/connections");
         let mut tasks = Vec::new();
+        let authorization = clash_authorization(&self.controller_secret)
+            .expect("controller secret is validated during runtime construction");
         let mitm_traffic = supervisor
             .mitm
             .as_ref()
@@ -1594,9 +1959,11 @@ impl SurgeRuntime {
             conn_url.push_str("?interval=100");
         } else {
             let telemetry_for_traffic = Arc::clone(&self.telemetry);
+            let authorization = authorization.clone();
             tasks.push(tokio::spawn(async move {
                 loop {
-                    if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&traffic_url).await {
+                    if let Ok(mut ws) = connect_clash_ws(&traffic_url, authorization.as_ref()).await
+                    {
                         while let Some(Ok(msg)) = ws.next().await {
                             if let Ok(txt) = msg.into_text() {
                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
@@ -1615,16 +1982,27 @@ impl SurgeRuntime {
 
         let telemetry_for_conns = Arc::clone(&self.telemetry);
         let state_for_conns = Arc::clone(&self.state);
+        let platform = self.platform.clone();
+        let is_android = matches!(
+            self.driver.compile_target(),
+            CompileTarget::AndroidLibbox { .. }
+        );
         let trace = supervisor
             .trace
             .clone()
             .unwrap_or_else(|| Arc::new(EngineTraceContext::from_state(&self.state.read())));
         tasks.push(tokio::spawn(async move {
+            let mut uid_cache = UidPackageCache::default();
             loop {
-                if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&conn_url).await {
+                if let Ok(mut ws) = connect_clash_ws(&conn_url, authorization.as_ref()).await {
                     while let Some(Ok(msg)) = ws.next().await {
                         if let Ok(txt) = msg.into_text() {
                             if let Ok(frame) = serde_json::from_str::<ClashConnectionsFrame>(&txt) {
+                                let android_packages = if is_android {
+                                    Some(uid_cache.resolve(&frame, &platform).await)
+                                } else {
+                                    None
+                                };
                                 let selections = trace.selections(&state_for_conns.read());
                                 let wire = mitm_traffic.as_ref().map(
                                     |(counters, (base_up, base_down))| {
@@ -1641,6 +2019,7 @@ impl SurgeRuntime {
                                     &selections,
                                     &trace.rulesets,
                                     wire,
+                                    android_packages.as_ref(),
                                 );
                             }
                         }
@@ -1661,6 +2040,90 @@ impl Drop for SurgeRuntime {
         for handle in sup.ws_tasks.drain(..).chain(sup.demo_task.take()) {
             handle.abort();
         }
+        self.driver.shutdown_sync();
+        self.restore_system_proxy();
+    }
+}
+
+async fn connect_clash_ws(
+    url: &str,
+    authorization: Option<&reqwest::header::HeaderValue>,
+) -> tokio_tungstenite::tungstenite::Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+> {
+    let mut request = url.into_client_request()?;
+    if let Some(authorization) = authorization {
+        request
+            .headers_mut()
+            .insert(reqwest::header::AUTHORIZATION, authorization.clone());
+    }
+    tokio_tungstenite::connect_async(request)
+        .await
+        .map(|(stream, _)| stream)
+}
+
+struct UidPackageCache(lru::LruCache<u32, (Instant, Option<String>)>);
+
+impl Default for UidPackageCache {
+    fn default() -> Self {
+        Self(lru::LruCache::new(
+            std::num::NonZeroUsize::new(256).unwrap(),
+        ))
+    }
+}
+
+impl UidPackageCache {
+    async fn resolve(
+        &mut self,
+        frame: &ClashConnectionsFrame,
+        platform: &Arc<dyn PlatformNetworkHooks>,
+    ) -> HashMap<u32, String> {
+        const TTL: Duration = Duration::from_secs(5 * 60);
+
+        let uids: HashSet<_> = frame
+            .connections
+            .iter()
+            .flatten()
+            .filter(|item| item.metadata.package_name.is_empty())
+            .filter_map(|item| item.metadata.uid)
+            .collect();
+        let mut resolved = HashMap::new();
+        let mut missing = Vec::new();
+        for uid in uids {
+            match self.0.get(&uid) {
+                Some((checked, package)) if checked.elapsed() < TTL => {
+                    if let Some(package) = package {
+                        resolved.insert(uid, package.clone());
+                    }
+                }
+                _ => missing.push(uid),
+            }
+        }
+        if !missing.is_empty() {
+            let platform = Arc::clone(platform);
+            if let Ok(lookups) = tokio::task::spawn_blocking(move || {
+                missing
+                    .into_iter()
+                    .map(|uid| {
+                        let package = platform
+                            .resolve_package_by_uid(uid)
+                            .filter(|name| is_valid_android_package_name(name));
+                        (uid, package)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            {
+                let checked = Instant::now();
+                for (uid, package) in lookups {
+                    if let Some(package) = &package {
+                        resolved.insert(uid, package.clone());
+                    }
+                    self.0.put(uid, (checked, package));
+                }
+            }
+        }
+        resolved
     }
 }
 
@@ -1729,75 +2192,171 @@ async fn wait_for_cancel(
 }
 
 fn validate_profile_name(name: &str) -> Result<()> {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || base
+            .strip_prefix("COM")
+            .or_else(|| base.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            });
     anyhow::ensure!(
         !name.trim().is_empty()
-            && name != "."
             && !name.contains("..")
-            && !name.contains(['/', '\\', ':', '\0']),
+            && !name.ends_with([' ', '.'])
+            && !name.chars().any(|ch| ch.is_control()
+                || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+            && !reserved,
         "配置文件名称无效"
     );
     Ok(())
 }
 
-fn singbox_command(bin: &Path) -> Command {
-    let mut command = Command::new(bin);
-    command.kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    command
+fn has_conf_suffix(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("conf"))
 }
 
-async fn start_engine_process(mut command: Command) -> Result<Child> {
-    let mut child = command.spawn().context("启动 sing-box 守护进程失败")?;
-    let exit = tokio::select! {
-        status = child.wait() => Some(status?),
-        _ = tokio::time::sleep(Duration::from_millis(200)) => child.try_wait()?,
-    };
-    anyhow::ensure!(exit.is_none(), "sing-box 进程在启动后立即退出");
-    Ok(child)
-}
-
-async fn start_engine_process_ready(
-    mut command: Command,
-    controller: Option<&str>,
-    suppress_kernel_output: bool,
-) -> Result<Child> {
-    if suppress_kernel_output {
-        // sing-box includes the authenticated inbound username in its connection logs.
-        command
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+fn profile_file_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "配置路径必须是普通文件"
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
     }
-    let mut child = start_engine_process(command).await?;
-    if let Some(controller) = controller {
-        let client = local_clash_client(150)?;
-        let version = format!("http://{controller}/version");
-        tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
-                anyhow::ensure!(
-                    child.try_wait()?.is_none(),
-                    "sing-box exited before its controller became ready"
-                );
-                if client
-                    .get(&version)
-                    .send()
-                    .await
-                    .is_ok_and(|response| response.status().is_success())
-                {
-                    anyhow::ensure!(
-                        child.try_wait()?.is_none(),
-                        "sing-box exited during startup"
-                    );
-                    return Ok::<(), anyhow::Error>(());
-                }
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
+}
+
+fn append_runtime_error(target: &mut Option<String>, reason: String) {
+    if let Some(previous) = target {
+        if !previous.contains(&reason) {
+            previous.push_str("；");
+            previous.push_str(&reason);
+        }
+    } else {
+        *target = Some(reason);
+    }
+}
+
+/// Restores the exact previous contents when an apply operation fails.
+struct FileCheckpoint {
+    path: PathBuf,
+    previous: Option<Vec<u8>>,
+    armed: bool,
+}
+
+impl FileCheckpoint {
+    fn write(path: PathBuf, bytes: &[u8]) -> Result<Self> {
+        profile_file_exists(&path)?;
+        let mut checkpoint = Self::capture(path)?;
+        write_atomic(&checkpoint.path, bytes)?;
+        checkpoint.armed = true;
+        Ok(checkpoint)
+    }
+
+    fn capture(path: PathBuf) -> std::io::Result<Self> {
+        let previous = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            path,
+            previous,
+            armed: false,
         })
-        .await
-        .context("sing-box controller failed to start")??;
     }
-    Ok(child)
+
+    fn restore(&mut self) -> std::io::Result<()> {
+        match &self.previous {
+            Some(previous) => write_atomic(&self.path, previous)?,
+            None => match fs::remove_file(&self.path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            },
+        }
+        self.armed = false;
+        Ok(())
+    }
+
+    fn rollback_error(&mut self, error: anyhow::Error) -> anyhow::Error {
+        match self.restore() {
+            Ok(()) => error,
+            Err(rollback) => anyhow::anyhow!("{error:#}；恢复磁盘文件失败: {rollback}"),
+        }
+    }
+
+    fn rollback_optional(checkpoint: &mut Option<Self>, error: anyhow::Error) -> anyhow::Error {
+        match checkpoint {
+            Some(file) => file.rollback_error(error),
+            None => error,
+        }
+    }
+
+    fn commit_optional(checkpoint: &mut Option<Self>) {
+        if let Some(file) = checkpoint {
+            file.armed = false;
+        }
+    }
 }
+
+impl Drop for FileCheckpoint {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(error) = self.restore() {
+                tracing::warn!(%error, "Could not restore a pending runtime file");
+            }
+        }
+    }
+}
+
+async fn stop_subscribers(tasks: Vec<JoinHandle<()>>) {
+    tasks.iter().for_each(JoinHandle::abort);
+    for task in tasks {
+        let _ = task.await;
+    }
+}
+
+fn controller_address(address: Option<String>) -> Result<String> {
+    let Some(address) = address else {
+        return Ok("127.0.0.1:19090".to_owned());
+    };
+    let socket: SocketAddr = address
+        .parse()
+        .context("Invalid Clash controller socket address")?;
+    anyhow::ensure!(
+        socket.ip().is_loopback(),
+        "Clash controller address must be loopback"
+    );
+    if socket.port() == 0 {
+        return Ok(TcpListener::bind(socket)?.local_addr()?.to_string());
+    }
+    Ok(address)
+}
+
+fn random_controller_secret() -> Result<String> {
+    use rand::{rngs::OsRng, TryRngCore};
+
+    let mut bytes = [0u8; 32];
+    OsRng.try_fill_bytes(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 const SELECTED_POLICIES_FILE: &str = "selected-policies.json";
 
 fn load_selected_policies(data_dir: &Path) -> BTreeMap<String, String> {
@@ -1819,7 +2378,7 @@ fn selections_for_config(
     config: &SurgeConfig,
     saved: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    config
+    let mut selections: BTreeMap<_, _> = config
         .proxy_groups
         .iter()
         .filter_map(|group| {
@@ -1829,7 +2388,19 @@ fn selections_for_config(
                 .or_else(|| group.proxies.first())?;
             Some((group.name.clone(), choice.clone()))
         })
-        .collect()
+        .collect();
+    if let Some(choice) = saved.get("GLOBAL").filter(|choice| {
+        choice.eq_ignore_ascii_case("DIRECT")
+            || (choice.as_str() != "GLOBAL"
+                && (config.proxies.iter().any(|node| node.name == **choice)
+                    || config
+                        .proxy_groups
+                        .iter()
+                        .any(|group| group.name == **choice)))
+    }) {
+        selections.insert("GLOBAL".into(), choice.clone());
+    }
+    selections
 }
 
 fn group_delay_targets(
@@ -1837,39 +2408,43 @@ fn group_delay_targets(
     group_name: &str,
     active_outbound_tags: &[String],
 ) -> Vec<(String, String, String)> {
-    let Some(group) = config
-        .proxy_groups
-        .iter()
-        .find(|group| group.name == group_name)
-    else {
-        return Vec::new();
+    let (members, proxy_url) = if group_name == "GLOBAL" {
+        (
+            active_outbound_tags
+                .iter()
+                .filter(|tag| tag.as_str() != "GLOBAL")
+                .collect::<Vec<_>>(),
+            &config.general.proxy_test_url,
+        )
+    } else {
+        let Some(group) = config
+            .proxy_groups
+            .iter()
+            .find(|group| group.name == group_name)
+        else {
+            return Vec::new();
+        };
+        (
+            group.proxies.iter().collect(),
+            group
+                .test_url
+                .as_ref()
+                .unwrap_or(&config.general.proxy_test_url),
+        )
     };
-    let proxy_url = group
-        .test_url
-        .as_ref()
-        .unwrap_or(&config.general.proxy_test_url);
-    group
-        .proxies
-        .iter()
+    let mut seen = HashSet::new();
+    members
+        .into_iter()
         .filter_map(|member| {
             let (tag, url) = if member.eq_ignore_ascii_case("DIRECT") {
                 ("DIRECT", &config.general.internet_test_url)
             } else {
                 (member.as_str(), proxy_url)
             };
-            active_outbound_tags
-                .iter()
-                .any(|active| active == tag)
+            (active_outbound_tags.iter().any(|active| active == tag) && seen.insert(tag))
                 .then(|| (member.clone(), tag.to_string(), url.clone()))
         })
         .collect()
-}
-
-fn local_clash_client(timeout_ms: u64) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_millis(timeout_ms))
-        .build()?)
 }
 
 fn urlencoding_segment(raw: &str) -> String {
@@ -1888,11 +2463,13 @@ fn urlencoding_segment(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::singbox_command;
     use crate::remote_cache::tests::{listener, reply, request};
     use crate::ruleset;
     use crate::ExternalResourceKind;
     use surge_conf::parse_surge_conf;
     use tokio::io::AsyncReadExt;
+    use tokio::process::{Child, Command};
 
     async fn refresh(runtime: &Arc<SurgeRuntime>, force: bool) -> ExternalResourceRefreshResult {
         runtime
@@ -1922,7 +2499,7 @@ mod tests {
         command
     }
 
-    fn fake_running_child() -> Child {
+    pub(super) fn fake_running_child() -> Child {
         fake_running_command().spawn().unwrap()
     }
 
@@ -1938,7 +2515,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct TestProxy(std::sync::atomic::AtomicBool);
+    pub(super) struct TestProxy(parking_lot::Mutex<SystemProxyState>);
 
     impl PlatformNetworkHooks for TestProxy {
         fn platform_name(&self) -> &'static str {
@@ -1950,14 +2527,19 @@ mod tests {
         }
 
         fn get_system_proxy(&self) -> Result<SystemProxyState> {
-            Ok(SystemProxyState {
-                enabled: self.0.load(std::sync::atomic::Ordering::Relaxed),
-                ..Default::default()
+            Ok(self.0.lock().clone())
+        }
+
+        fn set_system_proxy(&self, enabled: bool, server: &str, bypass: &[String]) -> Result<()> {
+            self.restore_system_proxy(&SystemProxyState {
+                enabled,
+                server: server.into(),
+                bypass: bypass.join(";"),
             })
         }
 
-        fn set_system_proxy(&self, enabled: bool, _server: &str, _bypass: &[String]) -> Result<()> {
-            self.0.store(enabled, std::sync::atomic::Ordering::Relaxed);
+        fn restore_system_proxy(&self, previous: &SystemProxyState) -> Result<()> {
+            self.0.lock().clone_from(previous);
             Ok(())
         }
 
@@ -1966,24 +2548,413 @@ mod tests {
         }
     }
 
-    fn runtime_with_test_proxy(data_dir: &Path) -> Arc<SurgeRuntime> {
-        let mut runtime = SurgeRuntime::new(data_dir.into(), "[Rule]\nFINAL,DIRECT").unwrap();
-        let proxy = TestProxy::default();
-        proxy.set_system_proxy(true, "", &[]).unwrap();
-        Arc::get_mut(&mut runtime).unwrap().platform = Arc::new(proxy);
+    pub(super) fn process_runtime(
+        data_dir: &Path,
+        profile: &str,
+        platform: Arc<dyn PlatformNetworkHooks>,
+    ) -> (Arc<SurgeRuntime>, Arc<ProcessKernelDriver>) {
+        let driver = Arc::new(ProcessKernelDriver::new(data_dir.into(), platform.clone()));
+        let runtime = SurgeRuntime::with_platform_and_driver(
+            data_dir.into(),
+            profile,
+            SurgeRuntimeOptions {
+                controller_addr: Some("127.0.0.1:0".into()),
+                ..Default::default()
+            },
+            platform,
+            driver.clone(),
+        )
+        .unwrap();
+        (runtime, driver)
+    }
+
+    fn runtime_with_test_proxy(data_dir: &Path) -> (Arc<SurgeRuntime>, Arc<ProcessKernelDriver>) {
+        let (runtime, driver) = process_runtime(
+            data_dir,
+            "[Rule]\nFINAL,DIRECT",
+            Arc::new(TestProxy::default()),
+        );
+        own_test_proxy(&runtime);
+        (runtime, driver)
+    }
+
+    fn own_test_proxy(runtime: &SurgeRuntime) {
+        SystemProxyGuard::enable(
+            &runtime.data_dir,
+            runtime.platform.as_ref(),
+            &format!("127.0.0.1:{}", runtime.state.read().mixed_port),
+            &[],
+            false,
+        )
+        .unwrap();
+    }
+
+    pub(super) async fn set_test_child(
+        runtime: &SurgeRuntime,
+        driver: &ProcessKernelDriver,
+        child: Child,
+    ) {
+        driver.set_child(child);
+        runtime.supervisor.lock().await.engine_active = true;
+    }
+
+    #[tokio::test]
+    async fn reports_corrupt_persistent_store_at_startup() {
+        let data = tempfile::tempdir().unwrap();
+        let mitm = data.path().join("mitm");
+        fs::create_dir(&mitm).unwrap();
+        fs::write(mitm.join("persistent-store.json"), "{invalid").unwrap();
+        let (runtime, _) = process_runtime(
+            data.path(),
+            "[MITM]\nenable=false",
+            Arc::new(TestProxy::default()),
+        );
+        assert!(runtime
+            .status()
+            .await
+            .last_error
+            .unwrap()
+            .contains(".corrupt."));
+        assert!(runtime.list_persistent_store_entries().is_empty());
+        assert!(runtime.clear_last_error().await.last_error.is_none());
+    }
+
+    #[test]
+    fn validates_windows_profile_names() {
+        for name in [
+            "CON",
+            "Nul.conf",
+            "PRN.txt.conf",
+            "COM9.conf",
+            "LPT².conf",
+            "a?.conf",
+            "a|b",
+            "quote\".conf",
+            "file.",
+            "file ",
+            "nul .conf",
+            "abc\n.conf",
+        ] {
+            assert!(validate_profile_name(name).is_err(), "{name:?}");
+        }
+        for name in ["COM10.conf", "console.conf", "profile 1.CONF", "测试.conf"] {
+            assert!(validate_profile_name(name).is_ok(), "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_controller_uses_bearer_and_encodes_close_connection_id() {
+        let data = tempfile::tempdir().unwrap();
+        let (runtime, _) = process_runtime(
+            data.path(),
+            "[Rule]\nFINAL,DIRECT",
+            Arc::new(TestProxy::default()),
+        );
+        let secret = runtime.controller_secret.clone();
+        assert_eq!(secret.len(), 64);
+        assert!(!runtime
+            .current_profile_summary()
+            .compiled_singbox_json
+            .contains(&secret));
+        assert!(runtime
+            .current_profile_summary()
+            .compiled_singbox_json
+            .contains("<redacted>"));
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        runtime.state.write().controller_addr = server.local_addr().unwrap().to_string();
+        for id in ["", ".", "a..b", "../x", "a\\b", "a?b", "a#b", "a\u{0085}b"] {
+            assert!(runtime.close_connection(id).await.is_err(), "{id:?}");
+        }
+        let server = tokio::spawn(async move {
+            let (stream, headers) = request(&server).await;
+            assert!(headers.starts_with("delete /connections/id%20%25e2%e2%98%83 "));
+            assert!(headers.contains(&format!("authorization: bearer {secret}")));
+            reply(stream, "403 Forbidden", "", "").await;
+        });
+        assert!(runtime
+            .close_connection("id %e2☃")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("403"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_outbound_disables_remote_fetch_fallback() {
+        let data = tempfile::tempdir().unwrap();
+        let (runtime, driver) = process_runtime(
+            data.path(),
+            "[Rule]\nFINAL,DIRECT",
+            Arc::new(TestProxy::default()),
+        );
+        set_test_child(&runtime, &driver, fake_running_child()).await;
+        for (mode, expected) in [
+            (OutboundMode::Rule, Some(6152)),
+            (OutboundMode::Global, Some(6152)),
+            (OutboundMode::Direct, None),
+        ] {
+            let mut supervisor = runtime.supervisor.lock().await;
+            supervisor.mixed_port = Some(6152);
+            supervisor.outbound_mode = mode;
+            drop(supervisor);
+            assert_eq!(runtime.mixed_port_for_remote_fetch().await, expected);
+        }
+        runtime.stop_engine().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restores_owned_proxy_after_crash_and_preserves_external_changes() {
+        let data = tempfile::tempdir().unwrap();
+        let profile = "[Rule]\nFINAL,DIRECT";
+        let proxy = Arc::new(TestProxy::default());
+        let previous = SystemProxyState {
+            enabled: true,
+            server: "external:8080".into(),
+            bypass: "legacy;<local>".into(),
+        };
+        proxy.restore_system_proxy(&previous).unwrap();
+        SystemProxyGuard::enable(
+            data.path(),
+            proxy.as_ref(),
+            "127.0.0.1:6152",
+            &["skip".into()],
+            false,
+        )
+        .unwrap();
+        let (runtime, driver) = process_runtime(data.path(), profile, proxy.clone());
+        assert_eq!(proxy.get_system_proxy().unwrap().server, previous.server);
+        assert_eq!(proxy.get_system_proxy().unwrap().bypass, previous.bypass);
+        assert!(runtime
+            .set_system_proxy(true)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("请先启动引擎"));
+
+        set_test_child(&runtime, &driver, fake_running_child()).await;
+        runtime.set_system_proxy(true).await.unwrap();
+        let name = "127.0.0.1:7162";
+        SystemProxyGuard::enable(data.path(), proxy.as_ref(), name, &["new".into()], true).unwrap();
+        assert_eq!(proxy.get_system_proxy().unwrap().server, name);
+        assert_eq!(proxy.get_system_proxy().unwrap().bypass, "new");
+        proxy
+            .set_system_proxy(true, "user-change:8080", &[])
+            .unwrap();
+        runtime.stop_engine().await.unwrap();
+        assert_eq!(proxy.get_system_proxy().unwrap().server, "user-change:8080");
+    }
+
+    #[tokio::test]
+    async fn proxy_guard_respects_a_manually_disabled_proxy_and_recovers_invalid_state() {
+        let data = tempfile::tempdir().unwrap();
+        let proxy = Arc::new(TestProxy::default());
+        proxy.set_system_proxy(true, "external:8080", &[]).unwrap();
+        let (runtime, _) = process_runtime(data.path(), "[Rule]\nFINAL,DIRECT", proxy.clone());
+        let server = "127.0.0.1:6152";
+        SystemProxyGuard::enable(data.path(), proxy.as_ref(), server, &[], false).unwrap();
+        assert!(runtime.owns_system_proxy().unwrap());
+        proxy.set_system_proxy(false, server, &[]).unwrap();
+        assert!(!runtime.owns_system_proxy().unwrap());
+        SystemProxyGuard::restore(data.path(), proxy.as_ref()).unwrap();
+        let current = proxy.get_system_proxy().unwrap();
+        assert!(!current.enabled);
+        assert_eq!(current.server, server);
+        fs::write(data.path().join("system-proxy-guard.json"), b"{").unwrap();
+        assert!(!runtime.owns_system_proxy().unwrap());
+        assert!(fs::read_dir(data.path()).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("system-proxy-guard.json.corrupt.")
+        }));
+        SystemProxyGuard::enable(data.path(), proxy.as_ref(), server, &[], false).unwrap();
+        assert!(runtime.owns_system_proxy().unwrap());
+    }
+
+    #[tokio::test]
+    async fn rolls_back_select_policy_on_http_failure_and_supports_global() {
+        let data = tempfile::tempdir().unwrap();
+        let profile = "[Proxy]\nEdge = socks5, node.example, 1080\n[Proxy Group]\nMain = select, DIRECT, Edge\n[Rule]\nFINAL,Main";
+        let (runtime, driver) =
+            process_runtime(data.path(), profile, Arc::new(TestProxy::default()));
+        runtime.select_policy("GLOBAL", "DIRECT").await.unwrap();
+        let path = data.path().join(SELECTED_POLICIES_FILE);
+        let previous = fs::read(&path).unwrap();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        runtime.state.write().controller_addr = server.local_addr().unwrap().to_string();
+        set_test_child(&runtime, &driver, fake_running_child()).await;
+        let server = tokio::spawn(async move {
+            for (path, status) in [("main", "409 Conflict"), ("global", "204 No Content")] {
+                let (mut stream, headers) = request(&server).await;
+                assert!(headers.starts_with(&format!("put /proxies/{path} ")));
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({ "name": "Edge" })
+                );
+                reply(stream, status, "", "").await;
+            }
+        });
+        assert!(runtime
+            .select_policy("Main", "Edge")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("409"));
+        assert_eq!(runtime.state.read().selected_policies["Main"], "DIRECT");
+        assert_eq!(fs::read(path).unwrap(), previous);
+        assert_eq!(
+            runtime
+                .select_policy("GLOBAL", "Edge")
+                .await
+                .unwrap()
+                .selected_policies["GLOBAL"],
+            "Edge"
+        );
+        server.await.unwrap();
+        runtime.stop_engine().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delay_samples_dedupe_and_do_not_survive_engine_stop() {
+        let data = tempfile::tempdir().unwrap();
+        let profile = "[Proxy Group]\nMain = select, DIRECT, DIRECT\n[Rule]\nFINAL,Main";
+        let (runtime, driver) =
+            process_runtime(data.path(), profile, Arc::new(TestProxy::default()));
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        runtime.state.write().controller_addr = server.local_addr().unwrap().to_string();
+        set_test_child(&runtime, &driver, fake_running_child()).await;
         runtime
+            .supervisor
+            .lock()
+            .await
+            .active_outbound_tags
+            .push("DIRECT".to_owned());
+        let test = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move { runtime.test_group_delays("Main").await })
+        };
+        let (stream, headers) = request(&server).await;
+        assert!(headers.starts_with("get /proxies/direct/delay?"));
+        assert!(runtime
+            .test_group_delays("Main")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("正在测速"));
+        runtime.stop_engine().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), test)
+            .await
+            .unwrap();
+        assert!(result.unwrap().unwrap().is_empty());
+        drop(stream);
+        assert!(runtime.telemetry_snapshot().node_delays_ms.is_empty());
+        runtime
+            .telemetry
+            .record_node_delay("DIRECT".into(), Some(123));
+        runtime
+            .save_and_apply_profile("next", profile)
+            .await
+            .unwrap();
+        assert!(runtime.telemetry_snapshot().node_delays_ms.is_empty());
+    }
+
+    #[test]
+    fn controller_addresses_must_be_loopback() {
+        for address in ["127.0.0.2:19090", "[::1]:19090"] {
+            assert_eq!(controller_address(Some(address.into())).unwrap(), address);
+        }
+        for address in [
+            "0.0.0.0:0",
+            "[::]:0",
+            "192.0.2.1:19090",
+            "[2001:db8::1]:19090",
+        ] {
+            let error = controller_address(Some(address.into())).unwrap_err();
+            assert!(error.to_string().contains("must be loopback"));
+        }
+    }
+
+    #[tokio::test]
+    async fn mitm_initial_fallback_yields_to_profiles_and_persisted_choices() {
+        let data = tempfile::tempdir().unwrap();
+        let open = || {
+            let platform = Arc::new(TestProxy::default());
+            let driver = Arc::new(ProcessKernelDriver::new(
+                data.path().into(),
+                platform.clone(),
+            ));
+            SurgeRuntime::with_initial_settings(
+                data.path().into(),
+                "[Rule]\nFINAL,DIRECT",
+                SurgeRuntimeOptions::default(),
+                platform,
+                driver,
+                false,
+                Some(false),
+            )
+            .unwrap()
+        };
+        let runtime = open();
+        assert!(!runtime.status().await.mitm.enabled);
+        fs::write(
+            data.path().join("profiles/secure.conf"),
+            "[MITM]\nenable = true\n[Rule]\nFINAL,DIRECT",
+        )
+        .unwrap();
+        runtime.switch_profile("secure.conf").await.unwrap();
+        assert!(runtime.status().await.mitm.enabled);
+        runtime.set_mitm_enabled(true).await.unwrap();
+        drop(runtime);
+
+        let restarted = open();
+        assert!(restarted.status().await.mitm.enabled);
+        restarted.set_mitm_enabled(false).await.unwrap();
+        drop(restarted);
+
+        let restarted = open();
+        restarted.switch_profile("secure.conf").await.unwrap();
+        assert!(!restarted.status().await.mitm.enabled);
+    }
+
+    #[tokio::test]
+    async fn failed_outbound_reload_restores_previous_mode() {
+        let data = tempfile::tempdir().unwrap();
+        let (runtime, driver) = runtime_with_test_proxy(data.path());
+        runtime
+            .set_outbound_mode(OutboundMode::Direct)
+            .await
+            .unwrap();
+        set_test_child(&runtime, &driver, fake_running_child()).await;
+        assert!(runtime
+            .set_outbound_mode(OutboundMode::Global)
+            .await
+            .is_err());
+        assert_eq!(runtime.status().await.outbound_mode, OutboundMode::Direct);
+        runtime.stop_engine_internal(false).await.unwrap();
     }
 
     #[tokio::test]
     async fn failed_restart_restores_previous_config_and_keeps_system_proxy() {
         let data = tempfile::tempdir().unwrap();
-        let runtime = runtime_with_test_proxy(data.path());
+        let (runtime, driver) = runtime_with_test_proxy(data.path());
         let config_path = data.path().join("sing-box.generated.json");
-        let previous = br#"{"previous":true}"#;
+        let previous = r#"{"previous":true}"#;
         fs::write(&config_path, previous).unwrap();
         {
             let mut supervisor = runtime.supervisor.lock().await;
-            supervisor.child = Some(fake_running_child());
+            driver.set_child(fake_running_child());
+            supervisor.engine_active = true;
+            supervisor.config_json = Some(previous.to_owned());
             supervisor.mixed_port = Some(16552);
             supervisor.tun_fd = Some(5);
             supervisor.active_outbound_tags = vec!["Previous".into()];
@@ -1992,19 +2963,18 @@ mod tests {
             &runtime.state.read().parsed_conf,
             &CompileOptions::default(),
         );
-        let result = runtime
-            .run_checked(&plan, b"{}", None, None, |path| {
-                if fs::read(path).unwrap() == previous {
-                    fake_running_command()
-                } else {
-                    singbox_command(&path.with_extension("missing-executable"))
-                }
-            })
-            .await;
+        driver.set_run_command(move |path| {
+            if fs::read_to_string(path).unwrap() == previous {
+                fake_running_command()
+            } else {
+                singbox_command(&path.with_extension("missing-executable"))
+            }
+        });
+        let result = runtime.run_checked(&plan, "{}", None, None).await;
         assert!(result.is_err());
-        assert_eq!(fs::read(config_path).unwrap(), previous);
-        let mut supervisor = runtime.supervisor.lock().await;
-        assert!(supervisor.running());
+        assert_eq!(fs::read_to_string(config_path).unwrap(), previous);
+        assert!(runtime.engine_is_running().await);
+        let supervisor = runtime.supervisor.lock().await;
         assert_eq!(supervisor.mixed_port, Some(16552));
         assert_eq!(supervisor.tun_fd, Some(5));
         assert_eq!(supervisor.active_outbound_tags, ["Previous"]);
@@ -2016,44 +2986,38 @@ mod tests {
     #[tokio::test]
     async fn failed_start_and_failed_rollback_disable_system_proxy() {
         let data = tempfile::tempdir().unwrap();
-        let runtime = runtime_with_test_proxy(data.path());
+        let (runtime, driver) = runtime_with_test_proxy(data.path());
         let config_path = data.path().join("sing-box.generated.json");
         let plan = compile_to_singbox(
             &runtime.state.read().parsed_conf,
             &CompileOptions::default(),
         );
-        assert!(runtime
-            .run_checked(&plan, b"{}", None, None, |_| {
-                singbox_command(&data.path().join("missing-executable"))
-            })
-            .await
-            .is_err());
+        driver.set_run_command(|path| singbox_command(&path.with_extension("missing-executable")));
+        assert!(runtime.run_checked(&plan, "{}", None, None).await.is_err());
         assert!(!runtime.platform.get_system_proxy().unwrap().enabled);
 
-        fs::write(&config_path, br#"{"previous":true}"#).unwrap();
-        runtime.supervisor.lock().await.child = Some(fake_running_child());
-        runtime.platform.set_system_proxy(true, "", &[]).unwrap();
+        let previous = r#"{"previous":true}"#;
+        fs::write(&config_path, previous).unwrap();
+        set_test_child(&runtime, &driver, fake_running_child()).await;
+        runtime.supervisor.lock().await.config_json = Some(previous.to_owned());
+        own_test_proxy(&runtime);
         runtime.telemetry.record_traffic_rate(100, 100);
-        assert!(runtime
-            .run_checked(&plan, b"{}", None, None, |path| {
-                singbox_command(&path.with_extension("missing-executable"))
-            })
-            .await
-            .is_err());
+        assert!(runtime.run_checked(&plan, "{}", None, None).await.is_err());
         assert!(!runtime.platform.get_system_proxy().unwrap().enabled);
-        assert!(!runtime.supervisor.lock().await.running());
+        assert!(!runtime.engine_is_running().await);
         assert_eq!(runtime.telemetry_snapshot().upload_bps, 0);
     }
 
     #[tokio::test]
     async fn status_clears_dead_child_and_disables_system_proxy() {
         let data = tempfile::tempdir().unwrap();
-        let runtime = runtime_with_test_proxy(data.path());
+        let (runtime, driver) = runtime_with_test_proxy(data.path());
         let mut child = immediately_exiting_command().spawn().unwrap();
         child.wait().await.unwrap();
         {
             let mut supervisor = runtime.supervisor.lock().await;
-            supervisor.child = Some(child);
+            driver.set_child(child);
+            supervisor.engine_active = true;
             supervisor.mixed_port = Some(6152);
             supervisor.tun_fd = Some(5);
             supervisor.active_outbound_tags = vec!["Previous".into()];
@@ -2065,10 +3029,45 @@ mod tests {
         assert!(status.last_error.is_some());
         assert_eq!(runtime.telemetry_snapshot().upload_bps, 0);
         let supervisor = runtime.supervisor.lock().await;
-        assert!(supervisor.child.is_none());
+        assert!(!supervisor.engine_active);
+        assert!(driver.child_pid().is_none());
         assert!(supervisor.mixed_port.is_none());
         assert!(supervisor.tun_fd.is_none());
         assert!(supervisor.active_outbound_tags.is_empty());
+    }
+
+    #[tokio::test]
+    async fn profile_switch_requires_conf_and_rejects_file_symlinks() {
+        let data = tempfile::tempdir().unwrap();
+        let (runtime, _) = process_runtime(
+            data.path(),
+            "[Rule]\nFINAL,DIRECT",
+            Arc::new(TestProxy::default()),
+        );
+        let target = data.path().join("target.conf");
+        fs::write(&target, "[Rule]\nFINAL,REJECT").unwrap();
+        let profiles = data.path().join("profiles");
+        fs::write(profiles.join("other.txt"), "[Rule]\nFINAL,REJECT").unwrap();
+        assert!(runtime.switch_profile("other.txt").await.is_err());
+        let link = profiles.join("linked.conf");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(any(unix, windows))]
+        match created {
+            Ok(()) => {
+                assert!(runtime.switch_profile("linked.conf").await.is_err());
+                assert!(runtime.delete_profile("linked.conf").await.is_err());
+                assert!(runtime
+                    .save_and_apply_profile("linked.conf", "")
+                    .await
+                    .is_err());
+            }
+            #[cfg(windows)]
+            Err(error) if error.raw_os_error() == Some(1314) => {}
+            Err(error) => panic!("{error}"),
+        }
     }
 
     #[tokio::test]
@@ -2179,7 +3178,7 @@ mod tests {
         let (listener, origin) = listener().await;
         let url = format!("{origin}/rules.list?target=surge&ver=4&udp=1");
         let profile = format!("[Rule]\nRULE-SET,{url},REJECT\nFINAL,DIRECT");
-        let runtime = SurgeRuntime::new(data.path().into(), &profile).unwrap();
+        let (runtime, driver) = process_runtime(data.path(), &profile, default_platform_hooks());
         let mut events = runtime.subscribe_events();
         let server = tokio::spawn(async move {
             let (stream, initial) = request(&listener).await;
@@ -2269,7 +3268,7 @@ mod tests {
         assert!(revision_seen && completion_seen);
         let child = fake_running_child();
         let pid = child.id();
-        runtime.supervisor.lock().await.child = Some(child);
+        set_test_child(&runtime, &driver, child).await;
         let unchanged = refresh(&runtime, false).await;
         assert_eq!(
             (
@@ -2297,10 +3296,7 @@ mod tests {
             comment_changed.snapshot.items[0].last_updated_at,
             first_updated
         );
-        assert_eq!(
-            runtime.supervisor.lock().await.child.as_ref().unwrap().id(),
-            pid
-        );
+        assert_eq!(driver.child_pid(), pid);
         let meta = sidecar(data.path(), &url);
         assert_eq!(meta["active_canonical_sha256"], active);
         assert_eq!(meta["etag"], "\"v2\"");
@@ -2327,10 +3323,7 @@ mod tests {
         );
         let forced = refresh(&runtime, true).await;
         assert_eq!(forced.updated_count, 1);
-        assert_eq!(
-            runtime.supervisor.lock().await.child.as_ref().unwrap().id(),
-            pid
-        );
+        assert_eq!(driver.child_pid(), pid);
         assert_eq!(
             runtime
                 .test_rule(RuleEvalInput {
@@ -2516,9 +3509,11 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (listener, origin) = listener().await;
         let profile = format!("[Proxy Group]\nSubscribed = select, policy-path={origin}/nodes\n[Rule]\nFINAL,Subscribed");
-        let mut runtime = SurgeRuntime::new(data.path().into(), &profile).unwrap();
-        Arc::get_mut(&mut runtime).unwrap().platform =
-            Arc::new(crate::AndroidPlatformHooks::new(None));
+        let (runtime, driver) = process_runtime(
+            data.path(),
+            &profile,
+            Arc::new(crate::AndroidPlatformHooks::new(None)),
+        );
         runtime.select_policy("Subscribed", "Edge").await.unwrap();
         let store = data.path().join(SELECTED_POLICIES_FILE);
         let preferred = fs::read(&store).unwrap();
@@ -2526,7 +3521,7 @@ mod tests {
             runtime.state.read().selected_policies["Subscribed"],
             "DIRECT"
         );
-        runtime.supervisor.lock().await.child = Some(fake_running_child());
+        set_test_child(&runtime, &driver, fake_running_child()).await;
         let job = {
             let runtime = Arc::clone(&runtime);
             tokio::spawn(async move { refresh(&runtime, false).await })
@@ -2547,7 +3542,8 @@ mod tests {
             ),
             (1, 2, false)
         );
-        assert!(runtime.supervisor.lock().await.child.is_none());
+        assert!(!runtime.supervisor.lock().await.engine_active);
+        assert!(driver.child_pid().is_none());
         assert_eq!(runtime.state.read().selected_policies["Subscribed"], "Edge");
         assert_eq!(fs::read(store).unwrap(), preferred);
     }
@@ -2558,7 +3554,7 @@ mod tests {
         let (listener, origin) = listener().await;
         let url = format!("{origin}/rule.list");
         let profile = format!("[Rule]\nRULE-SET,{url},REJECT\nFINAL,DIRECT");
-        let runtime = SurgeRuntime::new(data.path().into(), &profile).unwrap();
+        let (runtime, driver) = process_runtime(data.path(), &profile, default_platform_hooks());
         let server = tokio::spawn(async move {
             let (stream, _) = request(&listener).await;
             reply(stream, "200 OK", "", "DOMAIN,old.example").await;
@@ -2580,7 +3576,7 @@ mod tests {
         fs::copy(std::env::current_exe().unwrap(), &bin).unwrap();
         let child = fake_running_child();
         let pid = child.id();
-        runtime.supervisor.lock().await.child = Some(child);
+        set_test_child(&runtime, &driver, child).await;
         let result = refresh(&runtime, false).await;
         assert_eq!(
             (
@@ -2598,12 +3594,9 @@ mod tests {
             sidecar(data.path(), &url)["active_canonical_sha256"],
             meta["active_canonical_sha256"]
         );
-        assert_eq!(
-            runtime.supervisor.lock().await.child.as_ref().unwrap().id(),
-            pid
-        );
+        assert_eq!(driver.child_pid(), pid);
         let cached = runtime.state.read().cached_rulesets.clone();
-        assert_eq!(cached[&url].domains, ["old.example"]);
+        assert!(cached[&url].domains.contains("old.example"));
         assert_eq!(
             fs::read_dir(ruleset::remote_ruleset_dir(data.path()))
                 .unwrap()
@@ -2625,7 +3618,7 @@ mod tests {
         );
         assert_eq!(
             runtime.state.read().cached_rulesets[&url].domains,
-            ["after-stop.example"]
+            ["after-stop.example".to_owned()].into()
         );
         assert_ne!(
             sidecar(data.path(), &url)["active_canonical_sha256"],
@@ -2638,6 +3631,69 @@ mod tests {
             2
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local sing-box binary in SURGE_TEST_SING_BOX"]
+    async fn real_kernel_resolves_exact_and_wildcard_static_hosts() {
+        let data = tempfile::tempdir().unwrap();
+        let bin_dir = crate::installer::managed_bin_dir(data.path());
+        fs::create_dir_all(&bin_dir).unwrap();
+        let binary = std::env::var_os("SURGE_TEST_SING_BOX").unwrap();
+        let bin = bin_dir.join(if cfg!(windows) {
+            "sing-box.exe"
+        } else {
+            "sing-box"
+        });
+        if fs::hard_link(&binary, &bin).is_err() {
+            fs::copy(&binary, &bin).unwrap();
+        }
+
+        let (origin, _) = listener().await;
+        let upstream_port = origin.local_addr().unwrap().port();
+        let mixed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks = TcpListener::bind("127.0.0.1:0").unwrap();
+        let controller = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mixed_addr = mixed.local_addr().unwrap();
+        let controller_addr = controller.local_addr().unwrap();
+        let conf = format!(
+            "[General]\nhttp-listen={mixed_addr}\nsocks5-listen={}\n\
+             [Host]\nexact.example.test=127.0.0.1\n*.example.test=127.0.0.2\n*.wild.example.test=127.0.0.1\n\
+             [Rule]\nIP-CIDR,127.0.0.1/32,DIRECT\nFINAL,REJECT",
+            socks.local_addr().unwrap(),
+        );
+        let (runtime, _) = process_runtime(data.path(), &conf, Arc::new(TestProxy::default()));
+        runtime.state.write().controller_addr = controller_addr.to_string();
+        drop((mixed, socks, controller));
+        let server = tokio::spawn(async move {
+            for path in ["/exact", "/wildcard"] {
+                let (stream, headers) = request(&origin).await;
+                assert!(headers.starts_with(&format!("get {path} ")), "{headers}");
+                reply(stream, "200 OK", "", path).await;
+            }
+        });
+        assert!(runtime.start_engine().await.unwrap().engine_running);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(format!("http://{mixed_addr}")).unwrap())
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap();
+        for (host, path) in [
+            ("exact.example.test", "/exact"),
+            ("name.wild.example.test", "/wildcard"),
+        ] {
+            let response = client
+                .get(format!("http://{host}:{upstream_port}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert_eq!(response.text().await.unwrap(), path);
+        }
+        server.await.unwrap();
+        runtime.stop_engine().await.unwrap();
     }
 
     #[tokio::test]
@@ -2670,8 +3726,8 @@ mod tests {
              [Proxy Group]\nNodes = select, policy-path={origin}/nodes\n\
              [Rule]\nDOMAIN-SET,{origin}/rules,REJECT\nFINAL,Nodes"
         );
-        let mut runtime = SurgeRuntime::new(data.path().into(), &config).unwrap();
-        Arc::get_mut(&mut runtime).unwrap().platform = Arc::new(TestProxy::default());
+        let (runtime, driver) =
+            process_runtime(data.path(), &config, Arc::new(TestProxy::default()));
         runtime.state.write().controller_addr = controller.to_string();
         let mut events = runtime.subscribe_events();
         drop(ports);
@@ -2737,10 +3793,12 @@ mod tests {
         );
         let summary = runtime.current_profile_summary();
         assert_eq!(summary.profile_revision, startup.profile_revision);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&summary.compiled_singbox_json).unwrap(),
-            generated
-        );
+        let preview: serde_json::Value =
+            serde_json::from_str(&summary.compiled_singbox_json).unwrap();
+        assert_eq!(preview["experimental"]["clash_api"]["secret"], "<redacted>");
+        let mut expected_preview = generated.clone();
+        expected_preview["experimental"]["clash_api"]["secret"] = serde_json::json!("<redacted>");
+        assert_eq!(preview, expected_preview);
         assert_eq!(
             runtime
                 .test_rule(RuleEvalInput {
@@ -2750,7 +3808,7 @@ mod tests {
                 .final_leaf_policy,
             "REJECT"
         );
-        let pid = runtime.supervisor.lock().await.child.as_ref().unwrap().id();
+        let pid = driver.child_pid();
         let conditional = refresh(&runtime, false).await;
         assert_eq!(
             (
@@ -2760,10 +3818,7 @@ mod tests {
             ),
             (2, 2, false)
         );
-        assert_eq!(
-            runtime.supervisor.lock().await.child.as_ref().unwrap().id(),
-            pid
-        );
+        assert_eq!(driver.child_pid(), pid);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
@@ -2772,7 +3827,7 @@ mod tests {
             let rules_url = format!("{origin}/rules");
             let previous_meta = sidecar(data.path(), &rules_url);
             let previous_config = fs::read(&config_path).unwrap();
-            runtime.platform.set_system_proxy(true, "", &[]).unwrap();
+            own_test_proxy(&runtime);
             // Allow the old config to be read while preventing atomic replacement.
             let locked_config = fs::OpenOptions::new()
                 .read(true)
@@ -2816,7 +3871,26 @@ mod tests {
                 "REJECT"
             );
         }
-        assert!(!runtime.stop_engine().await.unwrap().engine_running);
+        let ports = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let next_mixed = ports.local_addr().unwrap();
+        let changed = config
+            .replace(
+                &format!("http-listen={mixed}"),
+                &format!("http-listen={next_mixed}"),
+            )
+            .replace("[General]", "[General]\nskip-proxy=*.guard.test");
+        drop(ports);
+        runtime.set_system_proxy(true).await.unwrap();
+        runtime
+            .save_and_apply_profile("changed", &changed)
+            .await
+            .unwrap();
+        let proxy = runtime.platform.get_system_proxy().unwrap();
+        assert_eq!(proxy.server, next_mixed.to_string());
+        assert_eq!(proxy.bypass, "*.guard.test");
+        let stopped = runtime.stop_engine().await.unwrap();
+        assert!(!stopped.engine_running);
+        assert!(!stopped.system_proxy.enabled);
         server.await.unwrap();
     }
 

@@ -1,0 +1,35 @@
+[package]
+name = "surge-uniffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "surge_uniffi"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = ["quickjs"]
+quickjs = ["surge-engine/quickjs"]
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+anyhow.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+surge-conf = { path = "../surge-conf" }
+surge-engine = { path = "../surge-engine", default-features = false }
+surge-mitm = { path = "../surge-mitm", default-features = false }
+thiserror.workspace = true
+tokio.workspace = true
+uniffi = { version = "0.29", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+x509-parser.workspace = true
