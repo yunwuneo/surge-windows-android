@@ -51,8 +51,8 @@ fun SurgeCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.()
 }
 
 @Composable
-fun SurgeGroupedList(content: @Composable ColumnScope.() -> Unit) {
-    Surface(Modifier.fillMaxWidth(), MaterialTheme.shapes.large, LocalSurgeColors.current.surface,
+fun SurgeGroupedList(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Surface(modifier.fillMaxWidth(), MaterialTheme.shapes.large, LocalSurgeColors.current.surface,
         tonalElevation = 0.dp) {
         Column(content = content)
     }
@@ -63,6 +63,7 @@ fun SurgeRow(
     title: String, subtitle: String? = null, trailing: String? = null,
     startIndent: Dp = 0.dp,
     trailingIcon: ImageVector = Icons.Filled.ChevronRight, trailingIconLabel: String? = null,
+    trailingContent: (@Composable () -> Unit)? = null,
     onClick: (() -> Unit)? = null,
 ) {
     val click = if (onClick == null) Modifier else Modifier.clickable(onClick = onClick)
@@ -77,6 +78,7 @@ fun SurgeRow(
             if (!subtitle.isNullOrBlank()) SecondaryText(subtitle)
         }
         if (trailing != null) SecondaryText(trailing, Modifier.widthIn(max = 140.dp))
+        trailingContent?.invoke()
         if (onClick != null) Icon(trailingIcon, trailingIconLabel, Modifier.size(18.dp), tint = LocalSurgeColors.current.secondary)
     }
 }

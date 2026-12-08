@@ -47,12 +47,14 @@ private enum class Tab(val route: String, val label: String, val icon: ImageVect
 
 private const val PROFILES = "profiles"
 private const val MITM = "mitm"
+private const val ABOUT = "about"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SurgeApp(
     state: SurgeUiState, runtime: SurgeRuntimeHolder, toggleVpn: () -> Unit,
     openVpnSettings: () -> Unit, notificationPermissionMissing: Boolean, requestNotifications: () -> Unit,
+    onReviewWelcome: () -> Unit,
 ) {
     val colors = LocalSurgeColors.current
     val reducedMotion = LocalReducedMotion.current
@@ -62,9 +64,10 @@ fun SurgeApp(
     val title = when (route) {
         PROFILES -> "配置与模块"
         MITM -> "MITM 与脚本"
+        ABOUT -> ABOUT_DISCLAIMER_TITLE
         else -> Tab.entries.firstOrNull { it.route == route }?.label ?: Tab.OVERVIEW.label
     }
-    val subPage = route == PROFILES || route == MITM
+    val subPage = route == PROFILES || route == MITM || route == ABOUT
     val snackbar = remember { SnackbarHostState() }
     val snackbarScope = rememberCoroutineScope()
     val feedback: (String) -> Unit = remember(snackbar, snackbarScope) {
@@ -117,7 +120,7 @@ fun SurgeApp(
                     }
                 },
                 actions = {
-                    if (route != null && route != Tab.OVERVIEW.route) {
+                    if (route != null && route != Tab.OVERVIEW.route && route != ABOUT) {
                         Surface(onClick = { quickControl = true },
                             modifier = Modifier.padding(end = 12.dp).sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                             shape = CircleShape, color = colors.surface,
@@ -195,12 +198,18 @@ fun SurgeApp(
                         RulesScreen(state, runtime, ruleSeed, ruleEntry) { requests(it) }
                     }
                     composable(Tab.CONFIG.route) {
-                        ConfigHubScreen(state, runtime, { navigation.navigate(PROFILES) }, { navigation.navigate(MITM) })
+                        ConfigHubScreen(
+                            state, runtime,
+                            profiles = { navigation.navigate(PROFILES) },
+                            mitm = { navigation.navigate(MITM) },
+                            about = { navigation.navigate(ABOUT) },
+                        )
                     }
                     composable(PROFILES) {
                         ProfilesModulesScreen(state, runtime, { navigation.popBackStack() }) { profileBack = it }
                     }
                     composable(MITM) { MitmScriptsScreen(state, runtime) { requests("", it) } }
+                    composable(ABOUT) { AboutScreen(onReviewWelcome = onReviewWelcome) }
                 }
             }
         }

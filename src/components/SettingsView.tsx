@@ -1,13 +1,15 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Copy, Download, FileCode2, FolderOpen, Monitor, RotateCw, Save, Shield } from "lucide-react";
+import { BookOpen, Copy, Download, FileCode2, FolderOpen, Monitor, Radio, RotateCw, Save, Shield, TriangleAlert } from "lucide-react";
 import { surgeBridge } from "../lib/bridge";
 import { readHostSection, replaceHostSection, updateGeneralKeys, updateMitmKeys } from "../lib/confEditor";
 import { DEFAULT_DASHBOARD_LAYOUT, type DashboardLayoutPrefs } from "../lib/dashboardLayout";
+import { DISCLAIMER_HEADING, DISCLAIMER_SUMMARY, UNOFFICIAL_BADGE_FULL, UNOFFICIAL_BADGE_SHORT } from "../lib/disclaimer";
 import { downloadText } from "../lib/download";
 import { formatExactTime, formatInterval, sanitizeRemoteText, sanitizeRemoteUrl } from "../lib/format";
 import { SETTINGS_SECTIONS, type SettingsSection } from "../lib/settingsNavigation";
 import type { ThemePreference } from "../lib/theme";
 import type { DesktopPreferences, ExternalResourcesSnapshot, ProfileSummary, RuntimeStatus } from "../types/surge";
+import { DisclaimerPoints } from "./DisclaimerPoints";
 import { THEME_OPTIONS } from "./Sidebar";
 import {
   DnsSettings, GENERAL_KEYS, MITM_KEYS, MitmProfileSettings, NetworkSettings, ProbeSettings, parseListener,
@@ -48,6 +50,7 @@ interface SettingsViewProps {
   appVersion: string | null;
   updateAvailable: boolean;
   onCheckForUpdates: () => void;
+  onOpenWelcome: () => void;
 }
 
 type SettingsDraft = {
@@ -427,7 +430,7 @@ function CaptureSettings({ status, runtimeBusy, onOpenCa, onToggleMitm, onToggle
 }
 
 function AboutSettings(props: SettingsViewProps) {
-  const { status, runtimeBusy, onInstallKernel, onDetectKernel, appVersion, updateAvailable, onCheckForUpdates } = props;
+  const { status, runtimeBusy, onInstallKernel, onDetectKernel, appVersion, updateAvailable, onCheckForUpdates, onOpenWelcome } = props;
   const showToast = useToast();
   const run = async (action: () => Promise<void>, success?: string) => {
     try {
@@ -439,6 +442,47 @@ function AboutSettings(props: SettingsViewProps) {
   };
   return (
     <>
+      <Section title="重要声明与免责">
+        <div className="overflow-hidden rounded-xl border border-orange/30 bg-surface shadow-card forced-colors:border-[Mark]">
+          <div className="flex items-start gap-2.5 border-b border-orange/30 bg-orange/10 px-3.5 py-2.5">
+            <TriangleAlert className="mt-0.5 size-4 shrink-0 text-orange-fg" aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <h3 className="text-body font-semibold text-orange-fg">{DISCLAIMER_HEADING}</h3>
+                <Tag tone="orange">{UNOFFICIAL_BADGE_FULL}</Tag>
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-primary select-text">{DISCLAIMER_SUMMARY}</p>
+            </div>
+          </div>
+          <DisclaimerPoints compact />
+          <div className="flex flex-wrap items-center gap-2 border-t border-separator bg-surface-subtle px-3.5 py-2">
+            <span className="text-caption text-secondary">首次启动时已展示完整声明</span>
+            <Button icon={<BookOpen className="size-3" aria-hidden="true" />} onClick={onOpenWelcome} className="ml-auto">
+              重新查看欢迎页与免责声明
+            </Button>
+          </div>
+        </div>
+      </Section>
+      <Section title="版本与项目信息">
+        <GroupedList>
+          <Row
+            icon={<span className="grid size-7 shrink-0 place-items-center rounded-lg bg-selected-soft text-accent-fg"><Radio className="size-4" aria-hidden="true" /></span>}
+            label="Surge for Windows"
+            sub={`${appVersion ? `v${appVersion}` : "版本未知"} · 独立第三方开源项目（非正版 Surge）`}
+            trailing={<>
+              <Tag tone="orange">{UNOFFICIAL_BADGE_SHORT}</Tag>
+              <Tag mono>beta</Tag>
+              {updateAvailable && <Tag tone="accent">发现新版本</Tag>}
+            </>}
+          />
+          <Row label="项目性质与许可" sub="社区独立开源 · 仅兼容 Surge 配置语法，与 NSSurge 官方无关" trailing={<Tag mono>MIT License</Tag>} />
+          <PreferenceRow {...props} name="autoCheckUpdates" label="后台静默检查更新" description="启动后检查 beta 渠道的新版本" />
+          <div className="flex flex-wrap gap-2 px-3.5 py-2">
+            <Button onClick={onCheckForUpdates}>立即检查更新</Button>
+            <Button onClick={() => void run(surgeBridge.openUpdatePortal)}>打开下载门户</Button>
+          </div>
+        </GroupedList>
+      </Section>
       <Section title="代理内核">
         <GroupedList>
           <Row icon={<FileCode2 className="size-4 text-secondary" />} label="sing-box" sub={status.kernel.version ?? "未检测到版本"} trailing={
@@ -457,16 +501,12 @@ function AboutSettings(props: SettingsViewProps) {
           </>} />
         </GroupedList>
       </Section>
-      <Section title="版本与更新">
+      <Section title="开源组件与致谢" footer="以上项目及商标均归各自权利人所有；本项目遵循 MIT 许可证发布">
         <GroupedList>
-          <Row label="Surge for Windows" sub={appVersion ? "v" + appVersion : "版本未知"} trailing={
-            <><Tag mono>beta</Tag>{updateAvailable && <Tag tone="accent">发现新版本</Tag>}</>
-          } />
-          <PreferenceRow {...props} name="autoCheckUpdates" label="后台静默检查更新" description="启动后检查 beta 渠道的新版本" />
-          <div className="flex flex-wrap gap-2 px-3.5 py-2">
-            <Button onClick={onCheckForUpdates}>立即检查更新</Button>
-            <Button onClick={() => void run(surgeBridge.openUpdatePortal)}>打开下载门户</Button>
-          </div>
+          <Row label="sing-box" sub="代理数据面内核" trailing={<Tag mono>GPL-3.0-or-later</Tag>} />
+          <Row label="Tauri v2 / React" sub="桌面应用框架与用户界面库" trailing={<><Tag mono>Apache-2.0 OR MIT</Tag><Tag mono>MIT</Tag></>} />
+          <Row label="QuickJS (rquickjs)" sub="通过 rquickjs 执行 JavaScript 脚本" trailing={<Tag mono>MIT</Tag>} />
+          <Row label="WinTun" sub="由 sing-box 调用的 Windows TUN 驱动，预编译 DLL 使用独立许可" trailing={<Tag mono>GPL-2.0 源码</Tag>} />
         </GroupedList>
       </Section>
       <Section title="键盘快捷键">

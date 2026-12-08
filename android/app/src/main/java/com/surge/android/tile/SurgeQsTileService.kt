@@ -8,11 +8,11 @@ import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
-import com.surge.android.MainActivity
 import com.surge.android.R
 import com.surge.android.core.SurgeRuntimeHolder
 import com.surge.android.core.SurgeUiState
 import com.surge.android.core.label
+import com.surge.android.ui.components.isDisclaimerAccepted
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -50,8 +50,9 @@ class SurgeQsTileService : TileService() {
 
     private fun toggle() {
         val ui = runtime.state.value
-        if (ui.loading || ui.connecting || ui.status == null) return
         when {
+            !ui.vpnRunning && !isDisclaimerAccepted(this) -> requestAuthorization()
+            ui.loading || ui.connecting || ui.status == null -> return
             ui.vpnRunning -> runtime.stopVpn()
             VpnService.prepare(this) == null -> runtime.startVpn()
             else -> requestAuthorization()
@@ -61,8 +62,7 @@ class SurgeQsTileService : TileService() {
     @SuppressLint("StartActivityAndCollapseDeprecated")
     @Suppress("DEPRECATION")
     private fun requestAuthorization() {
-        val intent = Intent(this, MainActivity::class.java).setAction(MainActivity.ACTION_EXPLAIN_VPN)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val intent = Intent(this, VpnTileEntryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startActivityAndCollapse(PendingIntent.getActivity(this, 20, intent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
@@ -74,7 +74,9 @@ class SurgeQsTileService : TileService() {
 
     private fun updateTile(state: SurgeUiState) {
         val tile = qsTile ?: return
+        val needsDisclaimer = !state.vpnRunning && !isDisclaimerAccepted(this)
         tile.state = when {
+            needsDisclaimer -> Tile.STATE_INACTIVE
             state.loading || state.connecting || state.status == null -> Tile.STATE_UNAVAILABLE
             state.vpnRunning -> Tile.STATE_ACTIVE
             else -> Tile.STATE_INACTIVE
@@ -82,6 +84,7 @@ class SurgeQsTileService : TileService() {
         tile.icon = Icon.createWithResource(this, if (state.vpnRunning) R.drawable.ic_qs_surge_on else R.drawable.ic_qs_surge_off)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when {
+                needsDisclaimer -> "需要确认免责声明"
                 state.loading -> "初始化中"
                 state.connecting -> "连接中"
                 state.vpnRunning -> state.status?.outboundMode?.label()

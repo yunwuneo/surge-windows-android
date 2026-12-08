@@ -1,5 +1,12 @@
 # Surge for Android
 
+> [!WARNING]
+> **非官方开源声明**：本 Android 客户端为独立第三方开源社区项目，基于 `sing-box (libbox)` 内核，仅兼容 Surge 配置语法，**与正版 Surge / NSSurge 及其开发者 Yachen Liu 无任何关系**。请勿向正版 Surge 官方渠道寻求支持。
+>
+> *Unofficial open-source project powered by `sing-box (libbox)`. Not affiliated with or endorsed by official Surge / NSSurge or Yachen Liu.*
+>
+> 完整条款请阅读根目录 [免责声明与商标声明](../README.md#免责声明与商标声明--disclaimer--trademark-notice)。
+
 Android 客户端使用 Jetpack Compose 和 Material 3，支持 Android 8.0 至 15（API 26–35）。它与 Windows 客户端共用 Rust 配置引擎、规则追踪、外部资源、请求检查与 MITM 逻辑。首次启动读取仓库的 [默认配置](../profiles/default.conf)。
 
 - `:app` 提供五个主界面、证书安装向导和系统快捷设置磁贴。

@@ -3,6 +3,7 @@ import {
   Activity, ArrowDown, ArrowUp, Check, ChevronDown, FileCode2, Gauge, GitFork, Layers,
   Monitor, Moon, Play, Radio, RotateCw, Search, Settings, Shield, Square, Sun, type LucideIcon,
 } from "lucide-react";
+import { SIDEBAR_UNOFFICIAL_SUBTITLE } from "../lib/disclaimer";
 import { formatBytes, formatSpeed } from "../lib/format";
 import type { ThemePreference } from "../lib/theme";
 import type { NavTab, OutboundMode, RuntimeStatus, TelemetrySnapshot } from "../types/surge";
@@ -28,6 +29,7 @@ interface SidebarProps {
   onSwitchProfile: (profile: string) => void;
   onOpenCommands: () => void;
   onCheckForUpdates: () => void;
+  onOpenWelcome: () => void;
   onToggleEngine: () => void;
   onRestartEngine: () => void;
   onChangeMode: (mode: OutboundMode) => void;
@@ -73,7 +75,7 @@ export const NAV_ITEMS: NavItem[] = [
 export function Sidebar({
   activeTab, onSelectTab, status, telemetry, resourceIssue, busyAction, mitmBusy, mitmHostCount,
   scriptErrorCount, appVersion, updateAvailable, theme, onThemeChange, profileList, onSwitchProfile,
-  onOpenCommands, onCheckForUpdates, onToggleEngine, onRestartEngine, onChangeMode,
+  onOpenCommands, onCheckForUpdates, onOpenWelcome, onToggleEngine, onRestartEngine, onChangeMode,
   onToggleSystemProxy, onToggleTun, onToggleMitm,
 }: SidebarProps) {
   const profileMenuId = useId();
@@ -88,23 +90,35 @@ export function Sidebar({
     <aside className="flex w-[236px] shrink-0 flex-col text-sidebar-title">
       <div className="shrink-0 px-3.5 pt-3.5 pb-2">
         <div className="flex items-center gap-2">
-          <span className="flex size-7 items-center justify-center rounded-lg bg-selected-soft text-accent-fg">
+          <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-selected-soft text-accent-fg">
             <Radio className="size-4" aria-hidden="true" />
           </span>
-          <div className="min-w-0 flex-1 truncate font-display text-body font-semibold">Surge</div>
-          {status.engineRunning && (
-            <Button variant="plain" square title="重启内核" aria-label="重启内核" disabled={busy} onClick={onRestartEngine}>
-              <RotateCw className="size-3.5" aria-hidden="true" />
+          <div className="min-w-0 flex-1">
+            <div className="truncate font-display text-body leading-[15px] font-semibold">Surge</div>
+            <button
+              type="button"
+              onClick={onOpenWelcome}
+              title="非官方独立开源项目，与正版 Surge 无任何关系（点击查看声明）"
+              className="block max-w-full truncate rounded-sm text-left text-caption leading-[13px] font-medium text-orange-fg hover:underline focus-visible:outline-2 focus-visible:outline-accent"
+            >
+              {SIDEBAR_UNOFFICIAL_SUBTITLE}
+            </button>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            {status.engineRunning && (
+              <Button variant="plain" square title="重启内核" aria-label="重启内核" disabled={busy} onClick={onRestartEngine}>
+                <RotateCw className="size-3.5" aria-hidden="true" />
+              </Button>
+            )}
+            <Button
+              variant={status.engineRunning ? "secondary" : "primary"}
+              disabled={busy}
+              onClick={onToggleEngine}
+              icon={status.engineRunning ? <Square className="size-2.5" /> : <Play className="size-2.5 fill-current" />}
+            >
+              {status.engineRunning ? "停止" : "启动"}
             </Button>
-          )}
-          <Button
-            variant={status.engineRunning ? "secondary" : "primary"}
-            disabled={busy}
-            onClick={onToggleEngine}
-            icon={status.engineRunning ? <Square className="size-2.5" /> : <Play className="size-2.5 fill-current" />}
-          >
-            {status.engineRunning ? "停止" : "启动"}
-          </Button>
+          </div>
         </div>
 
         <div className="mt-1.5 flex items-center gap-1.5 text-xs text-sidebar-header">

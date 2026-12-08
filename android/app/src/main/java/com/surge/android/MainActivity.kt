@@ -13,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -22,16 +23,23 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.surge.android.core.SurgeRuntimeHolder
+import com.surge.android.tile.EXTRA_VPN_TILE_TOKEN
+import com.surge.android.tile.PendingVpnIntro
+import com.surge.android.tile.vpnTileLaunch
 import com.surge.android.ui.SurgeApp
 import com.surge.android.ui.components.SecondaryText
 import com.surge.android.ui.components.SurgeButton
 import com.surge.android.ui.components.SurgeCard
+import com.surge.android.ui.components.isDisclaimerAccepted
+import com.surge.android.ui.components.markDisclaimerAccepted
+import com.surge.android.ui.screens.WelcomeScreen
 import com.surge.android.ui.theme.LocalSurgeColors
 import com.surge.android.ui.theme.SurgeTheme
 import com.surge.android.ui.theme.surgeDarkTheme
@@ -40,12 +48,14 @@ import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
     private val runtime by lazy { SurgeRuntimeHolder.get(applicationContext) }
-    private var tileRequest by mutableIntStateOf(0)
+    private val pendingVpnIntro by viewModels<PendingVpnIntro>()
+    private var disclaimerAccepted by mutableStateOf(false)
     private var notificationMissing by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        acceptIntent(intent)
+        disclaimerAccepted = isDisclaimerAccepted(this)
+        acceptTileRequest(intent)
         val initialThemeMode = runtime.state.value.themeMode
         setContent {
             val themeModes = remember { runtime.state.map { it.themeMode }.distinctUntilChanged() }
@@ -65,17 +75,21 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        acceptIntent(intent)
+        acceptTileRequest(intent)
     }
 
     override fun onResume() {
         super.onResume()
+        disclaimerAccepted = isDisclaimerAccepted(this)
         runtime.refreshVpnPermission()
         notificationMissing = missingNotificationPermission()
     }
 
-    private fun acceptIntent(intent: Intent?) {
-        if (intent?.action == ACTION_EXPLAIN_VPN) tileRequest++
+    private fun acceptTileRequest(intent: Intent?) {
+        val token = runCatching { intent?.getStringExtra(EXTRA_VPN_TILE_TOKEN) }.getOrNull()
+        if (intent != null && vpnTileLaunch.consumeToken(token, intent.flags)) {
+            pendingVpnIntro.request()
+        }
     }
 
     private fun missingNotificationPermission() =
@@ -88,8 +102,8 @@ class MainActivity : ComponentActivity() {
         val state by runtime.state.collectAsStateWithLifecycle()
         val context = LocalContext.current
         val preferences = remember { getPreferences(MODE_PRIVATE) }
+        var reviewWelcome by rememberSaveable { mutableStateOf(false) }
         var intro by rememberSaveable { mutableStateOf(false) }
-        var handledTileRequest by rememberSaveable { mutableIntStateOf(0) }
         var promptedNotifications by rememberSaveable {
             mutableStateOf(preferences.getBoolean("notifications-prompted", false))
         }
@@ -112,39 +126,71 @@ class MainActivity : ComponentActivity() {
             }.onFailure { runtime.reportVpnPermissionDenied() }
         }
 
-        LaunchedEffect(tileRequest) {
-            if (tileRequest > handledTileRequest) {
-                handledTileRequest = tileRequest
-                intro = true
+        LaunchedEffect(disclaimerAccepted, reviewWelcome, pendingVpnIntro.pending) {
+            if (pendingVpnIntro.consumeIfReady(disclaimerAccepted, reviewWelcome) && !runtime.state.value.vpnRunning) {
+                if (VpnService.prepare(context) == null) runtime.startVpn()
+                else intro = true
             }
         }
 
-        SurgeApp(
-            state, runtime, toggleVpn = {
-                if (state.vpnRunning) runtime.stopVpn()
-                else if (VpnService.prepare(context) != null && !preferences.getBoolean("vpn-intro", false)) intro = true
-                else prepareVpn()
-            },
-            openVpnSettings = {
-                runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
-                    .onFailure { runtime.reportError("无法打开系统 VPN 设置。") }
-            },
-            notificationPermissionMissing = notificationMissing,
-            requestNotifications = {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    val permission = Manifest.permission.POST_NOTIFICATIONS
-                    if (promptedNotifications && !ActivityCompat.shouldShowRequestPermissionRationale(this, permission)) {
-                        runCatching {
-                            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
-                        }.onFailure { runtime.reportError("无法打开系统通知设置。") }
-                    } else {
-                        notifications.launch(permission)
-                    }
+        if (!disclaimerAccepted) {
+            WelcomeScreen(
+                isReview = false,
+                versionName = BuildConfig.VERSION_NAME,
+                onAccept = {
+                    markDisclaimerAccepted(context)
+                    disclaimerAccepted = true
+                },
+                onClose = {},
+            )
+            return
+        }
+
+        Box(Modifier.fillMaxSize()) {
+            // Keep the navigation state, including the About list, while the review page covers it.
+            Box(Modifier.fillMaxSize().layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                layout(placeable.width, placeable.height) {
+                    if (!reviewWelcome) placeable.placeRelative(0, 0)
                 }
-            },
-        )
-        if (intro) {
+            }) {
+                SurgeApp(
+                    state, runtime, toggleVpn = {
+                        if (state.vpnRunning) runtime.stopVpn()
+                        else if (VpnService.prepare(context) != null && !preferences.getBoolean("vpn-intro", false)) intro = true
+                        else prepareVpn()
+                    },
+                    openVpnSettings = {
+                        runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
+                            .onFailure { runtime.reportError("无法打开系统 VPN 设置。") }
+                    },
+                    notificationPermissionMissing = notificationMissing,
+                    requestNotifications = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val permission = Manifest.permission.POST_NOTIFICATIONS
+                            if (promptedNotifications && !ActivityCompat.shouldShowRequestPermissionRationale(this@MainActivity, permission)) {
+                                runCatching {
+                                    startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                        .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                                }.onFailure { runtime.reportError("无法打开系统通知设置。") }
+                            } else {
+                                notifications.launch(permission)
+                            }
+                        }
+                    },
+                    onReviewWelcome = { reviewWelcome = true },
+                )
+            }
+            if (reviewWelcome) {
+                WelcomeScreen(
+                    isReview = true,
+                    versionName = BuildConfig.VERSION_NAME,
+                    onAccept = {},
+                    onClose = { reviewWelcome = false },
+                )
+            }
+        }
+        if (intro && !reviewWelcome) {
             ModalBottomSheet({ intro = false }, containerColor = LocalSurgeColors.current.backdrop, tonalElevation = 0.dp) {
                 SurgeCard(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
                     Text("允许 Surge 建立 VPN", style = MaterialTheme.typography.titleLarge)
@@ -161,9 +207,5 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-    }
-
-    companion object {
-        const val ACTION_EXPLAIN_VPN = "com.surge.android.action.EXPLAIN_VPN"
     }
 }

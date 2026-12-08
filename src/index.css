@@ -284,6 +284,11 @@ dialog::backdrop {
   animation: backdrop-in 140ms ease-out;
 }
 
+dialog.welcome-dialog-onboarding::backdrop {
+  background: light-dark(rgb(15 23 42 / 48%), rgb(0 0 0 / 68%));
+  backdrop-filter: blur(8px);
+}
+
 .native-select {
   appearance: none;
   color-scheme: inherit;

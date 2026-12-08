@@ -15,6 +15,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -26,11 +27,15 @@ import com.surge.android.core.SurgeRuntimeHolder
 import com.surge.android.core.SurgeThemeMode
 import com.surge.android.core.SurgeUiState
 import com.surge.android.ui.components.*
+import com.surge.android.ui.theme.LocalSurgeColors
 import com.surge.android.update.DownloadProgress
 import com.surge.android.update.InstallResult
 
 @Composable
-fun ConfigHubScreen(state: SurgeUiState, runtime: SurgeRuntimeHolder, profiles: () -> Unit, mitm: () -> Unit) {
+fun ConfigHubScreen(
+    state: SurgeUiState, runtime: SurgeRuntimeHolder,
+    profiles: () -> Unit, mitm: () -> Unit, about: () -> Unit,
+) {
     val action = rememberSurgeAction(runtime)
     val context = LocalContext.current
     val updater: AppUpdateViewModel = viewModel { AppUpdateViewModel(context.applicationContext as Application) }
@@ -74,6 +79,18 @@ fun ConfigHubScreen(state: SurgeUiState, runtime: SurgeRuntimeHolder, profiles: 
             )
         }
         item {
+            SurgeSection("关于与声明") {
+                SurgeGroupedList {
+                    SurgeRow(
+                        title = ABOUT_DISCLAIMER_TITLE,
+                        subtitle = "独立第三方开源项目 · 与正版 Surge 无任何关系",
+                        trailingContent = { DisclaimerBadge(DISCLAIMER_BADGE_SHORT) },
+                        onClick = about,
+                    )
+                }
+            }
+        }
+        item {
             SurgeSection("分应用绕过") {
                 SurgeCard {
                     SecondaryText("Surge 自动绕过自身流量。使用 PACKAGE-NAME 规则可按应用包名选择出站策略。")
@@ -90,6 +107,13 @@ fun ConfigHubScreen(state: SurgeUiState, runtime: SurgeRuntimeHolder, profiles: 
                     SecondaryText("使用模拟流量浏览请求、策略与规则。")
                 }
             }
+        }
+        item {
+            Text(
+                "$ANDROID_APP_TITLE v${BuildConfig.VERSION_NAME} · 非官方社区开源项目 · MIT",
+                Modifier.fillMaxWidth(), color = LocalSurgeColors.current.secondary,
+                style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
+            )
         }
     }
 }

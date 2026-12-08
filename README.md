@@ -1,6 +1,13 @@
 # Surge for Windows and Android
 
-一个面向 Windows 和 Android 的 **Surge 生态兼容客户端**。
+> [!WARNING]
+> **重要声明：本项目为独立开发的非官方第三方开源项目，与正版 Surge / NSSurge（iOS / macOS / tvOS）及其开发者 Yachen Liu 没有任何隶属、授权、赞助或合作关系。**
+>
+> **Important Notice:** This is an independent, unofficial open-source community project and is **NOT** affiliated with, endorsed by, sponsored by, or connected to the official **Surge / NSSurge** software or its developer **Yachen Liu** in any way.
+>
+> 请勿就本项目向正版 Surge 官方渠道寻求技术支持。完整条款请参阅文末 [免责声明与商标声明](#免责声明与商标声明--disclaimer--trademark-notice)。
+
+一个**独立、非官方的第三方开源**客户端，面向 Windows 和 Android 平台提供 **Surge 配置语法兼容**能力（基于开源 `sing-box` 内核，与正版 Surge / NSSurge 无任何关系）。
 
 Windows 的 Tauri v2 / React 客户端和 Android 的 Jetpack Compose 客户端共用 Rust 控制面及开源 `sing-box` 数据面。
 
@@ -60,3 +67,23 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\vmware\Build-S
 启动客户端后：
 1. 如果本机 `PATH` 或应用数据目录尚未安装 `sing-box.exe`，可在 **概览 (Overview)** 页直接点击 **「一键下载官方 sing-box 内核」**，或手动将 `sing-box.exe` 放入应用数据目录 `runtime-data/bin/`。
 2. 即使尚未启动底层内核，依然可以离线编辑导入 `.conf` / `.sgmodule`、使用 **规则测试器**、查看编译后的 `sing-box` 配置，或开启 **演示流量流** 预览请求追踪体验。
+
+## 免责声明与商标声明 / Disclaimer & Trademark Notice
+
+### 中文声明
+
+1. **非官方独立项目**：本项目（Surge for Windows & Android）是由社区独立开发与维护的第三方开源项目，与正版 **Surge / NSSurge**（iOS / macOS / tvOS）及其开发者 **Yachen Liu** 没有任何隶属、授权、赞助、代理或合作关系。
+2. **不含原版代码与私有协议**：本项目**不包含**任何原版 Surge 的闭源源代码、二进制文件或私有协议实现。底层代理数据面完全基于开源 `sing-box` 内核驱动。
+3. **仅兼容公开配置语法**：本项目仅实现对 Surge 公开 `.conf` 配置文件与 `.sgmodule` 模块语法的解析与兼容支持，部分原版专属特性、规则细节或运行行为可能存在差异。
+4. **商标归属**：`Surge`、`NSSurge` 及其他第三方产品名称与标识的商标权利均归各自权利人所有。本项目提及上述名称仅用于说明配置语法兼容性（指示性引用）。
+5. **技术支持渠道**：如在使用过程中遇到安装、配置、故障或功能问题，请仅通过本项目的开源代码仓库 Issues 或发布渠道反馈，**请勿**向正版 Surge 官方渠道（官网、社区论坛、邮件、社交媒体等）寻求支持或提交问题。
+6. **开源许可与无担保声明**：本项目以 **MIT 许可证**按“现状”（"AS IS"）提供，不附带任何明示或暗示的担保（包括但不限于适销性、特定用途适用性及不侵权担保）。在任何情况下，作者或贡献者均不对因使用本项目引起的任何直接或间接损失承担责任。请使用者自行核验所导入配置的安全性，并严格遵守当地法律法规。
+
+### English Disclaimer
+
+1. **Unofficial & Independent Project**: This project (*Surge for Windows & Android*) is an independent, community-maintained open-source client. It has **no affiliation, association, authorization, sponsorship, endorsement, or partnership** with the official **Surge / NSSurge** (iOS / macOS / tvOS) or its developer **Yachen Liu**.
+2. **No Proprietary Code or Protocols**: This project does **not** contain any closed-source code, binaries, or proprietary protocols from the official Surge software. Its underlying proxy data plane is powered by the open-source `sing-box` core.
+3. **Configuration Compatibility Only**: Compatibility is limited to parsing and translating publicly documented Surge `.conf` profiles and `.sgmodule` syntax. Behavior and feature coverage may differ from the official Surge client.
+4. **Trademarks**: `Surge`, `NSSurge`, and all other third-party product names or logos are trademarks or registered trademarks of their respective owners. Their mention in this project is solely for nominative reference to describe configuration compatibility.
+5. **No Official Support**: Please do **NOT** contact the official Surge / NSSurge support channels (website, forums, email, social media, etc.) regarding any bug reports, questions, or issues related to this project. Report issues exclusively through this repository.
+6. **License & Warranty**: This software is provided **"AS IS"** under the **MIT License**, without warranty of any kind, express or implied. In no event shall the authors or contributors be liable for any direct or indirect damages arising from the use of this software. Users are solely responsible for verifying the trustworthiness of imported configurations and complying with applicable local laws and regulations.

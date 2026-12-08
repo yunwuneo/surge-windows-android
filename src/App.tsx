@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { AlertCircle, Shield } from "lucide-react";
+import { AlertCircle, BookOpen, Shield } from "lucide-react";
 import { CommandPalette, type PaletteGroup } from "./components/CommandPalette";
 import { resourceIssueTone, type ExternalResourceActions } from "./components/ExternalResourceUi";
 import { MitmView, type MitmSubTab } from "./components/MitmView";
@@ -10,9 +10,11 @@ import { RequestsView } from "./components/RequestsView";
 import { RulesView } from "./components/RulesView";
 import { MODE_OPTIONS, NAV_ITEMS, Sidebar, THEME_OPTIONS } from "./components/Sidebar";
 import { UpdateModal } from "./components/UpdateModal";
+import { WelcomeModal } from "./components/WelcomeModal";
 import { Banner, Button, EmptyState, useToast, type ToastTone } from "./components/ui";
 import { EMPTY_EXTERNAL_RESOURCES, EMPTY_MITM_STATUS, isTauriRuntime, surgeBridge } from "./lib/bridge";
 import { loadDashboardLayout, saveDashboardLayout, type DashboardLayoutPrefs } from "./lib/dashboardLayout";
+import { acceptDisclaimer, hasAcceptedDisclaimer } from "./lib/disclaimer";
 import { SETTINGS_SECTIONS, type SettingsSection } from "./lib/settingsNavigation";
 import { buildRefreshFeedback, sanitizeInspectionText, sanitizeRemoteText, type RefreshFeedback } from "./lib/format";
 import { useTheme } from "./lib/theme";
@@ -80,6 +82,8 @@ export function App() {
   const showToast = useToast();
   const [theme, setTheme] = useTheme();
   const [appVersion, setAppVersion] = useState<string | null>(null);
+  const [welcomeMode, setWelcomeMode] = useState<"onboarding" | "review" | null>(() => hasAcceptedDisclaimer() ? null : "onboarding");
+  const welcomeOpen = welcomeMode !== null;
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -673,6 +677,16 @@ export function App() {
     void loadDesktopPreferences();
   }, [loadDesktopPreferences]);
 
+  const openWelcomeReview = () => {
+    if (updateModalOpen) return;
+    setWelcomeMode((mode) => mode ?? "review");
+  };
+  const closeWelcomeReview = () => setWelcomeMode((mode) => mode === "review" ? null : mode);
+  const confirmWelcome = () => {
+    acceptDisclaimer();
+    setWelcomeMode(null);
+  };
+
   const onUpdateChecked = useCallback((result: AppUpdateCheckResult) => setUpdateAvailable(result.updateAvailable), []);
   const checkForUpdates = useCallback(() => {
     if (updateCheckInFlight.current) return updateCheckInFlight.current;
@@ -684,23 +698,19 @@ export function App() {
   }, []);
 
   const openUpdateModal = () => {
+    if (welcomeOpen) return;
     automaticUpdateStarted.current = true;
     setUpdateModalOpen(true);
   };
   useEffect(() => {
+    if (welcomeMode === "onboarding") return;
     if (!desktopPrefs?.autoCheckUpdates || !isTauriRuntime() || updateModalOpen || automaticUpdateStarted.current) return;
-    let disposed = false;
     const timer = window.setTimeout(() => {
       automaticUpdateStarted.current = true;
-      void checkForUpdates().then((result) => {
-        if (!disposed) onUpdateChecked(result);
-      }).catch(() => {});
+      void checkForUpdates().then(onUpdateChecked).catch(() => {});
     }, 3000);
-    return () => {
-      disposed = true;
-      window.clearTimeout(timer);
-    };
-  }, [checkForUpdates, desktopPrefs?.autoCheckUpdates, onUpdateChecked, updateModalOpen]);
+    return () => window.clearTimeout(timer);
+  }, [checkForUpdates, desktopPrefs?.autoCheckUpdates, onUpdateChecked, updateModalOpen, welcomeMode]);
 
   useEffect(() => {
     if (status.lastError !== dismissedStatusError && dismissedStatusError !== null) setDismissedStatusError(null);
@@ -729,6 +739,7 @@ export function App() {
 
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
+      if (welcomeOpen) return;
       if (event.defaultPrevented || !event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.isComposing) return;
       const key = event.key.toLowerCase();
       if (key === "k" && !updateModalOpen) {
@@ -762,7 +773,7 @@ export function App() {
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [activeTab, paletteOpen, profilesSubTab, selectTab, updateModalOpen]);
+  }, [activeTab, paletteOpen, profilesSubTab, selectTab, updateModalOpen, welcomeOpen]);
 
   const activeError = bannerError ?? (status.lastError === dismissedStatusError ? null : status.lastError);
   const mitmHostnameCount = profile?.parsed.mitm.hostnames.filter((hostname) => !hostname.startsWith("-")).length ?? 0;
@@ -838,6 +849,8 @@ export function App() {
         { id: "resources", label: "刷新全部外部资源", keywords: "refresh sync resources sxwbzy",
           detail: resourceActions.isAnySyncing ? "正在同步" : undefined, run: resourceActions.refreshAll },
         { id: "update", label: "检查应用更新", keywords: "update check version jcgx gx", run: openUpdateModal },
+        { id: "welcome", label: "查看欢迎页与免责声明", keywords: "welcome disclaimer notice 非官方 免责 声明",
+          icon: <BookOpen className="size-4 text-secondary" aria-hidden="true" />, run: openWelcomeReview },
         ...THEME_OPTIONS.map(({ value, label, keywords, icon: Icon }) => ({
           id: `theme:${value}`, label: `主题 · ${label}`, keywords: `theme zt ${keywords}`,
           icon: <Icon className="size-4 text-secondary" aria-hidden="true" />,
@@ -868,6 +881,7 @@ export function App() {
         onSwitchProfile={requestProfileSwitch}
         onOpenCommands={() => setPaletteOpen(true)}
         onCheckForUpdates={openUpdateModal}
+        onOpenWelcome={openWelcomeReview}
         onToggleEngine={handleToggleEngine}
         onRestartEngine={handleRestartEngine}
         onChangeMode={handleChangeMode}
@@ -1054,6 +1068,7 @@ export function App() {
                 appVersion={appVersion}
                 updateAvailable={updateAvailable}
                 onCheckForUpdates={openUpdateModal}
+                onOpenWelcome={openWelcomeReview}
               />
               </Suspense>
             </div>}
@@ -1085,6 +1100,7 @@ export function App() {
         <UpdateModal currentVersion={appVersion} checkForUpdates={checkForUpdates} onChecked={onUpdateChecked} onClose={() => setUpdateModalOpen(false)} />
       )}
       {paletteOpen && <CommandPalette groups={paletteGroups} onClose={() => setPaletteOpen(false)} />}
+      <WelcomeModal open={welcomeOpen} mode={welcomeMode ?? "review"} appVersion={appVersion} onAccept={confirmWelcome} onClose={closeWelcomeReview} />
     </div>
   );
 }
