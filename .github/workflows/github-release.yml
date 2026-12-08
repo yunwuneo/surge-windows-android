@@ -113,12 +113,11 @@ jobs:
           overwrite: true
 
   android:
-    name: Build Android universal APK
+    name: Build Android universal APK (unsigned)
     needs: metadata
     runs-on: windows-2022
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      signing: ${{ steps.package.outputs.signing }}
     env:
       BUILD_VERSION: ${{ needs.metadata.outputs.version }}
       ANDROID_BUILD_TOOLS: '35.0.0'
@@ -171,75 +170,123 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Aligning the universal APK failed.' }
           & $zipalign -c -P 16 4 $aligned
           if ($LASTEXITCODE -ne 0) { throw 'The universal APK ZIP alignment check failed.' }
+      - name: Upload unsigned Android APK
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-universal-unsigned
+          path: ${{ runner.temp }}/surge-${{ env.BUILD_VERSION }}-android-universal-unsigned.apk
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+          overwrite: true
+
+  sign-android:
+    name: Sign Android universal APK
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref_type == 'tag' || github.ref == 'refs/heads/ci/github-release-build')
+    needs: [metadata, android]
+    runs-on: windows-2022
+    environment: android-signing
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      BUILD_VERSION: ${{ needs.metadata.outputs.version }}
+      ANDROID_BUILD_TOOLS: '35.0.0'
+    steps:
+      - name: Check unsigned artifact ID
+        env:
+          UNSIGNED_ARTIFACT_ID: ${{ needs.android.outputs.artifact-id }}
+        shell: pwsh
+        run: |
+          if ($env:UNSIGNED_ARTIFACT_ID -notmatch '^[1-9][0-9]*$') {
+            throw 'The Android build did not provide an unsigned APK artifact ID.'
+          }
+      - name: Download unsigned APK from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.android.outputs.artifact-id }}
+          path: ${{ runner.temp }}/surge-android-unsigned
+          digest-mismatch: error
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Ensure Android Build Tools are installed
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:ANDROID_HOME "build-tools/$env:ANDROID_BUILD_TOOLS"
+          $apksigner = Join-Path $tools 'apksigner.bat'
+          $zipalign = Join-Path $tools 'zipalign.exe'
+          if (!(Test-Path -LiteralPath $apksigner -PathType Leaf) -or !(Test-Path -LiteralPath $zipalign -PathType Leaf)) {
+            $sdkManager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
+            & $sdkManager "--sdk_root=$env:ANDROID_HOME" --install "build-tools;$env:ANDROID_BUILD_TOOLS"
+            if ($LASTEXITCODE -ne 0) { throw 'Installing Android Build Tools failed.' }
+          }
       - name: Sign and verify the universal APK
-        id: sign
-        # Pull requests never receive signing credentials.
-        if: >-
-          (github.event_name == 'push' && github.ref_type == 'tag') ||
-          ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
-          (github.event_name == 'push' && github.ref == 'refs/heads/ci/github-release-build')
         env:
           ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
           ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
         shell: pwsh
         run: |
-          if (!$env:ANDROID_RELEASE_KEYSTORE_BASE64 -or !$env:ANDROID_RELEASE_KEYSTORE_PASSWORD) {
-            if ($env:GITHUB_EVENT_NAME -eq 'push' -and ($env:GITHUB_REF_TYPE -eq 'tag' -or $env:GITHUB_REF -eq 'refs/heads/ci/github-release-build')) {
-              throw 'A release tag or signing test requires both Android signing secrets.'
-            }
-            Write-Host 'Android signing secrets are unavailable. The APK will be uploaded unsigned.'
-            return
-          }
-
-          $tools = Join-Path $env:ANDROID_HOME "build-tools/$env:ANDROID_BUILD_TOOLS"
-          $apksigner = Join-Path $tools 'apksigner.bat'
-          $zipalign = Join-Path $tools 'zipalign.exe'
-          $aligned = Join-Path $env:RUNNER_TEMP "surge-$env:BUILD_VERSION-android-universal-unsigned.apk"
-          $signed = Join-Path $env:RUNNER_TEMP "surge-$env:BUILD_VERSION-android-universal.apk"
           $keystore = Join-Path $env:RUNNER_TEMP "surge-android-$([guid]::NewGuid()).p12"
           try {
+            if (!$env:ANDROID_RELEASE_KEYSTORE_BASE64 -or !$env:ANDROID_RELEASE_KEYSTORE_PASSWORD) {
+              throw 'The android-signing environment requires both Android signing secrets.'
+            }
+
+            $tools = Join-Path $env:ANDROID_HOME "build-tools/$env:ANDROID_BUILD_TOOLS"
+            $apksigner = Join-Path $tools 'apksigner.bat'
+            $zipalign = Join-Path $tools 'zipalign.exe'
+            $unsignedDir = Join-Path $env:RUNNER_TEMP 'surge-android-unsigned'
+            $unsignedName = "surge-$env:BUILD_VERSION-android-universal-unsigned.apk"
+            $files = @(Get-ChildItem -LiteralPath $unsignedDir -Force)
+            if ($files.Count -ne 1 -or $files[0].Name -cne $unsignedName -or
+                $files[0].PSIsContainer -or $files[0].Length -eq 0) {
+              throw 'Expected one nonempty unsigned universal APK with the build version in its filename.'
+            }
+            $signed = Join-Path $env:RUNNER_TEMP "surge-$env:BUILD_VERSION-android-universal.apk"
+
             try {
               $keystoreBytes = [Convert]::FromBase64String($env:ANDROID_RELEASE_KEYSTORE_BASE64)
             } catch {
               throw 'ANDROID_RELEASE_KEYSTORE_BASE64 is not valid base64.'
             }
-            [IO.File]::WriteAllBytes($keystore, $keystoreBytes)
-            Remove-Item Env:ANDROID_RELEASE_KEYSTORE_BASE64
+            Remove-Item -LiteralPath Env:ANDROID_RELEASE_KEYSTORE_BASE64
+            try {
+              [IO.File]::WriteAllBytes($keystore, $keystoreBytes)
+            } finally {
+              [Array]::Clear($keystoreBytes, 0, $keystoreBytes.Length)
+            }
             & $apksigner sign --ks $keystore --ks-type PKCS12 --ks-key-alias surge-android-release `
-              --ks-pass env:ANDROID_RELEASE_KEYSTORE_PASSWORD --v4-signing-enabled false --out $signed $aligned
+              --ks-pass env:ANDROID_RELEASE_KEYSTORE_PASSWORD --v4-signing-enabled false --out $signed $files[0].FullName
             if ($LASTEXITCODE -ne 0) { throw 'Android APK signing failed.' }
           } finally {
-            if (Test-Path -LiteralPath $keystore) { Remove-Item -LiteralPath $keystore -Force }
-            Remove-Item Env:ANDROID_RELEASE_KEYSTORE_PASSWORD
+            Remove-Item -LiteralPath Env:ANDROID_RELEASE_KEYSTORE_BASE64,Env:ANDROID_RELEASE_KEYSTORE_PASSWORD -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $keystore -PathType Leaf) { Remove-Item -LiteralPath $keystore -Force }
           }
 
-          & $apksigner verify --verbose $signed
+          $verification = & $apksigner verify --verbose --print-certs $signed
           if ($LASTEXITCODE -ne 0) { throw 'Android APK signature verification failed.' }
+          $fingerprints = @(
+            foreach ($line in $verification) {
+              if ($line -match '^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$') { $Matches[1] }
+            }
+          )
+          $expected = 'CFABEF320CA4E7106F2659F3E350B0ABC6C27311F9A1BB435774CCF7B4622C13'
+          if ($fingerprints.Count -ne 1 -or $fingerprints[0] -ne $expected) {
+            throw 'The signed APK must have exactly the expected production signing certificate.'
+          }
           & $zipalign -c -P 16 4 $signed
           if ($LASTEXITCODE -ne 0) { throw 'The signed APK ZIP alignment check failed.' }
-          'signed=true' >> $env:GITHUB_OUTPUT
-      - name: Select the APK for upload
-        id: package
-        env:
-          SIGNED: ${{ steps.sign.outputs.signed }}
-        shell: pwsh
-        run: |
-          $suffix = if ($env:SIGNED -eq 'true') { '' } else { '-unsigned' }
-          $signing = if ($env:SIGNED -eq 'true') { 'signed' } else { 'unsigned' }
-          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'tag' -and $signing -ne 'signed') {
-            throw 'A release tag requires a verified signed APK.'
-          }
-          $apk = Get-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "surge-$env:BUILD_VERSION-android-universal$suffix.apk")
-          if ($apk.PSIsContainer -or $apk.Length -eq 0) { throw 'The Android APK is missing or empty.' }
-          "path=$($apk.FullName)", "signing=$signing" >> $env:GITHUB_OUTPUT
-          "Android APK: **$signing**" >> $env:GITHUB_STEP_SUMMARY
-      - name: Upload Android APK
+          "Android APK signing certificate SHA-256: ``$($fingerprints[0])``" >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload signed Android APK
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: android-universal-${{ steps.package.outputs.signing }}
-          path: ${{ steps.package.outputs.path }}
+          name: android-universal-signed
+          path: ${{ runner.temp }}/surge-${{ env.BUILD_VERSION }}-android-universal.apk
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
@@ -248,19 +295,18 @@ jobs:
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [metadata, windows, android]
+    needs: [metadata, windows, sign-android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     concurrency:
       group: github-release-${{ github.ref }}
     steps:
-      - name: Download Windows and Android build artifacts
+      - name: Download Windows installers and the signed Android APK
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.windows.outputs.artifact-id }},${{ needs.android.outputs.artifact-id }}
+          artifact-ids: ${{ needs.windows.outputs.artifact-id }},${{ needs.sign-android.outputs.artifact-id }}
           path: release-assets
-          merge-multiple: true
           digest-mismatch: error
       - name: Validate release assets and publish
         env:
@@ -268,24 +314,27 @@ jobs:
           GH_REPO: ${{ github.repository }}
           BUILD_VERSION: ${{ needs.metadata.outputs.version }}
           BUILD_COMMIT: ${{ needs.metadata.outputs.commit }}
-          ANDROID_SIGNING: ${{ needs.android.outputs.signing }}
         shell: bash
         run: |
           tag="v$BUILD_VERSION"
-          if [[ "$GITHUB_REF" != "refs/tags/$tag" || "$ANDROID_SIGNING" != signed ]]; then
-            echo 'The release requires a matching version tag and a verified signed APK.' >&2
+          if [[ "$GITHUB_REF" != "refs/tags/$tag" ]]; then
+            echo 'The release requires a matching version tag.' >&2
             exit 1
           fi
 
+          windows_dir=release-assets/windows-x64-unsigned
+          android_dir=release-assets/android-universal-signed
           assets=(
-            "release-assets/surge-$BUILD_VERSION-windows-x64-setup.exe"
-            "release-assets/surge-$BUILD_VERSION-windows-x64.msi"
-            "release-assets/surge-$BUILD_VERSION-android-universal.apk"
+            "$windows_dir/surge-$BUILD_VERSION-windows-x64-setup.exe"
+            "$windows_dir/surge-$BUILD_VERSION-windows-x64.msi"
+            "$android_dir/surge-$BUILD_VERSION-android-universal.apk"
           )
           shopt -s nullglob dotglob
           downloaded=(release-assets/*)
-          if [[ ${#downloaded[@]} -ne ${#assets[@]} ]]; then
-            echo 'The release must contain exactly three assets.' >&2
+          windows_files=("$windows_dir"/*)
+          android_files=("$android_dir"/*)
+          if [[ ${#downloaded[@]} -ne 2 || ${#windows_files[@]} -ne 2 || ${#android_files[@]} -ne 1 ]]; then
+            echo 'The release requires exactly two Windows installers and one signed Android APK.' >&2
             exit 1
           fi
           for asset in "${assets[@]}"; do
@@ -295,8 +344,13 @@ jobs:
             fi
           done
 
-          tag_commit=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)
-          if [[ "$tag_commit" != "$BUILD_COMMIT" ]]; then
+          object=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '.object | [.type, .sha] | @tsv')
+          read -r type sha <<< "$object"
+          while [[ "$type" == tag ]]; do
+            object=$(gh api "repos/$GH_REPO/git/tags/$sha" --jq '.object | [.type, .sha] | @tsv')
+            read -r type sha <<< "$object"
+          done
+          if [[ "$type" != commit || "$sha" != "$BUILD_COMMIT" ]]; then
             echo "Release tag $tag does not point to the built commit." >&2
             exit 1
           fi
