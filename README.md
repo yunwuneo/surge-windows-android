@@ -7,31 +7,151 @@
 >
 > 请勿就本项目向正版 Surge 官方渠道寻求技术支持。完整条款请参阅文末 [免责声明与商标声明](#免责声明与商标声明--disclaimer--trademark-notice)。
 
-一个**独立、非官方的第三方开源**客户端，面向 Windows 和 Android 平台提供 **Surge 配置语法兼容**能力（基于开源 `sing-box` 内核，与正版 Surge / NSSurge 无任何关系）。
+<div align="center">
+  <p>
+    <strong>兼容 Surge 公开配置语法的非官方 Windows 与 Android 开源客户端</strong><br>
+    Rust · sing-box · Tauri v2 / React · Jetpack Compose
+  </p>
+  <p>
+    <a href="https://github.com/yunwuneo/surge-windows-android/releases"><img src="https://img.shields.io/badge/release-v0.1.1-2F81F7?style=flat-square" alt="release v0.1.1"></a>
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Android-57606A?style=flat-square" alt="platform Windows | Android">
+    <img src="https://img.shields.io/badge/core-sing--box%201.12%2B-57606A?style=flat-square" alt="core sing-box 1.12+">
+    <img src="https://img.shields.io/badge/android-API%2026--35-57606A?style=flat-square" alt="android API 26-35">
+    <img src="https://img.shields.io/badge/license-MIT-57606A?style=flat-square" alt="license MIT">
+  </p>
+  <p>
+    <a href="#核心特性">核心特性</a> ·
+    <a href="#界面预览">界面预览</a> ·
+    <a href="#下载与快速开始">下载安装</a> ·
+    <a href="#协议与配置语法兼容">兼容矩阵</a> ·
+    <a href="#双端能力对比">双端对比</a> ·
+    <a href="#开发与构建">开发构建</a> ·
+    <a href="#免责声明与商标声明--disclaimer--trademark-notice">免责声明</a>
+  </p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/win-overview-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/win-overview-light.png">
+    <img src="./docs/screenshots/win-overview-light.png" alt="Surge v0.1.1 Windows 概览页，显示接管方式、出站模式与流量趋势" width="100%">
+  </picture>
+  <p><sub>Windows v0.1.1 概览 · 实时吞吐、连接统计与接管状态</sub></p>
+</div>
 
-Windows 的 Tauri v2 / React 客户端和 Android 的 Jetpack Compose 客户端共用 Rust 控制面及开源 `sing-box` 数据面。
+## 核心特性
 
-- **原生 `.conf` 与 `.sgmodule` 解析引擎**：支持 `[General]`、`[Proxy]`、`[Proxy Group]`、`[Rule]`、`[Host]`、`[URL Rewrite]`、`[MITM]`、`[Script]` 解析，支持模块 `#!arguments` 参数替换与 `%APPEND%` / `%INSERT%` 合并。
-- **稳定开源内核驱动 (`sing-box 1.12+`)**：自动将 Surge 配置编译为最新 `sing-box 1.12+` 标准配置，覆盖 `ss`、`trojan`、`vmess`、`hysteria2`、`tuic`、`wireguard`、`http/socks5` 等公开协议，内置应用内一键下载官方 `sing-box` 内核。
-- **Surge 风格实时请求面板 (Recent Requests)**：实时捕获活跃与历史连接、Windows 进程名与完整路径、上下行流量，并关联 **Surge `.conf` 精确规则行号追踪**。
-- **交互式规则测试器 (Rule Tester)**：输入任意域名、IP、URL 或进程名，毫秒级模拟并展示精确命中的 `.conf` 规则行与策略链路。
-- **系统代理与增强模式 (TUN)**：原生管理 Windows 注册表/WinInet 系统代理热切换，支持管理员权限下开启 `WinTun` 透明接管与系统托盘快捷控制。
-- **HTTPS MITM 与外部资源**支持证书管理、重写、Map Local、QuickJS 脚本、远程规则集与策略订阅缓存。
-- **Android VPN** 通过 UniFFI 和进程内 libbox 接入共享引擎，支持 API 26–35、`PACKAGE-NAME` 规则、通知栏与快捷设置磁贴。
+<table>
+  <tr>
+    <td width="50%" valign="top"><strong>共享 Rust 引擎</strong><br>双端共用配置解析、规则追踪与遥测，将 Surge 配置编译为 <code>sing-box 1.12+</code> 配置。</td>
+    <td width="50%" valign="top"><strong>原生语法与模块合并</strong><br>导入 <code>.conf</code> 与 <code>.sgmodule</code>，支持 <code>#!arguments</code> 替换、<code>%APPEND%</code> / <code>%INSERT%</code> 合并及远程规则集和策略订阅缓存。</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><strong>实时抓包与精确溯源</strong><br>查看活跃与历史连接、上下行流量、命中规则的原始行号和模块来源。</td>
+    <td width="50%" valign="top"><strong>交互式规则测试器</strong><br>输入域名、IP、URL、Windows 进程名或 Android 包名，查看命中行、策略链路与耗时。</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><strong>HTTPS MITM 与 QuickJS</strong><br>管理根证书，按主机名执行 URL / 标头重写、内联 Map Local 和 HTTP 请求／响应脚本。</td>
+    <td width="50%" valign="top"><strong>原生系统集成</strong><br>Windows 提供 WinInet 系统代理、WinTun 增强模式和托盘控制。Android 使用 VPN、前台通知和快捷设置磁贴。</td>
+  </tr>
+</table>
 
-> 详细跨平台与分阶段架构设计请参阅 [ARCHITECTURE.md](./ARCHITECTURE.md)。
+## 界面预览
 
-## Android 构建
+### Windows 桌面端
 
-在 Windows 上准备 JDK 17、Go 1.24、Android SDK 35、NDK r28 和 Rust Android 目标。构建脚本、证书安装和实机验收步骤见 [Android README](./android/README.md)。
+<table>
+  <tr>
+    <td width="50%" valign="top" align="center">
+      <img src="./docs/screenshots/win-requests-dark.png" alt="Windows 实时请求流与 HTTP 抓包详情" width="100%"><br>
+      <strong>实时请求与抓包</strong><br>
+      <sub>状态筛选、<code>MITM</code> / <code>Rewrite</code> / <code>Script</code> 标记，四栏详情中的 HTTP Body 预览与 HAR 导出</sub>
+    </td>
+    <td width="50%" valign="top" align="center">
+      <img src="./docs/screenshots/win-policies-dark.png" alt="Windows 策略组、订阅与延迟测速" width="100%"><br>
+      <strong>策略组与延迟测速</strong><br>
+      <sub>策略热切换、<code>url-test</code> 自动优选、远程 <code>policy-path</code> 刷新与多协议节点延迟排行</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top" align="center">
+      <img src="./docs/screenshots/win-rules-dark.png" alt="Windows 规则测试器与模块来源" width="100%"><br>
+      <strong>规则测试与溯源</strong><br>
+      <sub>精确 <code>.conf</code> 行号、策略链路、微秒耗时与 <code>.sgmodule</code> 来源标签</sub>
+    </td>
+    <td width="50%" valign="top" align="center">
+      <img src="./docs/screenshots/win-mitm-dark.png" alt="Windows HTTPS MITM 信任向导与重写和脚本状态" width="100%"><br>
+      <strong>HTTPS MITM 与脚本</strong><br>
+      <sub>三步信任向导、ECDSA P-256 根 CA、主机名包含／排除与重写和脚本计数</sub>
+    </td>
+  </tr>
+</table>
 
-## Windows 快速开始
+### Android 移动端
 
-### 环境依赖
-- **Rust** `1.85+` (`stable-x86_64-pc-windows-msvc` + Visual Studio C++ Build Tools)
-- **Node.js** `20+` & **pnpm**
+<table>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <img src="./docs/screenshots/android-overview.png" alt="Android 概览页与 60 秒吞吐面积图" width="250"><br>
+      <strong>概览</strong><br>
+      <sub>模式切换、实时速率、60 秒吞吐面积图与流量统计</sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <img src="./docs/screenshots/android-requests.png" alt="Android 实时请求流与策略标签" width="250"><br>
+      <strong>请求流</strong><br>
+      <sub>状态筛选、实时连接列表与策略标签</sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <img src="./docs/screenshots/android-rules.png" alt="Android 包名规则测试器与命中链路" width="250"><br>
+      <strong>规则测试</strong><br>
+      <sub><code>PACKAGE-NAME</code> 测试、精确行号与策略链路</sub>
+    </td>
+  </tr>
+</table>
 
-### 开发与运行
+## 下载与快速开始
+
+在 [GitHub Releases](https://github.com/yunwuneo/surge-windows-android/releases) 的 **v0.1.1** 发布条目中选择安装包。
+
+| 平台 | 安装包 | 说明 |
+| --- | --- | --- |
+| Windows x64 | `surge-0.1.1-windows-x64-setup.exe`<br>`surge-0.1.1-windows-x64.msi` | NSIS 安装程序（EXE）或 MSI 安装包 |
+| Android 8.0–15 | `surge-0.1.1-android-universal.apk` | 通用签名 APK，包含 `arm64-v8a` 与 `x86_64`，APK ZIP 采用 16 KB 对齐 |
+
+> [!NOTE]
+> Windows 安装包为未签名的开源构建。若触发 SmartScreen，核验安装包来源后可选择「更多信息 → 仍要运行」。
+>
+> Windows 首次启动时，可在「概览」选择「下载 sing-box」，或直接离线导入配置、测试规则和试用演示流量。Android APK 已内置 libbox，在「概览」启动 VPN 并完成系统授权即可。
+
+## 协议与配置语法兼容
+
+| 类别 | v0.1.1 支持范围 |
+| --- | --- |
+| 出站协议 | 可编译 `ss`、`trojan`、`vmess`、`hysteria2`、`tuic`、`anytls`、`http` / `https`、`socks5` / `socks5-tls`，内置 `DIRECT` / `REJECT`。`wireguard` 仅解析，编译出站时自动跳过并告警。 |
+| 策略组 | `select` 映射为 `selector`。`url-test`、`fallback` 和 `smart` 映射为 `urltest`。`load-balance` 和 `subnet` 解析后降级为 `selector`。支持 `policy-path`、`policy-regex-filter`、`include-other-group`、`include-all-proxies`。 |
+| 配置段落 | 解析 `[General]`、`[Proxy]`、`[Proxy Group]`、`[Rule]`、`[Host]`、`[URL Rewrite]`、`[Header Rewrite]`、`[Map Local]`、`[MITM]`、`[Script]`。 |
+| 规则类型 | `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP`、`DEST-PORT`、`PROTOCOL`、`PROCESS-NAME`、`PROCESS-PATH`、`RULE-SET`、`DOMAIN-SET`、`AND`、`OR`、`NOT`、`FINAL`。Android 另支持精确包名 `PACKAGE-NAME`。`GEOIP` 当前仅编译 `GEOIP,CN`，依赖 `geoip-cn.srs`。 |
+| MITM 与重写 | HTTPS MITM 按主机名包含／排除规则生效，支持 URL 重写及请求／响应头重写。Map Local 支持内联 `text`、`base64`、`tiny-gif`，出于安全策略跳过本地 `file` 读取。 |
+| QuickJS 脚本 | 执行 `type=http-request`、`type=http-response`。`cron`、`event`、`dns`、`rule`、`generic` 当前仅解析，暂不调度。 |
+
+## 双端能力对比
+
+| 能力项 | Windows 桌面端 | Android 移动端 |
+| --- | --- | --- |
+| 技术栈 | Tauri v2、React、TypeScript | Kotlin、Jetpack Compose、Material 3 |
+| 数据面接入 | 独立 `sing-box` 进程，本地 HTTP / SOCKS5 入口 | UniFFI 接入 Rust 控制面，进程内 libbox 使用 VPN 的 TUN 文件描述符 |
+| 页面结构 | 七个侧栏页面，包括独立的「解密与脚本」「配置与模块」「设置」 | 五个底部标签（概览、请求、策略、规则、配置），从配置页进入 MITM 和配置管理 |
+| 流量接管 | WinInet 系统代理热切换，管理员可启用 WinTun 增强模式 | `VpnService` 全局接管（自动绕过自身），支持通过 `PACKAGE-NAME` 规则分应用分流，Android 10+ 支持 VPN 内 HTTP 代理 |
+| 进程／包名归属 | 显示进程名与 EXE 完整路径，支持 `PROCESS-NAME` / `PROCESS-PATH` | Android 10+ 根据连接 UID 识别应用包名，支持精确 `PACKAGE-NAME` 规则 |
+| 请求检查与隐私 | 四栏详情、HTTP Body 预览与敏感头脱敏的 HAR 导出 | 底部抽屉展示概览、HTTP、规则与原始数据，敏感 HTTP 头默认脱敏，临时查看后 15 秒自动恢复脱敏 |
+| 快捷交互 | 系统托盘与 `Ctrl+K` 命令面板 | VPN 运行时的常驻通知栏与快捷设置（QS）磁贴 |
+
+## 开发与构建
+
+跨平台设计见 [ARCHITECTURE.md](./ARCHITECTURE.md)，Android 工具链与实机验收见 [android/README.md](./android/README.md)。
+
+<details>
+<summary>从源码构建 Windows 桌面端</summary>
+
+- **Rust** `1.85+`（`stable-x86_64-pc-windows-msvc` + Visual Studio C++ Build Tools）
+- **Node.js** `20+` 与 **pnpm**
 
 ```powershell
 # 1. 安装前端依赖
@@ -47,7 +167,25 @@ pnpm tauri dev
 pnpm tauri build
 ```
 
-### VMware Workstation 冒烟测试
+</details>
+
+<details>
+<summary>从源码构建 Android 客户端</summary>
+
+在 Windows 上准备 JDK 17、Go 1.24、Android SDK 35、NDK r28 和 Rust Android 目标（`aarch64-linux-android`、`x86_64-linux-android`）。构建脚本、证书安装和实机验收步骤见 [android/README.md](./android/README.md)。
+
+</details>
+
+<details>
+<summary>关于底层 sing-box 内核与离线预览</summary>
+
+1. 如果本机 `PATH` 或应用数据目录尚未安装 `sing-box.exe`，可在 **概览 (Overview)** 页选择 **「下载 sing-box」** 一键安装官方内核，或手动将 `sing-box.exe` 放入应用数据目录 `runtime-data/bin/`。
+2. 即使尚未启动底层内核，依然可以离线导入和编辑 `.conf` / `.sgmodule`、使用 **规则测试器**、查看编译后的 `sing-box` 配置，或开启 **演示流量** 预览请求追踪体验。
+
+</details>
+
+<details>
+<summary>VMware Workstation 冒烟测试</summary>
 
 在宿主机的项目目录运行以下命令。脚本运行 Rust 单元测试，并把内嵌前端的 Tauri 调试版、sing-box 和测试入口放进 `target\vmware-smoke`。
 
@@ -63,10 +201,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\vmware\Build-S
 
 从宿主机自动执行时，可以用 VMware Tools 的 Guest Operations 分别调用 `Invoke-Smoke.ps1`。在客机已登录的桌面会话里传入 `-LaunchOnly`，验证 WebView 和 Tauri IPC。网络引擎测试需要在已经拥有管理员权限的客机后台会话里执行同一脚本，省略 `-LaunchOnly`，这一阶段无需手动确认 UAC。两个阶段分别写入 `launch.log` 和 `smoke.log`。
 
-### 关于底层 `sing-box` 内核
-启动客户端后：
-1. 如果本机 `PATH` 或应用数据目录尚未安装 `sing-box.exe`，可在 **概览 (Overview)** 页直接点击 **「一键下载官方 sing-box 内核」**，或手动将 `sing-box.exe` 放入应用数据目录 `runtime-data/bin/`。
-2. 即使尚未启动底层内核，依然可以离线编辑导入 `.conf` / `.sgmodule`、使用 **规则测试器**、查看编译后的 `sing-box` 配置，或开启 **演示流量流** 预览请求追踪体验。
+</details>
 
 ## 免责声明与商标声明 / Disclaimer & Trademark Notice
 
