@@ -173,7 +173,13 @@ export function PoliciesView({
             </div>
             {matchingNodes.map((name) => {
               const node = nodesByName.get(name)!;
-              const address = `${node.server.includes(":") && !node.server.startsWith("[") ? `[${node.server}]` : node.server}:${node.port}`;
+              const server = node.server.trim();
+              const portHopping = node.protocol === "hysteria2" && node.params["port-hopping"]?.trim();
+              const sectionName = node.protocol === "wireguard" && node.params["section-name"]?.trim();
+              const host = server.includes(":") && !server.startsWith("[") ? `[${server}]` : server;
+              const address = !host ? sectionName || "—"
+                : portHopping ? `${host} (${portHopping})`
+                  : node.port > 0 ? `${host}:${node.port}` : host;
               return (
                 <div key={name} className={cn(NODE_COLUMNS, "min-h-9 border-t border-separator py-1 text-xs hover:bg-hover")}>
                   <span><Tag>{formatProtocolLabel(node.protocol)}</Tag></span>

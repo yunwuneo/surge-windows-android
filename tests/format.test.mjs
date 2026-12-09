@@ -11,6 +11,11 @@ test("formats the VLESS protocol label", () => {
   assert.equal(formatProtocolLabel("vless"), "VLESS");
 });
 
+test("formats ShadowTLS and SSH protocol labels", () => {
+  assert.equal(formatProtocolLabel("shadowtls"), "ShadowTLS");
+  assert.equal(formatProtocolLabel("ssh"), "SSH");
+});
+
 test("policy tones distinguish direct, reject variants, and proxy policies", () => {
   assert.equal(policyTone("direct"), "green");
   assert.equal(policyTone("reject"), "red");

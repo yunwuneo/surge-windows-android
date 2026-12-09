@@ -89,7 +89,13 @@ fun PoliciesScreen(state: SurgeUiState, runtime: SurgeRuntimeHolder) {
                 SurgeRow("节点清单", trailing = if (showNodes) "收起" else "${state.nodes.size} 个") { showNodes = !showNodes }
                 if (showNodes) state.nodes.forEach { node ->
                     SurgeDivider()
-                    SurgeRow(node.name, "${node.server}:${node.port}", node.protocol)
+                    val address = when {
+                        node.server.isBlank() -> "—"
+                        node.port.toInt() == 0 -> node.server
+                        ':' in node.server && !node.server.startsWith("[") -> "[${node.server}]:${node.port}"
+                        else -> "${node.server}:${node.port}"
+                    }
+                    SurgeRow(node.name, address, node.protocol)
                 }
             }
         }

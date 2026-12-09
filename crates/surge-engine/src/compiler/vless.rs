@@ -1,24 +1,25 @@
-use super::{is_ip_literal, CompileTarget};
+use super::{
+    common::{
+        check_grpc_mode, compile_grpc, compile_tls, compile_ws, contains_whitespace_or_control,
+        is_standard_uuid, node_error, node_message, nonempty_param, strict_bool_param,
+        validate_server, validate_sni, TlsOptions,
+    },
+    CompileTarget,
+};
 use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
     Engine as _,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::net::Ipv6Addr;
 use surge_conf::ProxyNode;
 
 pub(super) fn compile(
     node: &ProxyNode,
-    domain_resolver: &Value,
     target: &CompileTarget,
     warnings: &mut Vec<String>,
 ) -> Result<Value, String> {
-    let server = vless_server(node)?;
+    let server = validate_server(node, true)?;
     let uuid = vless_uuid(node)?;
-    let skip_cert_verify = strict_bool_param(node, "skip-cert-verify", false)?;
-    check_unsupported_security_params(node, skip_cert_verify)?;
-
     let ws = strict_bool_param(node, "ws", false)?;
     let http_upgrade = strict_bool_param(node, "ws-http-upgrade", false)?;
     let grpc = strict_bool_param(node, "grpc", false)?;
@@ -48,18 +49,7 @@ pub(super) fn compile(
             "检测到 xhttp-* 参数但未启用 xhttp。当前 sing-box 不支持 xhttp 传输。",
         ));
     }
-    let grpc_mode = nonempty_param(node, "grpc-mode");
-    if let Some(mode) = grpc_mode {
-        if !mode.eq_ignore_ascii_case("gun") && !mode.eq_ignore_ascii_case("multi") {
-            return Err(node_error(node, "grpc-mode 无效。"));
-        }
-        if grpc && mode.eq_ignore_ascii_case("multi") {
-            warnings.push(node_message(
-                node,
-                "grpc-mode 将按 sing-box 的 gun 模式编译。",
-            ));
-        }
-    }
+    check_grpc_mode(node, grpc, warnings)?;
 
     let reality = compile_reality(node)?;
     let uses_reality = reality.is_some();
@@ -77,16 +67,18 @@ pub(super) fn compile(
             "reality-public-key 不能与 ws 或 ws-http-upgrade 同时使用。",
         ));
     }
-    if grpc && !tls_enabled {
-        return Err(node_error(node, "grpc 需要 tls 或 reality-public-key。"));
-    }
-
-    let sni = nonempty_param(node, "sni").unwrap_or(server);
-    if contains_whitespace_or_control(sni) || sni.contains(['/', '?', '#', '\\', '@', '[', ']']) {
-        return Err(node_error(node, "sni 无效。"));
-    }
-    let fingerprint = client_fingerprint(node, uses_reality, tls_enabled, warnings)?;
-    let alpn = compile_alpn(node, tls_enabled, grpc, warnings)?;
+    let sni = validate_sni(node, server)?;
+    let tls = compile_tls(
+        node,
+        sni,
+        TlsOptions {
+            enabled: tls_enabled,
+            grpc,
+            reality,
+            ..Default::default()
+        },
+        warnings,
+    )?;
     let flow = compile_flow(node, tls_enabled && !(ws || grpc || xhttp), warnings)?;
 
     let mut outbound = json!({
@@ -97,28 +89,7 @@ pub(super) fn compile(
         "uuid": uuid,
         "packet_encoding": "xudp",
     });
-    if !is_ip_literal(server) {
-        outbound["domain_resolver"] = domain_resolver.clone();
-    }
-    if tls_enabled {
-        let mut tls = json!({ "enabled": true, "server_name": sni });
-        if let Some(reality) = reality {
-            if is_ip_literal(sni) {
-                warnings.push(node_message(node, "REALITY 的 sni 通常需要使用域名。"));
-            }
-            if skip_cert_verify {
-                warnings.push(node_message(node, "REALITY 已忽略 skip-cert-verify。"));
-            }
-            tls["reality"] = reality;
-        } else {
-            tls["insecure"] = json!(skip_cert_verify);
-        }
-        if let Some(fingerprint) = fingerprint {
-            tls["utls"] = json!({ "enabled": true, "fingerprint": fingerprint });
-        }
-        if !alpn.is_empty() {
-            tls["alpn"] = json!(alpn);
-        }
+    if let Some(tls) = tls {
         outbound["tls"] = tls;
     }
     if let Some(flow) = flow {
@@ -127,75 +98,12 @@ pub(super) fn compile(
     if ws {
         outbound["transport"] = compile_ws(node, http_upgrade)?;
     } else if grpc {
-        outbound["transport"] = compile_grpc(node, sni, target, warnings)?;
+        outbound["transport"] = compile_grpc(node, sni, target, tls_enabled, true, warnings)?;
     }
     if !strict_bool_param(node, "udp-relay", true)? {
         warnings.push(node_message(node, "已忽略 udp-relay=false，保留 XUDP。"));
     }
     Ok(outbound)
-}
-
-fn node_message(node: &ProxyNode, message: &str) -> String {
-    format!("节点 '{}' 的 VLESS 配置：{message}", node.name)
-}
-
-fn node_error(node: &ProxyNode, message: &str) -> String {
-    format!(
-        "{} 已跳过该节点，仅含该节点的策略组或规则可能回退到 DIRECT。",
-        node_message(node, message)
-    )
-}
-
-fn nonempty_param<'a>(node: &'a ProxyNode, key: &str) -> Option<&'a str> {
-    node.params
-        .get(key)
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-}
-
-fn strict_bool_param(node: &ProxyNode, key: &'static str, default: bool) -> Result<bool, String> {
-    let Some(value) = node.params.get(key) else {
-        return Ok(default);
-    };
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" => Ok(true),
-        "false" | "0" => Ok(false),
-        _ => Err(node_error(
-            node,
-            &format!("{key} 必须为 true、false、1 或 0。"),
-        )),
-    }
-}
-
-fn contains_whitespace_or_control(value: &str) -> bool {
-    value.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-
-fn vless_server(node: &ProxyNode) -> Result<&str, String> {
-    if node.port == 0 {
-        return Err(node_error(node, "port 无效。"));
-    }
-    let invalid = || node_error(node, "server 无效。");
-    let server = node.server.trim();
-    let server = if server.starts_with('[') || server.ends_with(']') {
-        server
-            .strip_prefix('[')
-            .and_then(|server| server.strip_suffix(']'))
-            .filter(|server| server.parse::<Ipv6Addr>().is_ok())
-            .ok_or_else(invalid)?
-    } else {
-        if server.contains(':') && server.parse::<Ipv6Addr>().is_err() {
-            return Err(invalid());
-        }
-        server
-    };
-    if server.is_empty()
-        || contains_whitespace_or_control(server)
-        || server.contains(['/', '?', '#', '\\', '@', '[', ']'])
-    {
-        return Err(invalid());
-    }
-    Ok(server)
 }
 
 fn vless_uuid(node: &ProxyNode) -> Result<String, String> {
@@ -210,15 +118,7 @@ fn vless_uuid(node: &ProxyNode) -> Result<String, String> {
     if username.trim().is_empty() {
         return Err(node_error(node, "username 不能为空。"));
     }
-    if username.len() == 36
-        && username.bytes().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        })
-    {
+    if is_standard_uuid(username) {
         if username == "00000000-0000-0000-0000-000000000000" {
             return Err(node_error(node, "username 不能为全零 UUID。"));
         }
@@ -311,41 +211,6 @@ fn sha1_block(block: &[u8; 64]) -> [u8; 20] {
     digest
 }
 
-fn check_unsupported_security_params(
-    node: &ProxyNode,
-    skip_cert_verify: bool,
-) -> Result<(), String> {
-    if nonempty_param(node, "encryption").is_some_and(|value| !value.eq_ignore_ascii_case("none")) {
-        return Err(node_error(
-            node,
-            "当前 sing-box 不支持 encryption 指定的 VLESS 加密。",
-        ));
-    }
-    if nonempty_param(node, "reality-mldsa65-verify").is_some() {
-        return Err(node_error(
-            node,
-            "当前 sing-box 不支持 reality-mldsa65-verify 指定的 REALITY 验签。",
-        ));
-    }
-    for key in [
-        "server-cert-fingerprint-sha256",
-        "server-cert-verify-name",
-        "client-cert",
-        "ech-config",
-    ] {
-        if nonempty_param(node, key).is_some() {
-            return Err(node_error(node, &format!("当前 VLESS 编译不支持 {key}。")));
-        }
-    }
-    if skip_cert_verify && node.params.contains_key("server-cert-fingerprint-sha256") {
-        return Err(node_error(
-            node,
-            "skip-cert-verify 启用时不允许空的 server-cert-fingerprint-sha256。",
-        ));
-    }
-    Ok(())
-}
-
 fn compile_reality(node: &ProxyNode) -> Result<Option<Value>, String> {
     let Some(raw) = node.params.get("reality-public-key") else {
         if node.params.contains_key("reality-short-id") {
@@ -394,100 +259,6 @@ fn canonical_reality_key(raw: &str) -> Option<String> {
     (decoded != [0; 32]).then(|| URL_SAFE_NO_PAD.encode(decoded))
 }
 
-fn client_fingerprint(
-    node: &ProxyNode,
-    uses_reality: bool,
-    tls_enabled: bool,
-    warnings: &mut Vec<String>,
-) -> Result<Option<&'static str>, String> {
-    let Some(value) = nonempty_param(node, "client-fingerprint") else {
-        return Ok(uses_reality.then_some("chrome"));
-    };
-    let value = value.to_ascii_lowercase();
-    let versioned = |family| {
-        value.strip_prefix(family).is_some_and(|version| {
-            (1..=4).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_digit())
-        })
-    };
-    let fingerprint = match value.as_str() {
-        "apple-26" | "safari" => "safari",
-        "chromium-155" | "chromium" | "auto" | "chrome" => "chrome",
-        "none" if uses_reality => {
-            return Err(node_error(
-                node,
-                "REALITY 的 client-fingerprint 必须启用 uTLS。",
-            ))
-        }
-        "none" => return Ok(None),
-        "firefox" => "firefox",
-        "edge" => "edge",
-        "ios" => "ios",
-        "android" => "android",
-        "360" => "360",
-        "qq" => "qq",
-        "random" => "random",
-        "randomized" => "randomized",
-        _ if versioned("apple-") => "safari",
-        _ if versioned("chromium-") => "chrome",
-        _ => return Err(node_error(node, "client-fingerprint 无效。")),
-    };
-    if !tls_enabled {
-        warnings.push(node_message(
-            node,
-            "未启用 TLS，已忽略 client-fingerprint。",
-        ));
-        return Ok(None);
-    }
-    if versioned("apple-") && value != "apple-26" {
-        warnings.push(node_message(
-            node,
-            "client-fingerprint 的版本没有精确映射，将使用 safari。",
-        ));
-    } else if versioned("chromium-") && value != "chromium-155" {
-        warnings.push(node_message(
-            node,
-            "client-fingerprint 的版本没有精确映射，将使用 chrome。",
-        ));
-    }
-    if uses_reality && matches!(fingerprint, "360" | "qq") {
-        warnings.push(node_message(
-            node,
-            "REALITY 的 client-fingerprint 可能缺乏 TLS 1.3 支持。",
-        ));
-    }
-    Ok(Some(fingerprint))
-}
-
-fn compile_alpn<'a>(
-    node: &'a ProxyNode,
-    tls_enabled: bool,
-    grpc: bool,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<&'a str>, String> {
-    let Some(value) = nonempty_param(node, "alpn") else {
-        return Ok(Vec::new());
-    };
-    let alpn: Vec<_> = value
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .collect();
-    if alpn
-        .iter()
-        .any(|value| value.len() > 255 || contains_whitespace_or_control(value))
-    {
-        return Err(node_error(node, "alpn 包含无效的条目。"));
-    }
-    if !alpn.is_empty() && !tls_enabled {
-        warnings.push(node_message(node, "未启用 TLS，已忽略 alpn。"));
-        return Ok(Vec::new());
-    }
-    if grpc && !alpn.is_empty() && !alpn.contains(&"h2") {
-        warnings.push(node_message(node, "grpc 需要 HTTP/2，alpn 缺少 h2。"));
-    }
-    Ok(alpn)
-}
-
 fn compile_flow(
     node: &ProxyNode,
     vision_available: bool,
@@ -509,149 +280,4 @@ fn compile_flow(
         ));
     }
     Ok(Some("xtls-rprx-vision"))
-}
-
-fn compile_ws(node: &ProxyNode, http_upgrade: bool) -> Result<Value, String> {
-    let path = nonempty_param(node, "ws-path").unwrap_or("/");
-    if !path.starts_with('/') || contains_whitespace_or_control(path) {
-        return Err(node_error(
-            node,
-            "ws-path 必须以 / 开头且不能包含空白或控制字符。",
-        ));
-    }
-    let kind = if http_upgrade { "httpupgrade" } else { "ws" };
-    let mut transport = json!({ "type": kind, "path": path });
-    if let Some(raw) = node.params.get("ws-headers") {
-        parse_vless_ws_headers(raw.trim_matches([' ', '\t']), http_upgrade, &mut transport)
-            .map_err(|reason| node_error(node, reason))?;
-    }
-    Ok(transport)
-}
-
-fn parse_vless_ws_headers(
-    raw: &str,
-    http_upgrade: bool,
-    transport: &mut Value,
-) -> Result<(), &'static str> {
-    let raw = raw
-        .strip_prefix('{')
-        .and_then(|value| value.strip_suffix('}'))
-        .or_else(|| {
-            raw.strip_prefix('(')
-                .and_then(|value| value.strip_suffix(')'))
-        })
-        .unwrap_or(raw);
-    if raw.chars().any(|c| c.is_control() && c != '\t') {
-        return Err("ws-headers 包含控制字符。");
-    }
-    let mut headers: BTreeMap<String, (&str, &str)> = BTreeMap::new();
-    for segment in raw
-        .split('|')
-        .filter(|segment| !segment.trim_matches([' ', '\t']).is_empty())
-    {
-        let (name, value) = segment.split_once(':').ok_or("ws-headers 条目缺少冒号。")?;
-        let name = name.trim();
-        let value = value.trim();
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(&b))
-        {
-            return Err("ws-headers 包含无效的头字段名。");
-        }
-        let key = name.to_ascii_lowercase();
-        if matches!(
-            key.as_str(),
-            "upgrade" | "connection" | "content-length" | "transfer-encoding"
-        ) {
-            return Err(
-                "ws-headers 不能覆写 Upgrade、Connection、Content-Length 或 Transfer-Encoding。",
-            );
-        }
-        if key == "host" {
-            if !valid_host_header(value) {
-                return Err("ws-headers 的 Host 无效。");
-            }
-            if headers
-                .get(&key)
-                .is_some_and(|&(_, previous)| !value.eq_ignore_ascii_case(previous))
-            {
-                return Err("ws-headers 包含冲突的 Host。");
-            }
-        }
-        headers.insert(key, (name, value));
-    }
-    if http_upgrade {
-        if let Some((_, host)) = headers.remove("host") {
-            transport["host"] = json!(host);
-        }
-    }
-    if !headers.is_empty() {
-        transport["headers"] = json!(headers.into_values().collect::<BTreeMap<_, _>>());
-    }
-    Ok(())
-}
-
-fn valid_host_header(host: &str) -> bool {
-    let valid_port = |port: &str| {
-        port.bytes().all(|b| b.is_ascii_digit())
-            && port.parse::<u16>().is_ok_and(|port| port != 0)
-    };
-    if let Some(bracketed) = host.strip_prefix('[') {
-        return bracketed.split_once(']').is_some_and(|(address, suffix)| {
-            address.parse::<Ipv6Addr>().is_ok()
-                && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port))
-        });
-    }
-    let name = if let Some((name, port)) = host.rsplit_once(':') {
-        if !valid_port(port) {
-            return false;
-        }
-        name
-    } else {
-        host
-    };
-    name.strip_suffix('.')
-        .unwrap_or(name)
-        .split('.')
-        .all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        })
-}
-
-fn compile_grpc(
-    node: &ProxyNode,
-    sni: &str,
-    target: &CompileTarget,
-    warnings: &mut Vec<String>,
-) -> Result<Value, String> {
-    let mut transport = json!({ "type": "grpc" });
-    if let Some(service) = nonempty_param(node, "grpc-service-name") {
-        if service.chars().any(char::is_control) {
-            return Err(node_error(node, "grpc-service-name 包含控制字符。"));
-        }
-        if service.starts_with('/') && matches!(target, CompileTarget::AndroidLibbox { .. }) {
-            warnings.push(node_message(
-                node,
-                "libbox 1.12.12 可能不兼容带前导 / 的 grpc-service-name。",
-            ));
-        }
-        transport["service_name"] = json!(service);
-    }
-    if let Some(authority) = nonempty_param(node, "grpc-authority") {
-        if authority.chars().any(char::is_control) {
-            return Err(node_error(node, "grpc-authority 包含控制字符。"));
-        }
-        if !authority.eq_ignore_ascii_case(sni) {
-            warnings.push(node_message(
-                node,
-                "当前 sing-box 不支持独立的 grpc-authority，将沿用 SNI 或主机名。",
-            ));
-        }
-    }
-    Ok(transport)
 }

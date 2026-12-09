@@ -21,8 +21,20 @@ fn compile_node(
     target: &CompileTarget,
     warnings: &mut Vec<String>,
 ) -> Result<Value, String> {
-    compile_proxy_node(node, &json!("dns-local"), target, warnings)
-        .map(|value| value.expect("VLESS outbound"))
+    let compiled = compile_proxy_node(
+        node,
+        &SurgeConfig::default(),
+        &HostTable::default(),
+        &json!("dns-local"),
+        target,
+        None,
+    )?
+    .expect("VLESS outbound");
+    warnings.extend(compiled.warnings);
+    let CompiledPrimary::Outbound(outbound) = compiled.primary else {
+        panic!("VLESS must compile to an outbound");
+    };
+    Ok(outbound)
 }
 
 fn compile(params: &str) -> (Value, Vec<String>) {

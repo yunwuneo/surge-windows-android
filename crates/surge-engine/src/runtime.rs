@@ -26,6 +26,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
@@ -37,13 +38,64 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use surge_conf::{
     evaluate_rules_with_rulesets, is_valid_android_package_name, parse_surge_conf_raw,
-    redact_mitm_ca_values, restore_mitm_ca_values, CachedRuleSet, RuleEvalInput, RuleKind,
-    RuleTraceResult, SurgeConfig,
+    redact_mitm_ca_values, restore_mitm_ca_values, CachedRuleSet, ProxyNode, RuleEvalInput,
+    RuleKind, RuleTraceResult, SurgeConfig,
 };
 use surge_mitm::{CaManager, PersistentStore, ScriptLogStore};
 use tokio::sync::{broadcast, watch, Mutex};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+fn redact_compiled_private_keys(config: &mut Value) {
+    let redact = |object: &mut Value, field| {
+        if let Some(secret) = object.get_mut(field) {
+            *secret = Value::from("<redacted>");
+        }
+    };
+    if let Some(outbounds) = config.get_mut("outbounds").and_then(Value::as_array_mut) {
+        for outbound in outbounds {
+            for field in [
+                "private_key",
+                "private_key_passphrase",
+                "password",
+                "uuid",
+                "username",
+                "user",
+            ] {
+                redact(outbound, field);
+            }
+            if let Some(obfs) = outbound.get_mut("obfs") {
+                redact(obfs, "password");
+            }
+            if let Some(reality) = outbound.pointer_mut("/tls/reality") {
+                redact(reality, "short_id");
+            }
+            if let Some(headers) = outbound
+                .pointer_mut("/transport/headers")
+                .and_then(Value::as_object_mut)
+            {
+                for (name, value) in headers {
+                    if matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "authorization" | "proxy-authorization" | "cookie" | "x-api-key"
+                    ) {
+                        *value = Value::from("<redacted>");
+                    }
+                }
+            }
+        }
+    }
+    if let Some(endpoints) = config.get_mut("endpoints").and_then(Value::as_array_mut) {
+        for endpoint in endpoints {
+            redact(endpoint, "private_key");
+            if let Some(peers) = endpoint.get_mut("peers").and_then(Value::as_array_mut) {
+                for peer in peers {
+                    redact(peer, "pre_shared_key");
+                }
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod android_tests;
@@ -403,6 +455,7 @@ impl SurgeRuntime {
             }
         }
 
+        let applied_modules = modules.records(&data_dir);
         Ok(Arc::new(Self {
             data_dir,
             profiles_dir,
@@ -415,7 +468,7 @@ impl SurgeRuntime {
                 raw_conf,
                 base_conf,
                 parsed_conf,
-                applied_modules: modules.records(),
+                applied_modules,
                 module_warnings,
                 remote_ruleset_paths,
                 cached_rulesets: Arc::new(cached_rulesets),
@@ -1043,15 +1096,21 @@ impl SurgeRuntime {
         let mut opts = self.build_compile_opts(&guard, None);
         opts.redact_controller_secret_for_preview = !self.controller_secret.is_empty();
         opts.mitm = guard.mitm_preview.clone();
-        let plan = compile_to_singbox(&guard.parsed_conf, &opts);
+        let mut plan = compile_to_singbox(&guard.parsed_conf, &opts);
+        redact_compiled_private_keys(&mut plan.config_json);
         let pretty_json = serde_json::to_string_pretty(&plan.config_json).unwrap_or_default();
 
         let mut compiler_warnings = guard.module_warnings.clone();
         compiler_warnings.extend(plan.warnings);
+        let mut parsed = guard.parsed_conf.clone();
+        for node in &mut parsed.proxies {
+            node.params
+                .retain(|key, _| !ProxyNode::is_sensitive_param(key));
+        }
         ProfileSummary {
             name: guard.active_profile_name.clone(),
             raw_content: redact_mitm_ca_values(&guard.raw_conf),
-            parsed: guard.parsed_conf.clone(),
+            parsed,
             compiled_singbox_json: pretty_json,
             compiler_warnings,
             profile_revision: guard.profile_revision,
@@ -3132,6 +3191,65 @@ mod tests {
         })
         .unwrap();
         assert_eq!(progress.get("result"), Some(&serde_json::Value::Null));
+    }
+
+    #[test]
+    fn compiled_preview_redacts_credentials_and_keeps_nonsecret_options() {
+        let generated = serde_json::json!({
+            "outbounds": [
+                {"type": "ssh", "private_key": "pem", "private_key_passphrase": "fixture", "user": "remote-user"},
+                {"type": "direct"},
+                {"type": "hysteria2", "password": "tunnel-password", "obfs": {"type": "salamander", "password": "obfs-password"}},
+                {"type": "vless", "uuid": "client-uuid", "tls": {"reality": {"short_id": "short", "public_key": "public"}}},
+                {"type": "vmess", "transport": {"headers": {"Host": "example.org", "Authorization": "auth-value"}}}
+            ],
+            "endpoints": [{"type": "wireguard", "private_key": "private",
+                "peers": [{"pre_shared_key": "psk", "public_key": "public"}, {"public_key": "public-other"}]}]
+        });
+        let mut preview = generated.clone();
+        redact_compiled_private_keys(&mut preview);
+        assert_eq!(
+            preview,
+            serde_json::json!({
+                "outbounds": [
+                    {"type": "ssh", "private_key": "<redacted>", "private_key_passphrase": "<redacted>", "user": "<redacted>"},
+                    {"type": "direct"},
+                    {"type": "hysteria2", "password": "<redacted>", "obfs": {"type": "salamander", "password": "<redacted>"}},
+                    {"type": "vless", "uuid": "<redacted>", "tls": {"reality": {"short_id": "<redacted>", "public_key": "public"}}},
+                    {"type": "vmess", "transport": {"headers": {"Host": "example.org", "Authorization": "<redacted>"}}}
+                ],
+                "endpoints": [{"type": "wireguard", "private_key": "<redacted>",
+                    "peers": [{"pre_shared_key": "<redacted>", "public_key": "public"}, {"public_key": "public-other"}]}]
+            })
+        );
+        assert_eq!(generated["endpoints"][0]["private_key"], "private");
+        assert_eq!(generated["outbounds"][0]["private_key"], "pem");
+    }
+
+    #[test]
+    fn profile_summary_retains_proxy_display_params_and_keeps_real_credentials_for_the_engine() {
+        let data = tempfile::tempdir().unwrap();
+        let profile = "[Proxy]\nHop = hy2, hop.example, password=profile-fixture, port-hopping=443, sni=cover.example\nTunnel = wireguard, section-name=Office";
+        let runtime = SurgeRuntime::new(data.path().into(), profile).unwrap();
+        let summary = runtime.current_profile_summary();
+        assert_eq!(summary.parsed.proxies[0].params["port-hopping"], "443");
+        assert_eq!(summary.parsed.proxies[0].params["sni"], "cover.example");
+        assert_eq!(summary.parsed.proxies[1].params["section-name"], "Office");
+        assert!(!summary.parsed.proxies[0].params.contains_key("password"));
+        assert!(!summary.compiled_singbox_json.contains("profile-fixture"));
+        assert!(summary.compiled_singbox_json.contains("<redacted>"));
+
+        let guard = runtime.state.read();
+        assert_eq!(
+            guard.parsed_conf.proxies[0].params["password"],
+            "profile-fixture"
+        );
+        let plan = compile_to_singbox(&guard.parsed_conf, &CompileOptions::default());
+        assert!(plan.config_json["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| { node["tag"] == "Hop" && node["password"] == "profile-fixture" }));
     }
 
     #[tokio::test]

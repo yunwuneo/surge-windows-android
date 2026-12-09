@@ -546,22 +546,48 @@ struct CachePayload {
     data: PayloadData,
 }
 
-fn proxy_canonical_bytes(proxies: &[ProxyNode], legacy_vless: bool) -> Option<Vec<u8>> {
-    let unsupported = ProxyProtocol::Unsupported("vless".to_owned());
-    serde_json::to_vec(
-        &proxies
-            .iter()
-            .map(|node| {
-                let protocol = if legacy_vless && node.protocol == ProxyProtocol::Vless {
-                    &unsupported
-                } else {
-                    &node.protocol
-                };
-                (&node.name, protocol, &node.server, node.port, &node.params)
-            })
-            .collect::<Vec<_>>(),
-    )
-    .ok()
+#[derive(Clone, Copy)]
+enum LegacyProxyFormat {
+    WithVless,
+    BeforeVless,
+}
+
+fn proxy_canonical_bytes(
+    proxies: &[ProxyNode],
+    legacy: Option<(LegacyProxyFormat, &BTreeSet<usize>)>,
+) -> Option<Vec<u8>> {
+    let old_vless = ProxyProtocol::Unsupported("vless".to_string());
+    let old_shadowtls = ProxyProtocol::Unsupported("shadowtls".to_string());
+    let old_ssh = ProxyProtocol::Unsupported("ssh".to_string());
+    let entries: Vec<_> = proxies
+        .iter()
+        .filter_map(|node| {
+            let protocol = if let Some((format, shadow_tls_alias_lines)) = legacy {
+                match node.protocol {
+                    ProxyProtocol::Hysteria2 if node.port == 0 => return None,
+                    ProxyProtocol::ShadowTls
+                        if shadow_tls_alias_lines.contains(&node.line_number) =>
+                    {
+                        return None;
+                    }
+                    ProxyProtocol::ShadowTls => &old_shadowtls,
+                    ProxyProtocol::Ssh => &old_ssh,
+                    ProxyProtocol::Vless if matches!(format, LegacyProxyFormat::BeforeVless) => {
+                        &old_vless
+                    }
+                    _ => &node.protocol,
+                }
+            } else {
+                &node.protocol
+            };
+            Some((&node.name, protocol, &node.server, node.port, &node.params))
+        })
+        .collect();
+    // Older cache writers never persisted an empty proxy list.
+    if entries.is_empty() {
+        return None;
+    }
+    serde_json::to_vec(&entries).ok()
 }
 
 impl CachePayload {
@@ -576,7 +602,7 @@ impl CachePayload {
                 bytes = serde_json::to_vec(&rules.to_singbox_source_json()).ok()?;
                 &bytes
             }
-            PayloadData::Proxies(proxies) => &proxy_canonical_bytes(proxies, false)?,
+            PayloadData::Proxies(proxies) => &proxy_canonical_bytes(proxies, None)?,
             PayloadData::Script => &bytes,
         };
         let hash = sha256(canonical);
@@ -627,14 +653,32 @@ impl CachePayload {
         Self::new(spec, data_dir, PayloadData::Rules(rules), Vec::new())
     }
 
-    fn matches_legacy_vless_hash(&self, hash: &str) -> bool {
+    fn matches_legacy_proxy_hash(&self, hash: &str) -> bool {
         let PayloadData::Proxies(proxies) = &self.data else {
             return false;
         };
-        proxies
-            .iter()
-            .any(|node| node.protocol == ProxyProtocol::Vless)
-            && proxy_canonical_bytes(proxies, true).is_some_and(|bytes| sha256(&bytes) == hash)
+        let Ok(source) = std::str::from_utf8(&self.bytes) else {
+            return false;
+        };
+        // Older parsers accepted "shadowtls" but discarded the hyphenated spelling.
+        let shadow_tls_alias_lines = source
+            .lines()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let (_, rhs) = line.split_once('=')?;
+                rhs.split(',')
+                    .next()?
+                    .trim()
+                    .eq_ignore_ascii_case("shadow-tls")
+                    .then_some(index + 1)
+            })
+            .collect();
+        [LegacyProxyFormat::WithVless, LegacyProxyFormat::BeforeVless]
+            .into_iter()
+            .any(|format| {
+                proxy_canonical_bytes(proxies, Some((format, &shadow_tls_alias_lines)))
+                    .is_some_and(|bytes| sha256(&bytes) == hash)
+            })
     }
 }
 
@@ -734,7 +778,7 @@ impl ResourceState {
             let path = spec.payload_path(data_dir, hash);
             let mut payload = CachePayload::read(&spec, data_dir, &path)?;
             if payload.hash != hash {
-                if !payload.matches_legacy_vless_hash(hash) {
+                if !payload.matches_legacy_proxy_hash(hash) {
                     return None;
                 }
                 let next = CacheMeta {
@@ -1674,6 +1718,24 @@ pub(crate) mod tests {
 
     const VLESS_LIST: &[u8] = b"Node = vless, proxy.example.test, 443, username=example\nHop = socks5, hop.example.test, 1080";
 
+    #[test]
+    fn proxy_cache_canonical_bytes_ignore_local_key_permission() {
+        let text = std::str::from_utf8(VLESS_LIST).unwrap();
+        let remote = parse_proxy_list_text(text, "profile").proxies;
+        let local = surge_conf::parse_surge_conf_raw(&format!("[Proxy]\n{text}")).proxies;
+        assert!(remote.iter().all(|node| !node.allow_local_keys));
+        assert!(local.iter().all(|node| node.allow_local_keys));
+        let canonical = br#"[["Node","vless","proxy.example.test",443,{"username":"example"}],["Hop","socks5","hop.example.test",1080,{}]]"#;
+        assert_eq!(
+            proxy_canonical_bytes(&remote, None).as_deref(),
+            Some(canonical.as_slice())
+        );
+        assert_eq!(
+            proxy_canonical_bytes(&local, None).as_deref(),
+            Some(canonical.as_slice())
+        );
+    }
+
     fn legacy_vless_cache(data_dir: &Path, bytes: &[u8]) -> (ResourceSpec, CacheMeta, PathBuf) {
         // This is the canonical JSON emitted before VLESS had a protocol variant.
         let canonical = br#"[["Node",{"unsupported":"vless"},"proxy.example.test",443,{"username":"example"}],["Hop","socks5","hop.example.test",1080,{}]]"#;
@@ -1716,6 +1778,54 @@ pub(crate) mod tests {
         );
         assert_eq!(persisted.etag, legacy.etag);
         assert!(ResourceState::load(spec, root.path()).validated_disk_cache(root.path()));
+    }
+
+    #[test]
+    fn migrates_both_proxy_cache_generations_with_new_protocols_and_hopping() {
+        let body = concat!(
+            "Node = vless, proxy.example.test, 443, username=example\n",
+            "Shadow = shadowtls, edge.example.test, 443\n",
+            "Alias = shadow-tls, edge.example.test, 443\n",
+            "Login = ssh, edge.example.test, 22\n",
+            "Hop = hysteria2, edge.example.test, port-hopping=443",
+        )
+        .as_bytes();
+        for vless in [r#""vless""#, r#"{"unsupported":"vless"}"#] {
+            let root = tempfile::tempdir().unwrap();
+            let (spec, mut meta, _) = legacy_vless_cache(root.path(), VLESS_LIST);
+            let canonical = format!(
+                r#"[["Node",{vless},"proxy.example.test",443,{{"username":"example"}}],["Shadow",{{"unsupported":"shadowtls"}},"edge.example.test",443,{{}}],["Login",{{"unsupported":"ssh"}},"edge.example.test",22,{{}}]]"#
+            );
+            let hash = sha256(canonical.as_bytes());
+            let path = spec.payload_path(root.path(), &hash);
+            meta.active_canonical_sha256 = Some(hash);
+            persist_meta(&spec, root.path(), &meta).unwrap();
+            fs::write(&path, body).unwrap();
+
+            let resource = ResourceState::load(spec.clone(), root.path());
+            assert!(resource.validated_disk_cache(root.path()));
+            let payload = resource.payload.unwrap();
+            assert_ne!(payload.path, path);
+            let PayloadData::Proxies(nodes) = &payload.data else {
+                panic!("expected a policy-path cache");
+            };
+            assert_eq!(
+                nodes
+                    .iter()
+                    .map(|node| node.protocol.clone())
+                    .collect::<Vec<_>>(),
+                [
+                    ProxyProtocol::Vless,
+                    ProxyProtocol::ShadowTls,
+                    ProxyProtocol::ShadowTls,
+                    ProxyProtocol::Ssh,
+                    ProxyProtocol::Hysteria2
+                ]
+            );
+            assert_eq!(nodes[4].port, 0);
+            assert_eq!(resource.meta.etag, meta.etag);
+            assert!(ResourceState::load(spec, root.path()).validated_disk_cache(root.path()));
+        }
     }
 
     #[test]

@@ -4,45 +4,48 @@ use std::sync::Arc;
 
 /// Split a Surge comma-delimited line while respecting nested parentheses and quotes.
 pub fn split_surge_csv(input: &str) -> Vec<String> {
+    surge_csv_fields(input)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn surge_csv_fields(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
-    let mut current = String::new();
+    let mut start = 0;
     let mut paren_depth: usize = 0;
     let mut in_quotes = false;
     let mut prev_escape = false;
 
-    for ch in input.chars() {
+    for (index, ch) in input.char_indices() {
         if prev_escape {
-            current.push(ch);
             prev_escape = false;
             continue;
         }
         match ch {
             '\\' => {
                 prev_escape = true;
-                current.push(ch);
             }
             '"' => {
                 in_quotes = !in_quotes;
-                current.push(ch);
             }
             '(' if !in_quotes => {
                 paren_depth += 1;
-                current.push(ch);
             }
             ')' if !in_quotes => {
                 paren_depth = paren_depth.saturating_sub(1);
-                current.push(ch);
             }
             ',' if !in_quotes && paren_depth == 0 => {
-                parts.push(current.trim().to_string());
-                current.clear();
+                parts.push(input[start..index].trim());
+                start = index + 1;
             }
-            _ => current.push(ch),
+            _ => {}
         }
     }
 
-    if !current.trim().is_empty() || input.ends_with(',') {
-        parts.push(current.trim().to_string());
+    let tail = input[start..].trim();
+    if !tail.is_empty() || input.ends_with(',') {
+        parts.push(tail);
     }
     parts
 }
@@ -243,6 +246,169 @@ pub fn parse_sgmodule_meta(content: &str) -> SgModuleMeta {
     meta
 }
 
+/// Finds argument names used in credential fields before module substitution.
+pub fn sensitive_module_arguments(content: &str) -> BTreeSet<&str> {
+    let mut keys = mitm_module_arguments(content);
+    keys.extend(proxy_key_module_arguments(content));
+    keys
+}
+
+/// Finds MITM CA and other sensitive argument names across module expansion steps,
+/// catching chained substitutions (`a:{{{b}}}`) and cross-syntax placeholders.
+pub fn sensitive_module_arguments_with_args(
+    content: &str,
+    overrides: &BTreeMap<String, String>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let meta = parse_sgmodule_meta(content);
+    let mut resolved_args = meta.default_arguments;
+    for (k, v) in overrides {
+        resolved_args.insert(k.clone(), v.clone());
+    }
+    let mut ca_keys = BTreeSet::new();
+    let mut sensitive_keys = BTreeSet::new();
+    let mut scan = |text: &str| {
+        ca_keys.extend(mitm_module_arguments(text).into_iter().map(str::to_owned));
+        sensitive_keys.extend(
+            proxy_key_module_arguments(text)
+                .into_iter()
+                .map(str::to_owned),
+        );
+    };
+    let mut rendered = content.to_string();
+    scan(&rendered);
+    for (k, v) in &resolved_args {
+        let placeholder = format!("{{{{{{{k}}}}}}}");
+        if rendered.contains(&placeholder) {
+            rendered = rendered.replace(&placeholder, v);
+            scan(&rendered);
+        }
+    }
+    (ca_keys, sensitive_keys)
+}
+
+fn mitm_module_arguments(content: &str) -> BTreeSet<&str> {
+    let mut keys = BTreeSet::new();
+    for (_, range) in mitm_ca_values(content) {
+        collect_argument_keys(&content[range], &mut keys);
+    }
+    keys
+}
+
+fn proxy_key_module_arguments(content: &str) -> BTreeSet<&str> {
+    let mut keys = BTreeSet::new();
+    let mut section = String::new();
+    for line in content
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+    {
+        if line.starts_with(['#', ';']) || line.starts_with("//") {
+            continue;
+        }
+        let line = strip_inline_comment(line);
+        if let Some(header) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']'))
+        {
+            collect_argument_keys(header, &mut keys);
+            section = header.trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            if matches!(section.as_str(), "mitm" | "keystore" | "proxy")
+                || wireguard_section_name(&section).is_some()
+            {
+                collect_argument_keys(line, &mut keys);
+            }
+            continue;
+        };
+        collect_argument_keys(key, &mut keys);
+        match section.as_str() {
+            "keystore" => {
+                collect_sensitive_fields(
+                    value,
+                    |key| matches!(key, "base64" | "passphrase" | "private-key-passphrase"),
+                    &mut keys,
+                );
+                collect_bare_argument_fields(value, &mut keys);
+            }
+            "proxy" => {
+                collect_sensitive_fields(value, ProxyNode::is_sensitive_param, &mut keys);
+                let tokens = surge_csv_fields(value);
+                let credential_indices = match tokens
+                    .first()
+                    .map(|token| token.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("http" | "https" | "socks5" | "socks5-tls") => 3..5,
+                    Some("custom") => 4..5,
+                    _ => 0..0,
+                };
+                for (index, field) in tokens
+                    .into_iter()
+                    .filter(|token| !token.is_empty())
+                    .enumerate()
+                {
+                    if credential_indices.contains(&index) || (index >= 3 && !field.contains('=')) {
+                        collect_argument_keys(field, &mut keys);
+                    }
+                }
+            }
+            section if wireguard_section_name(section).is_some() => {
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "private-key" | "preshared-key" => collect_argument_keys(value, &mut keys),
+                    "peer" => {
+                        let fields = value.trim().trim_matches('"').trim();
+                        let inner = fields
+                            .strip_prefix('(')
+                            .map(|s| s.strip_suffix(')').unwrap_or(s))
+                            .unwrap_or(fields);
+                        collect_sensitive_fields(inner, |key| key == "preshared-key", &mut keys);
+                        collect_bare_argument_fields(inner, &mut keys);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    keys
+}
+
+fn collect_argument_keys<'a>(value: &'a str, keys: &mut BTreeSet<&'a str>) {
+    let mut pos = 0;
+    while let Some(rel) = value[pos..].find("{{{") {
+        let start = pos + rel + 3;
+        let Some(end_rel) = value[start..].find("}}}") else {
+            break;
+        };
+        keys.insert(&value[start..start + end_rel]);
+        pos = pos + rel + 1;
+    }
+}
+
+fn collect_bare_argument_fields<'a>(fields: &'a str, keys: &mut BTreeSet<&'a str>) {
+    for field in surge_csv_fields(fields) {
+        if !field.contains('=') {
+            collect_argument_keys(field, keys);
+        }
+    }
+}
+
+fn collect_sensitive_fields<'a>(
+    fields: &'a str,
+    is_sensitive: impl Fn(&str) -> bool,
+    keys: &mut BTreeSet<&'a str>,
+) {
+    for field in surge_csv_fields(fields) {
+        if let Some((key, value)) = field.split_once('=') {
+            if is_sensitive(&key.trim().to_ascii_lowercase()) {
+                collect_argument_keys(value, keys);
+            }
+        }
+    }
+}
+
 impl SurgeConfig {
     /// Merge a Surge `.sgmodule` with `#!arguments` substitution (`{{{key}}}`) and `%APPEND%` / `%INSERT%`.
     pub fn apply_sgmodule(&mut self, module_content: &str, overrides: &BTreeMap<String, String>) {
@@ -272,17 +438,40 @@ impl SurgeConfig {
 
         let source_label = format!("module:{}", meta.name);
         parse_into_config(self, &rendered, &source_label, true);
-        let ca_templates: Vec<_> = mitm_ca_values(module_content)
-            .map(|(_, range)| &module_content[range])
-            .collect();
-        meta.default_arguments.retain(|key, _| {
-            let placeholder = format!("{{{{{{{key}}}}}}}");
-            !ca_templates
-                .iter()
-                .any(|value| value.contains(&placeholder))
-        });
+        let (ca_arguments, sensitive) =
+            sensitive_module_arguments_with_args(module_content, overrides);
+        meta.default_arguments
+            .retain(|key, _| !ca_arguments.contains(key));
+        for (key, value) in &mut meta.default_arguments {
+            if sensitive.contains(key) || is_sensitive_module_argument(key) {
+                *value = "<redacted>".to_owned();
+            }
+        }
         self.applied_modules.push(meta);
     }
+}
+
+pub fn is_sensitive_module_argument(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "p12",
+        "pass",
+        "pwd",
+        "auth",
+        "key",
+        "secret",
+        "token",
+        "private",
+        "psk",
+        "preshared",
+        "base64",
+        "keystore",
+        "salamander",
+        "uuid",
+        "fingerprint",
+    ]
+    .iter()
+    .any(|part| key.contains(part))
 }
 
 pub fn resolve_surge_config(
@@ -335,6 +524,7 @@ pub fn resolve_surge_config(
                     continue;
                 }
                 let mut effective = node.clone();
+                effective.allow_local_keys = false;
                 if !names.insert(node.name.clone()) {
                     let alias = format!("{} [{}]", node.name, group.name);
                     effective.name = alias.clone();
@@ -489,6 +679,7 @@ fn group_warning(group: &ProxyGroup, message: &str) -> ParseDiagnostic {
 
 fn parse_into_config(cfg: &mut SurgeConfig, content: &str, source: &str, is_module: bool) {
     let mut current_section = String::new();
+    let mut wireguard_section = None;
     let mut module_rules: Vec<SurgeRule> = Vec::new();
     let mut url_rewrites = Vec::new();
     let mut map_locals = Vec::new();
@@ -518,14 +709,45 @@ fn parse_into_config(cfg: &mut SurgeConfig, content: &str, source: &str, is_modu
         }
 
         if clean_line.starts_with('[') && clean_line.ends_with(']') {
-            current_section = clean_line[1..clean_line.len() - 1].trim().to_string();
+            let name = clean_line[1..clean_line.len() - 1].trim();
+            current_section = name.to_ascii_lowercase();
+            wireguard_section = wireguard_section_name(name).map(|name| {
+                let key = name.to_lowercase();
+                cfg.wireguard_sections.insert(
+                    key.clone(),
+                    WireGuardSection {
+                        section_name: name.to_string(),
+                        line_number: line_no,
+                        source: source.to_string(),
+                        ..Default::default()
+                    },
+                );
+                key
+            });
             continue;
         }
 
-        match current_section.to_ascii_lowercase().as_str() {
+        if let Some(section) = wireguard_section
+            .as_ref()
+            .and_then(|key| cfg.wireguard_sections.get_mut(key))
+        {
+            if let Err(message) = parse_wireguard_line(section, clean_line) {
+                section.invalid = true;
+                cfg.diagnostics.push(mitm_diagnostic(
+                    DiagnosticSeverity::Warning,
+                    line_no,
+                    "WireGuard",
+                    message,
+                ));
+            }
+            continue;
+        }
+
+        match current_section.as_str() {
             "general" => parse_general_line(&mut cfg.general, clean_line),
             "proxy" => match parse_proxy_line(clean_line, line_no, source) {
-                Ok(Some((node, maybe_diag))) => {
+                Ok(Some((mut node, maybe_diag))) => {
+                    node.allow_local_keys = true;
                     if let Some(d) = maybe_diag {
                         cfg.diagnostics.push(d);
                     }
@@ -565,6 +787,17 @@ fn parse_into_config(cfg: &mut SurgeConfig, content: &str, source: &str, is_modu
                     });
                 }
             }
+            "keystore" => match parse_keystore_line(clean_line, line_no, source) {
+                Some(entry) => {
+                    cfg.keystores.insert(entry.name.to_lowercase(), entry);
+                }
+                None => cfg.diagnostics.push(mitm_diagnostic(
+                    DiagnosticSeverity::Warning,
+                    line_no,
+                    "Keystore",
+                    "无效的 Keystore 条目",
+                )),
+            },
             "url rewrite" => match parse_url_rewrite_line(clean_line, line_no, source) {
                 Some(entry) => url_rewrites.push(entry),
                 None => cfg.diagnostics.push(mitm_diagnostic(
@@ -653,6 +886,119 @@ fn parse_into_config(cfg: &mut SurgeConfig, content: &str, source: &str, is_modu
     for (idx, rule) in cfg.rules.iter_mut().enumerate() {
         rule.id = idx + 1;
     }
+}
+
+/// Return the trimmed name of a WireGuard section, independent of prefix case.
+pub fn wireguard_section_name(header: &str) -> Option<&str> {
+    let (prefix, name) = header.split_at_checked("wireguard ".len())?;
+    let name = name.trim();
+    (prefix.eq_ignore_ascii_case("wireguard ")
+        && !name.is_empty()
+        && !name.chars().any(char::is_control))
+    .then_some(name)
+}
+
+fn split_address_list(value: &str) -> Vec<String> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn parse_wireguard_line(section: &mut WireGuardSection, line: &str) -> Result<(), &'static str> {
+    let (key, raw_value) = line.split_once('=').ok_or("无效的 WireGuard 条目")?;
+    let value = unquote(raw_value);
+    match key.trim().to_ascii_lowercase().as_str() {
+        "private-key" => section.private_key = Some(value),
+        "self-ip" => section.self_ip = Some(value),
+        "self-ip-v6" => section.self_ip_v6 = Some(value),
+        "dns-server" => section.dns_server = split_address_list(&value),
+        "mtu" => section.mtu = Some(value.parse().map_err(|_| "WireGuard 的 mtu 无效")?),
+        "prefer-ipv6" => {
+            section.prefer_ipv6 = Some(match value.to_ascii_lowercase().as_str() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => return Err("WireGuard 的 prefer-ipv6 无效"),
+            });
+        }
+        "peer" => {
+            let fields = value
+                .strip_prefix('(')
+                .and_then(|value| value.strip_suffix(')'))
+                .ok_or("WireGuard 的 peer 必须用括号包裹")?;
+            let mut peer = WireGuardPeer::default();
+            let mut list_field = "";
+            for field in split_surge_csv(fields) {
+                if !field.contains('=') {
+                    match list_field {
+                        "client-id" => {
+                            let client_id = peer.client_id.as_mut().unwrap();
+                            client_id.push(',');
+                            client_id.push_str(&field);
+                            continue;
+                        }
+                        "allowed-ips" if !field.is_empty() => {
+                            peer.allowed_ips.extend(split_address_list(&field));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                let (key, value) = field.split_once('=').ok_or("无效的 WireGuard peer 条目")?;
+                let value = unquote(value);
+                list_field = "";
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "public-key" => peer.public_key = value,
+                    "allowed-ips" => {
+                        peer.allowed_ips = split_address_list(&value);
+                        list_field = "allowed-ips";
+                    }
+                    "endpoint" => peer.endpoint = value,
+                    "preshared-key" => peer.preshared_key = Some(value),
+                    "keepalive" => {
+                        peer.keepalive = Some(
+                            value
+                                .parse()
+                                .map_err(|_| "WireGuard peer 的 keepalive 无效")?,
+                        );
+                    }
+                    "client-id" => {
+                        peer.client_id = Some(value);
+                        list_field = "client-id";
+                    }
+                    _ => {}
+                }
+            }
+            section.peers.push(peer);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_keystore_line(line: &str, line_number: usize, source: &str) -> Option<KeystoreEntry> {
+    let (name, fields) = line.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return None;
+    }
+    let mut entry = KeystoreEntry {
+        name: name.to_string(),
+        line_number,
+        source: source.to_string(),
+        ..Default::default()
+    };
+    for field in split_surge_csv(fields) {
+        let (key, value) = field.split_once('=')?;
+        match key.trim().to_ascii_lowercase().as_str() {
+            "type" => entry.kind = unquote(value).to_ascii_lowercase(),
+            "base64" => entry.base64 = unquote(value),
+            "passphrase" | "private-key-passphrase" => entry.passphrase = Some(unquote(value)),
+            _ => {}
+        }
+    }
+    Some(entry)
 }
 
 fn parse_managed_header(rest: &str) -> ManagedConfigMeta {
@@ -770,9 +1116,10 @@ pub fn parse_proxy_list_text(content: &str, source_label: &str) -> ParsedProxyLi
             continue;
         }
         match parse_proxy_line(line, number, source_label) {
-            Ok(Some((node, warning))) if valid_remote_proxy(&node) => {
+            Ok(Some((mut node, warning))) if valid_remote_proxy(&node) => {
+                node.allow_local_keys = false;
                 if let Some(warning) = warning {
-                    if node.protocol == ProxyProtocol::Vless {
+                    if !matches!(node.protocol, ProxyProtocol::Unsupported(_)) {
                         parsed.diagnostics.push(warning);
                     } else {
                         parsed.diagnostics.push(proxy_list_diagnostic(
@@ -803,11 +1150,12 @@ pub fn parse_proxy_list_text(content: &str, source_label: &str) -> ParsedProxyLi
 
 fn section_name(line: &str) -> Option<&str> {
     let name = line.strip_prefix('[')?.strip_suffix(']')?.trim();
-    (name.starts_with(|c: char| c.is_alphabetic())
-        && !matches!(name, "true" | "false" | "null")
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-')))
+    (wireguard_section_name(name).is_some()
+        || (name.starts_with(|c: char| c.is_alphabetic())
+            && !matches!(name, "true" | "false" | "null")
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-'))))
     .then_some(name)
 }
 
@@ -839,21 +1187,33 @@ fn valid_remote_proxy(node: &ProxyNode) -> bool {
     match &node.protocol {
         ProxyProtocol::Direct | ProxyProtocol::Reject | ProxyProtocol::WireGuard => return true,
         ProxyProtocol::Unsupported(protocol)
-            if !matches!(
-                protocol.as_str(),
-                "snell" | "ssh" | "tuic-v4" | "mieru" | "shadowtls"
-            ) =>
+            if !matches!(protocol.as_str(), "snell" | "tuic-v4" | "mieru") =>
         {
             return false
         }
         _ => {}
     }
-    node.port > 0
-        && !node.server.is_empty()
-        && node
-            .server
+    (node.port > 0
+        || (node.protocol == ProxyProtocol::Hysteria2
+            && node
+                .params
+                .get("port-hopping")
+                .is_some_and(|v| !v.trim().is_empty())))
+        && valid_remote_server(&node.server)
+}
+
+fn valid_remote_server(server: &str) -> bool {
+    if server.contains([':', '[', ']']) {
+        let address = server
+            .strip_prefix('[')
+            .and_then(|address| address.strip_suffix(']'))
+            .unwrap_or(server);
+        return address.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    !server.is_empty()
+        && server
             .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'))
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 fn proxy_list_diagnostic(
@@ -908,18 +1268,42 @@ fn parse_proxy_line(
                 params: BTreeMap::new(),
                 line_number: line_no,
                 source: source.to_string(),
+                allow_local_keys: false,
             },
             None,
         )));
     }
 
-    let mut params = BTreeMap::new();
+    let mut params: BTreeMap<String, String> = BTreeMap::new();
     let mut positional = Vec::new();
+    let mut extra_positionals = 0;
+    let mut seen_kv = false;
+    let mut reading_host_keys = false;
     for token in tokens.iter().skip(1) {
-        if let Some((k, v)) = token.split_once('=') {
+        let assignment = token.split_once('=');
+        if reading_host_keys
+            && !assignment.is_some_and(|(key, _)| {
+                let key = key.trim();
+                !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        {
+            let keys = params.get_mut("server-fingerprint").unwrap();
+            keys.push(',');
+            keys.push_str(&unquote(token));
+        } else if let Some((k, v)) = assignment {
+            seen_kv = true;
+            reading_host_keys =
+                proto_raw == "ssh" && k.trim().eq_ignore_ascii_case("server-fingerprint");
             params.insert(k.trim().to_ascii_lowercase(), unquote(v));
         } else if !token.is_empty() {
-            positional.push(unquote(token));
+            if seen_kv {
+                extra_positionals += 1;
+            } else {
+                positional.push(unquote(token));
+            }
         }
     }
 
@@ -931,6 +1315,8 @@ fn parse_proxy_line(
         "hysteria2" | "hy2" => ProxyProtocol::Hysteria2,
         "tuic" | "tuic-v5" => ProxyProtocol::Tuic,
         "wireguard" => ProxyProtocol::WireGuard,
+        "shadowtls" | "shadow-tls" => ProxyProtocol::ShadowTls,
+        "ssh" => ProxyProtocol::Ssh,
         "http" => ProxyProtocol::Http,
         "https" => ProxyProtocol::Https,
         "socks5" => ProxyProtocol::Socks5,
@@ -941,10 +1327,16 @@ fn parse_proxy_line(
     };
 
     let server = positional.first().cloned().unwrap_or_default();
-    let port = positional
-        .get(1)
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(0);
+    let port = match positional.get(1).map(String::as_str) {
+        None | Some("") => 0,
+        Some(port) => port
+            .parse::<u16>()
+            .ok()
+            .filter(|_| port.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| {
+                proxy_list_diagnostic(line_no, DiagnosticSeverity::Warning, "代理端口无效。")
+            })?,
+    };
 
     // Legacy `custom` Shadowsocks syntax: `Name = custom, server, port, cipher, password, ...`
     if proto_raw == "custom" {
@@ -978,7 +1370,18 @@ fn parse_proxy_line(
     }
 
     let diagnostic = match &protocol {
-        ProxyProtocol::Vless if positional.len() > 2 => Some(proxy_list_diagnostic(
+        ProxyProtocol::Hysteria2 if extra_positionals > 0 || positional.len() > 2 => Some(proxy_list_diagnostic(
+            line_no,
+            DiagnosticSeverity::Warning,
+            &format!("节点 '{name}' 包含未识别的额外位置参数。port-hopping 或 alpn 包含多个值时请用引号包裹。"),
+        )),
+        ProxyProtocol::Vless
+        | ProxyProtocol::Tuic
+        | ProxyProtocol::AnyTls
+        | ProxyProtocol::Trojan
+        | ProxyProtocol::VMess
+        | ProxyProtocol::ShadowTls
+        | ProxyProtocol::Ssh if extra_positionals > 0 || positional.len() > 2 => Some(proxy_list_diagnostic(
             line_no,
             DiagnosticSeverity::Warning,
             &format!("节点 '{name}' 包含未识别的额外位置参数。alpn 包含多个值时请用引号包裹。"),
@@ -988,15 +1391,20 @@ fn parse_proxy_line(
             line_number: line_no,
             section: "Proxy".to_string(),
             message: format!(
-                "节点 '{name}' 使用闭源私有协议 Snell，sing-box 无法原生连接，编译时将安全降级跳过。"
+                "节点 '{name}' 暂未启用 Snell 编译，编译时将安全降级跳过。"
             ),
         }),
-        ProxyProtocol::Unsupported(raw) => Some(ParseDiagnostic {
+        ProxyProtocol::Unsupported(_) => Some(ParseDiagnostic {
             severity: DiagnosticSeverity::Warning,
             line_number: line_no,
             section: "Proxy".to_string(),
-            message: format!("节点 '{name}' 使用暂未映射的协议 '{raw}'。"),
+            message: format!("节点 '{name}' 使用暂未映射的协议。"),
         }),
+        _ if extra_positionals > 0 => Some(proxy_list_diagnostic(
+            line_no,
+            DiagnosticSeverity::Warning,
+            &format!("节点 '{name}' 包含未识别的额外位置参数。"),
+        )),
         _ => None,
     };
 
@@ -1009,6 +1417,7 @@ fn parse_proxy_line(
             params,
             line_number: line_no,
             source: source.to_string(),
+            allow_local_keys: false,
         },
         diagnostic,
     )))

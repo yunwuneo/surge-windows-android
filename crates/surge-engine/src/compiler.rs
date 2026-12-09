@@ -9,15 +9,28 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use surge_conf::parser::parse_logical_rule_clauses;
 use surge_conf::{
-    is_valid_android_package_name, resolve_policy_chain, split_surge_csv, GeneralConfig,
-    MitmHostAtom, MitmHostRule, MitmPortSpec, ProxyGroup, ProxyGroupKind, ProxyNode, ProxyProtocol,
-    RuleKind, SurgeConfig, SurgeRule,
+    is_valid_android_package_name, resolve_policy_chain, GeneralConfig, HostEntry, MitmHostAtom,
+    MitmHostRule, MitmPortSpec, ProxyGroup, ProxyGroupKind, ProxyNode, ProxyProtocol, RuleKind,
+    SurgeConfig, SurgeRule,
 };
 use url::Url;
 
+mod common;
+mod hysteria2;
+#[cfg(test)]
+mod protocol_tests;
+mod shadowtls;
+mod ssh;
 mod vless;
 #[cfg(test)]
 mod vless_tests;
+mod wireguard;
+
+use common::{
+    check_grpc_mode, compile_grpc, compile_tls, compile_ws, is_standard_uuid, node_error,
+    node_message, nonempty_param, parse_positive_duration, required_param, strict_bool_param,
+    validate_server, validate_sni, TlsOptions, TlsTransport,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -200,9 +213,15 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
     } else {
         json!({ "server": "dns-local", "strategy": "ipv4_only" })
     };
+    let hosts = HostTable::new(
+        &config.hosts,
+        opts.outbound_mode != OutboundMode::Direct,
+        &mut warnings,
+    );
 
     // 1. Compile Outbound Proxy Nodes
     let mut outbounds: Vec<Value> = Vec::new();
+    let mut endpoints = Vec::new();
     outbounds.push(json!({
         "type": "direct",
         "tag": "DIRECT"
@@ -219,6 +238,12 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         .iter()
         .map(|group| group.name.as_str())
         .collect();
+    let mut occupied_tags: BTreeSet<_> = config
+        .proxies
+        .iter()
+        .map(|node| node.name.clone())
+        .chain(group_names.iter().map(|name| (*name).to_owned()))
+        .collect();
     let mut compiled_nodes = Vec::new();
     for node in &config.proxies {
         if group_names.contains(node.name.as_str())
@@ -227,11 +252,37 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         {
             continue;
         }
-        match compile_proxy_node(node, &domain_resolver, &opts.target, &mut warnings) {
-            Ok(Some(val)) => {
-                compiled_nodes.push(node);
+        let inline_tag = shadowtls::uses_inline(node).then(|| {
+            let base = format!("__shadowtls::{}", node.name);
+            let mut candidate = base.clone();
+            for suffix in 2.. {
+                if !occupied_tags.contains(&candidate) && !reserved(&candidate) {
+                    break;
+                }
+                candidate = format!("{base}:{suffix}");
+            }
+            candidate
+        });
+        match compile_proxy_node(
+            node,
+            config,
+            &hosts,
+            &domain_resolver,
+            &opts.target,
+            inline_tag,
+        ) {
+            Ok(Some(compiled)) => {
+                if compiled.outer_detour_tag != node.name {
+                    occupied_tags.insert(compiled.outer_detour_tag.clone());
+                }
+                compiled_nodes.push((node, compiled.outer_detour_tag));
                 valid_tags.insert(node.name.clone());
-                outbounds.push(val);
+                match compiled.primary {
+                    CompiledPrimary::Outbound(value) => outbounds.push(value),
+                    CompiledPrimary::Endpoint(value) => endpoints.push(value),
+                }
+                outbounds.extend(compiled.companion_outbounds);
+                warnings.extend(compiled.warnings);
             }
             Ok(None) => {}
             Err(warn) => warnings.push(warn),
@@ -285,7 +336,13 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         outbounds.push(group_json);
     }
 
-    apply_node_detours(&compiled_nodes, &mut outbounds, &valid_tags, &mut warnings);
+    apply_node_detours(
+        &compiled_nodes,
+        &mut outbounds,
+        &mut endpoints,
+        &valid_tags,
+        &mut warnings,
+    );
 
     // Add a synthetic `GLOBAL` selector so OutboundMode::Global can route cleanly
     let mut global_members = vec!["DIRECT".to_string()];
@@ -345,7 +402,14 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         })
     };
 
-    let primary_detour = primary_dns_detour(config, opts, &valid_tags, &global_default);
+    let excluded_dns_tags = dns_detour_exclusions(&outbounds, &valid_tags);
+    let primary_detour = primary_dns_detour(
+        config,
+        opts,
+        &valid_tags,
+        &excluded_dns_tags,
+        &global_default,
+    );
     let encrypted = config
         .general
         .encrypted_dns_servers
@@ -367,8 +431,10 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
     let mut dns_rules = Vec::new();
     let mut static_domains = Vec::new();
     let mut static_suffixes = Vec::new();
+    let mut host_aliases = Vec::new();
     if opts.outbound_mode != OutboundMode::Direct {
-        let (hosts, wildcard_hosts) = static_dns_hosts(config, &mut warnings);
+        let (hosts, wildcard_hosts, aliases) = hosts.into_dns_hosts();
+        host_aliases = aliases;
         if !hosts.is_empty() {
             static_domains.extend(hosts.keys().cloned());
             dns_rules.push(json!({
@@ -386,10 +452,15 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
                     format!("*{suffix}. 60 IN {record_type} {ip}")
                 })
                 .collect();
-            dns_rules.push(json!({
-                "domain_suffix": [&suffix], "action": "predefined", "rcode": "NOERROR",
-                "answer": records
-            }));
+            let excluded: Vec<_> = host_aliases
+                .iter()
+                .filter(|name| name.ends_with(&suffix))
+                .collect();
+            let mut rule = wildcard_host_match(&[&suffix], &excluded);
+            rule["action"] = json!("predefined");
+            rule["rcode"] = json!("NOERROR");
+            rule["answer"] = json!(records);
+            dns_rules.push(rule);
             static_suffixes.push(suffix);
         }
     }
@@ -502,17 +573,10 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
     }
     if !static_suffixes.is_empty() {
         // Wildcard answers come from predefined DNS rules. The hosts transport uses exact keys.
-        let mut wildcard = if static_domains.is_empty() {
-            json!({ "domain_suffix": &static_suffixes, "action": "resolve" })
-        } else {
-            json!({
-                "type": "logical", "mode": "and", "action": "resolve",
-                "rules": [
-                    { "domain_suffix": &static_suffixes },
-                    { "domain": &static_domains, "invert": true }
-                ]
-            })
-        };
+        let excluded: Vec<_> = static_domains.iter().chain(&host_aliases).collect();
+        let suffixes: Vec<_> = static_suffixes.iter().collect();
+        let mut wildcard = wildcard_host_match(&suffixes, &excluded);
+        wildcard["action"] = json!("resolve");
         if !config.general.ipv6 {
             wildcard["strategy"] = json!("ipv4_only");
         }
@@ -589,18 +653,48 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
                         // an explicit `action: "resolve"` rule runs. Inserting it right before
                         // the first GEOIP / resolving IP-CIDR preserves Surge's domain-first
                         // evaluation with zero DNS pollution for domain rules above.
-                        let mut resolve = json!({ "action": "resolve", "server": "dns-local" });
+                        let alias_exclusions: Vec<_> = host_aliases
+                            .iter()
+                            .filter(|name| {
+                                static_suffixes.iter().any(|suffix| name.ends_with(suffix))
+                            })
+                            .collect();
+                        let mut resolve =
+                            if !static_suffixes.is_empty() && !alias_exclusions.is_empty() {
+                                let suffixes: Vec<_> = static_suffixes.iter().collect();
+                                let wildcard = wildcard_host_match(&suffixes, &alias_exclusions);
+                                if static_domains.is_empty() {
+                                    let mut rule = wildcard;
+                                    rule["invert"] = json!(true);
+                                    rule
+                                } else {
+                                    json!({
+                                        "type": "logical",
+                                        "mode": "or",
+                                        "invert": true,
+                                        "rules": [
+                                            { "domain": static_domains },
+                                            wildcard
+                                        ]
+                                    })
+                                }
+                            } else {
+                                let mut rule = json!({});
+                                if !static_domains.is_empty() {
+                                    rule["domain"] = json!(static_domains);
+                                }
+                                if !static_suffixes.is_empty() {
+                                    rule["domain_suffix"] = json!(static_suffixes);
+                                }
+                                if !static_domains.is_empty() || !static_suffixes.is_empty() {
+                                    rule["invert"] = json!(true);
+                                }
+                                rule
+                            };
+                        resolve["action"] = json!("resolve");
+                        resolve["server"] = json!("dns-local");
                         if !config.general.ipv6 {
                             resolve["strategy"] = json!("ipv4_only");
-                        }
-                        if !static_domains.is_empty() {
-                            resolve["domain"] = json!(static_domains);
-                        }
-                        if !static_suffixes.is_empty() {
-                            resolve["domain_suffix"] = json!(static_suffixes);
-                        }
-                        if !static_domains.is_empty() || !static_suffixes.is_empty() {
-                            resolve["invert"] = json!(true);
                         }
                         route_rules.push(resolve);
                         dns_resolve_inserted = true;
@@ -672,7 +766,7 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         _ => "info",
     };
 
-    let config_json = json!({
+    let mut config_json = json!({
         "log": {
             "level": log_level,
             "timestamp": true
@@ -701,6 +795,9 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         "outbounds": outbounds,
         "route": Value::Object(route_obj)
     });
+    if !endpoints.is_empty() {
+        config_json["endpoints"] = json!(endpoints);
+    }
 
     CompiledSingBoxPlan {
         config_json,
@@ -748,14 +845,47 @@ fn encrypted_dns(server: &str) -> Option<Value> {
     Some(dns)
 }
 
+fn dns_detour_exclusions<'a>(
+    outbounds: &'a [Value],
+    valid_tags: &BTreeSet<String>,
+) -> BTreeSet<&'a str> {
+    let mut excluded: BTreeSet<_> = outbounds
+        .iter()
+        .filter(|outbound| outbound["type"] == "shadowtls")
+        .filter_map(|outbound| outbound["tag"].as_str())
+        .filter(|tag| valid_tags.contains(*tag))
+        .collect();
+    while !excluded.is_empty() {
+        let previous = excluded.len();
+        for outbound in outbounds {
+            // Groups can change their active member without recompiling the DNS detour.
+            let reaches_shadowtls = outbound["outbounds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|tag| excluded.contains(tag));
+            if reaches_shadowtls {
+                excluded.insert(outbound["tag"].as_str().unwrap());
+            }
+        }
+        if excluded.len() == previous {
+            break;
+        }
+    }
+    excluded
+}
+
 fn primary_dns_detour<'a>(
     config: &'a SurgeConfig,
     opts: &CompileOptions,
     valid_tags: &BTreeSet<String>,
+    excluded_dns_tags: &BTreeSet<&str>,
     global_default: &'a str,
 ) -> Option<&'a str> {
     let is_proxy = |policy: &str| {
         valid_tags.contains(policy)
+            && !excluded_dns_tags.contains(policy)
             && policy != "GLOBAL"
             && !policy.eq_ignore_ascii_case("DIRECT")
             && !is_reject_policy(policy)
@@ -810,45 +940,176 @@ fn primary_dns_detour<'a>(
 
 type DnsHostMap = BTreeMap<String, Vec<IpAddr>>;
 
-fn static_dns_hosts(
-    config: &SurgeConfig,
-    warnings: &mut Vec<String>,
-) -> (DnsHostMap, Vec<(String, Vec<IpAddr>)>) {
-    let mut hosts = BTreeMap::new();
-    let mut wildcards = BTreeMap::new();
-    for host in &config.hosts {
-        let name = host.pattern.trim_end_matches('.').to_ascii_lowercase();
-        let addresses: Vec<IpAddr> = split_surge_csv(&host.value)
-            .iter()
-            .filter_map(|address| address.parse().ok())
+fn wildcard_host_match(suffixes: &[&String], excluded: &[&String]) -> Value {
+    if excluded.is_empty() {
+        json!({ "domain_suffix": suffixes })
+    } else {
+        json!({
+            "type": "logical", "mode": "and",
+            "rules": [
+                { "domain_suffix": suffixes },
+                { "domain": excluded, "invert": true }
+            ]
+        })
+    }
+}
+
+enum HostValue {
+    Static(Vec<IpAddr>),
+    Alias(String),
+}
+
+#[derive(Default)]
+struct HostTable {
+    exact: BTreeMap<String, HostValue>,
+    wildcards: BTreeMap<String, HostValue>,
+}
+
+impl HostTable {
+    fn new(entries: &[HostEntry], warn_invalid: bool, warnings: &mut Vec<String>) -> Self {
+        let mut table = Self::default();
+        for host in entries {
+            let raw = host.value.trim();
+            let value = raw
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or(raw);
+            if value
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("server:"))
+            {
+                continue;
+            }
+            let pattern = host.pattern.trim_end_matches('.').to_ascii_lowercase();
+            let (name, entries) = match pattern.strip_prefix("*.") {
+                Some(suffix) => (suffix, &mut table.wildcards),
+                None => (pattern.as_str(), &mut table.exact),
+            };
+            let addresses: Vec<IpAddr> = value
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter_map(|address| address.parse().ok())
+                .collect();
+            let mapping = if !addresses.is_empty() {
+                Some(HostValue::Static(addresses))
+            } else if is_host_domain(value) {
+                Some(HostValue::Alias(value.to_string()))
+            } else {
+                None
+            };
+            if let Some(mapping) = mapping.filter(|_| is_host_domain(name)) {
+                entries.insert(name.to_string(), mapping);
+            } else if warn_invalid {
+                warnings.push(format!(
+                    "L{}: [Host] 需要有效的域名或通配符，以及静态 IP 或域名别名。",
+                    host.line_number
+                ));
+            }
+        }
+        table
+    }
+
+    fn lookup(&self, name: &str) -> Option<&HostValue> {
+        if let Some(value) = self.exact.get(name) {
+            return Some(value);
+        }
+        // Surge wildcard mappings include the apex. Try the most specific suffix first.
+        let mut suffix = name;
+        loop {
+            if let Some(value) = self.wildcards.get(suffix) {
+                return Some(value);
+            }
+            suffix = suffix.split_once('.')?.1;
+        }
+    }
+
+    fn resolve(
+        &self,
+        node: &ProxyNode,
+        server: &str,
+        ipv6: bool,
+        warnings: &mut Vec<String>,
+    ) -> Option<String> {
+        if is_ip_literal(server) {
+            return None;
+        }
+        let mut current = server;
+        let mut seen = BTreeSet::new();
+        for depth in 0..=8 {
+            let name = current.trim_end_matches('.').to_ascii_lowercase();
+            let Some(mapping) = self.lookup(&name) else {
+                return (depth != 0).then(|| current.to_string());
+            };
+            let warning = if !seen.insert(name) {
+                "[Host] 别名解析检测到循环，已回退到原始 server。"
+            } else {
+                match mapping {
+                    HostValue::Alias(_) if depth == 8 => {
+                        "[Host] 别名解析超过 8 层，已回退到原始 server。"
+                    }
+                    HostValue::Alias(next) => {
+                        current = next;
+                        continue;
+                    }
+                    HostValue::Static(addresses) => {
+                        if let Some(ip) = addresses.iter().find(|ip| ipv6 || ip.is_ipv4()) {
+                            return Some(ip.to_string());
+                        }
+                        "[Host] 静态映射仅包含 IPv6 地址，已回退到原始 server。"
+                    }
+                }
+            };
+            warnings.push(node_message(node, warning));
+            return None;
+        }
+        unreachable!("depth limit is checked before following an alias")
+    }
+
+    fn into_dns_hosts(self) -> (DnsHostMap, Vec<(String, Vec<IpAddr>)>, Vec<String>) {
+        let mut exact = DnsHostMap::new();
+        let mut aliases = BTreeSet::new();
+        for (name, value) in self.exact {
+            match value {
+                HostValue::Static(addresses) => {
+                    exact.insert(name, addresses);
+                }
+                HostValue::Alias(_) => {
+                    aliases.insert(name);
+                }
+            }
+        }
+        let mut wildcards: Vec<_> = self
+            .wildcards
+            .into_iter()
+            .filter_map(static_host)
+            .map(|(suffix, ips)| {
+                if !aliases.contains(&suffix) {
+                    exact.entry(suffix.clone()).or_insert_with(|| ips.clone());
+                }
+                (format!(".{suffix}"), ips)
+            })
             .collect();
-        let name = name
-            .strip_prefix('*')
-            .filter(|suffix| suffix.starts_with('.'))
-            .map_or((name.as_str(), false), |suffix| (suffix, true));
-        if name.0.trim_start_matches('.').is_empty() || name.0.contains('*') || addresses.is_empty()
-        {
-            warnings.push(format!(
-                "L{}: [Host] requires an exact or wildcard hostname and a static IP.",
-                host.line_number
-            ));
-            continue;
-        }
-        if name.1 {
-            wildcards.insert(name.0.to_owned(), addresses);
-        } else {
-            hosts.insert(name.0.to_owned(), addresses);
-        }
+        wildcards.sort_by_key(|(suffix, _)| std::cmp::Reverse(suffix.len()));
+        (exact, wildcards, aliases.into_iter().collect())
     }
-    // Surge treats the apex as part of a wildcard host mapping.
-    for (suffix, addresses) in &wildcards {
-        hosts
-            .entry(suffix.trim_start_matches('.').to_owned())
-            .or_insert_with(|| addresses.clone());
+}
+
+fn static_host((name, value): (String, HostValue)) -> Option<(String, Vec<IpAddr>)> {
+    match value {
+        HostValue::Static(addresses) => Some((name, addresses)),
+        HostValue::Alias(_) => None,
     }
-    let mut wildcards: Vec<_> = wildcards.into_iter().collect();
-    wildcards.sort_by_key(|(suffix, _)| std::cmp::Reverse(suffix.len()));
-    (hosts, wildcards)
+}
+
+fn is_host_domain(value: &str) -> bool {
+    let value = value.trim_end_matches('.');
+    let last = value.rsplit('.').next().unwrap_or_default();
+    !last.bytes().all(|b| b.is_ascii_digit())
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        })
 }
 
 fn compile_android_tun(general: &GeneralConfig, opts: &CompileOptions) -> Value {
@@ -1314,369 +1575,402 @@ fn resolve_outbound_or_direct(
     "DIRECT".to_string()
 }
 
+enum CompiledPrimary {
+    Outbound(Value),
+    Endpoint(Value),
+}
+
+struct CompiledProxy {
+    primary: CompiledPrimary,
+    companion_outbounds: Vec<Value>,
+    outer_detour_tag: String,
+    warnings: Vec<String>,
+}
+
 fn compile_proxy_node(
     node: &ProxyNode,
+    config: &SurgeConfig,
+    hosts: &HostTable,
     domain_resolver: &Value,
     target: &CompileTarget,
-    warnings: &mut Vec<String>,
-) -> Result<Option<Value>, String> {
-    let mut obj = Map::new();
-    obj.insert("tag".to_string(), json!(node.name));
-
-    let bool_param = |key: &str, default: bool| -> bool {
-        node.params
-            .get(key)
-            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(default)
-    };
-
-    match &node.protocol {
+    inline_tag: Option<String>,
+) -> Result<Option<CompiledProxy>, String> {
+    let mut warnings = Vec::new();
+    let mut companion_outbounds = Vec::new();
+    if inline_tag.is_some() {
+        shadowtls::validate_inner(node)?;
+    }
+    let primary = match &node.protocol {
         ProxyProtocol::Direct | ProxyProtocol::Reject => return Ok(None),
-        ProxyProtocol::Vless => {
-            let mut node_warnings = Vec::new();
-            let value = vless::compile(node, domain_resolver, target, &mut node_warnings)?;
-            warnings.extend(node_warnings);
-            return Ok(Some(value));
+        ProxyProtocol::WireGuard => CompiledPrimary::Endpoint(wireguard::compile(
+            node,
+            config,
+            hosts,
+            domain_resolver,
+            &mut warnings,
+        )?),
+        ProxyProtocol::Unsupported(_) => {
+            return Err(node_error(node, "当前编译器不支持该协议。"));
         }
-        ProxyProtocol::Shadowsocks => {
-            let cipher = node
-                .params
-                .get("encrypt-method")
-                .cloned()
-                .unwrap_or_else(|| "aes-256-gcm".to_string());
-            let password = node.params.get("password").cloned().unwrap_or_default();
-            obj.insert("type".to_string(), json!("shadowsocks"));
-            obj.insert("server".to_string(), json!(node.server));
-            obj.insert("server_port".to_string(), json!(node.port));
-            obj.insert("method".to_string(), json!(cipher));
-            obj.insert("password".to_string(), json!(password));
-            if !bool_param("udp-relay", true) {
-                obj.insert("network".to_string(), json!("tcp"));
-            }
-            if let Some(obfs_raw) = node.params.get("obfs") {
-                let obfs_mode = obfs_raw.trim().to_ascii_lowercase();
-                if matches!(obfs_mode.as_str(), "http" | "tls") {
-                    let mut opts_parts = vec![format!("obfs={obfs_mode}")];
-                    if let Some(host) = node
-                        .params
-                        .get("obfs-host")
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
-                    {
-                        opts_parts.push(format!("obfs-host={host}"));
-                    }
-                    if let Some(uri) = node
-                        .params
-                        .get("obfs-uri")
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
-                    {
-                        opts_parts.push(format!("obfs-uri={uri}"));
-                    }
-                    obj.insert("plugin".to_string(), json!("obfs-local"));
-                    obj.insert("plugin_opts".to_string(), json!(opts_parts.join(";")));
-                }
-            }
+        ProxyProtocol::External => {
+            return Err(node_error(node, "当前编译器尚未启用该协议。"));
         }
-        ProxyProtocol::Trojan => {
-            let password = node.params.get("password").cloned().unwrap_or_default();
-            let sni = node
-                .params
-                .get("sni")
-                .cloned()
-                .unwrap_or_else(|| node.server.clone());
-            let insecure = bool_param("skip-cert-verify", false);
-            obj.insert("type".to_string(), json!("trojan"));
-            obj.insert("server".to_string(), json!(node.server));
-            obj.insert("server_port".to_string(), json!(node.port));
-            obj.insert("password".to_string(), json!(password));
-            obj.insert(
-                "tls".to_string(),
-                json!({
-                    "enabled": true,
-                    "server_name": sni,
-                    "insecure": insecure
-                }),
-            );
-            if bool_param("ws", false) {
-                obj.insert("transport".to_string(), websocket_transport(node));
-            }
-        }
-        ProxyProtocol::VMess => {
-            let uuid = node.params.get("username").cloned().unwrap_or_default();
-            let tls_enabled = bool_param("tls", false);
-            let sni = node
-                .params
-                .get("sni")
-                .cloned()
-                .unwrap_or_else(|| node.server.clone());
-            let insecure = bool_param("skip-cert-verify", false);
-            let alter_id = if bool_param("vmess-aead", true) { 0 } else { 1 };
-
-            obj.insert("type".to_string(), json!("vmess"));
-            obj.insert("server".to_string(), json!(node.server));
-            obj.insert("server_port".to_string(), json!(node.port));
-            obj.insert("uuid".to_string(), json!(uuid));
-            obj.insert("alter_id".to_string(), json!(alter_id));
-            let security = node
-                .params
-                .get("encrypt-method")
-                .or_else(|| node.params.get("cipher"))
-                .or_else(|| node.params.get("security"))
-                .map(String::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let security = match security.as_str() {
-                "" => "auto",
-                "chacha20-ietf-poly1305" => "chacha20-poly1305",
-                "auto" | "none" | "zero" | "aes-128-gcm" | "chacha20-poly1305" | "aes-128-ctr" => {
-                    &security
-                }
-                _ => {
-                    return Err(format!(
-                        "VMess node '{}' uses an unsupported cipher.",
-                        node.name
-                    ))
-                }
+        protocol => {
+            let mut outbound = match protocol {
+                ProxyProtocol::Vless => vless::compile(node, target, &mut warnings)?,
+                ProxyProtocol::Hysteria2 => hysteria2::compile(node, &mut warnings)?,
+                ProxyProtocol::ShadowTls => shadowtls::compile(node, &mut warnings)?,
+                ProxyProtocol::Ssh => ssh::compile(node, config, &mut warnings)?,
+                _ => compile_standard_node(node, target, &mut warnings)?,
             };
-            obj.insert("security".to_string(), json!(security));
-            if tls_enabled {
-                obj.insert(
-                    "tls".to_string(),
-                    json!({
-                        "enabled": true,
-                        "server_name": sni,
-                        "insecure": insecure
-                    }),
-                );
+            let mut server_replaced = inline_tag.is_some();
+            let outer = if let Some(tag) = &inline_tag {
+                companion_outbounds.push(shadowtls::compile_inline(
+                    node,
+                    &mut outbound,
+                    tag,
+                    &mut warnings,
+                )?);
+                companion_outbounds.last_mut().unwrap()
+            } else {
+                &mut outbound
+            };
+            if let Some(server) = outer["server"].as_str() {
+                // TLS was compiled with the original server name.
+                if let Some(resolved) =
+                    hosts.resolve(node, server, config.general.ipv6, &mut warnings)
+                {
+                    server_replaced = true;
+                    outer["server"] = json!(resolved);
+                }
+                if outer["server"]
+                    .as_str()
+                    .is_some_and(|server| !is_ip_literal(server))
+                {
+                    outer["domain_resolver"] = domain_resolver.clone();
+                }
             }
-            if bool_param("ws", false) {
-                obj.insert("transport".to_string(), websocket_transport(node));
+            if server_replaced
+                && matches!(node.protocol, ProxyProtocol::VMess | ProxyProtocol::Vless)
+                && outbound.get("tls").is_none()
+                && !is_ip_literal(node.server.trim())
+            {
+                preserve_transport_host(&mut outbound, node.server.trim());
             }
+            CompiledPrimary::Outbound(outbound)
         }
-        ProxyProtocol::Hysteria2 => {
-            let password = node.params.get("password").cloned().unwrap_or_default();
-            let sni = node
-                .params
-                .get("sni")
-                .cloned()
-                .unwrap_or_else(|| node.server.clone());
-            let insecure = bool_param("skip-cert-verify", false);
+    };
+    Ok(Some(CompiledProxy {
+        primary,
+        companion_outbounds,
+        outer_detour_tag: inline_tag.unwrap_or_else(|| node.name.clone()),
+        warnings,
+    }))
+}
 
-            obj.insert("type".to_string(), json!("hysteria2"));
-            obj.insert("server".to_string(), json!(node.server));
-            obj.insert("server_port".to_string(), json!(node.port));
-            obj.insert("password".to_string(), json!(password));
-            if let Some(dl) = node
-                .params
-                .get("download-bandwidth")
-                .and_then(|v| v.parse::<u64>().ok())
-            {
-                obj.insert("down_mbps".to_string(), json!(dl));
+fn preserve_transport_host(outbound: &mut Value, server: &str) {
+    let Some(transport) = outbound.get_mut("transport") else {
+        return;
+    };
+    match transport["type"].as_str() {
+        Some("ws") => {
+            let explicit_host = transport["headers"]
+                .as_object()
+                .is_some_and(|headers| headers.keys().any(|key| key.eq_ignore_ascii_case("host")));
+            if !explicit_host {
+                transport["headers"]["Host"] = json!(server);
             }
-            if let Some(up) = node
-                .params
-                .get("upload-bandwidth")
-                .and_then(|value| value.parse::<u64>().ok())
-            {
-                obj.insert("up_mbps".to_string(), json!(up));
-            }
-            if let Some(kind) = node
-                .params
-                .get("obfs")
-                .filter(|kind| kind.eq_ignore_ascii_case("salamander"))
-            {
-                let password = node
-                    .params
-                    .get("obfs-password")
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        format!(
-                            "节点 '{}' 的 Hysteria2 obfs 缺少 obfs-password。",
-                            node.name
-                        )
-                    })?;
-                obj.insert(
-                    "obfs".to_string(),
-                    json!({"type": kind.to_ascii_lowercase(), "password": password}),
-                );
-            } else if node
-                .params
-                .get("obfs")
-                .is_some_and(|kind| !kind.eq_ignore_ascii_case("none") && !kind.is_empty())
-            {
-                return Err(format!(
-                    "节点 '{}' 使用了不支持的 Hysteria2 obfs 类型。",
-                    node.name
-                ));
-            }
-            obj.insert(
-                "tls".to_string(),
-                json!({
-                    "enabled": true,
-                    "server_name": sni,
-                    "insecure": insecure
-                }),
-            );
         }
-        ProxyProtocol::Tuic => {
-            let uuid = node.params.get("uuid").cloned().unwrap_or_default();
-            let password = node
-                .params
-                .get("password")
-                .or_else(|| node.params.get("token"))
-                .cloned()
-                .unwrap_or_default();
-            let sni = node
-                .params
-                .get("sni")
-                .cloned()
-                .unwrap_or_else(|| node.server.clone());
-            let insecure = bool_param("skip-cert-verify", false);
+        Some("httpupgrade") if transport.get("host").is_none() => {
+            transport["host"] = json!(server);
+        }
+        _ => {}
+    }
+}
 
-            obj.insert("type".to_string(), json!("tuic"));
-            obj.insert("server".to_string(), json!(node.server));
-            obj.insert("server_port".to_string(), json!(node.port));
-            obj.insert("uuid".to_string(), json!(uuid));
-            obj.insert("password".to_string(), json!(password));
-            obj.insert("congestion_control".to_string(), json!("bbr"));
-            obj.insert(
-                "tls".to_string(),
-                json!({
-                    "enabled": true,
-                    "server_name": sni,
-                    "insecure": insecure
-                }),
-            );
+fn compile_standard_node(
+    node: &ProxyNode,
+    target: &CompileTarget,
+    warnings: &mut Vec<String>,
+) -> Result<Value, String> {
+    let server = validate_server(node, true)?;
+    let mut outbound = json!({
+        "tag": node.name,
+        "server": server,
+        "server_port": node.port,
+    });
+    match node.protocol {
+        ProxyProtocol::Shadowsocks => compile_shadowsocks(node, &mut outbound)?,
+        ProxyProtocol::Trojan | ProxyProtocol::VMess => {
+            compile_trojan_or_vmess(node, server, &mut outbound, target, warnings)?;
         }
+        ProxyProtocol::Tuic => compile_tuic(node, server, &mut outbound, warnings)?,
         ProxyProtocol::Http | ProxyProtocol::Https => {
-            obj.insert("type".to_string(), json!("http"));
-            obj.insert("server".to_string(), json!(node.server));
-            obj.insert("server_port".to_string(), json!(node.port));
-            if let Some(u) = node.params.get("username") {
-                obj.insert("username".to_string(), json!(u));
-            }
-            if let Some(p) = node.params.get("password") {
-                obj.insert("password".to_string(), json!(p));
-            }
-            if node.protocol == ProxyProtocol::Https || bool_param("tls", false) {
-                let sni = node
-                    .params
-                    .get("sni")
-                    .cloned()
-                    .unwrap_or_else(|| node.server.clone());
-                obj.insert(
-                    "tls".to_string(),
-                    json!({
-                        "enabled": true,
-                        "server_name": sni,
-                        "insecure": bool_param("skip-cert-verify", false)
-                    }),
-                );
+            outbound["type"] = json!("http");
+            add_proxy_credentials(node, &mut outbound);
+            let tls_enabled =
+                node.protocol == ProxyProtocol::Https || strict_bool_param(node, "tls", false)?;
+            if let Some(tls) = compile_tls(
+                node,
+                validate_sni(node, server)?,
+                TlsOptions {
+                    enabled: tls_enabled,
+                    ..Default::default()
+                },
+                warnings,
+            )? {
+                outbound["tls"] = tls;
             }
         }
         ProxyProtocol::Socks5 | ProxyProtocol::Socks5Tls => {
-            obj.insert("type".to_string(), json!("socks"));
-            obj.insert("server".to_string(), json!(node.server));
-            obj.insert("server_port".to_string(), json!(node.port));
-            if let Some(u) = node.params.get("username") {
-                obj.insert("username".to_string(), json!(u));
+            if node.protocol == ProxyProtocol::Socks5Tls || strict_bool_param(node, "tls", false)? {
+                return Err(node_error(node, "当前 sing-box 的 SOCKS5 出站不支持 TLS。"));
             }
-            if let Some(p) = node.params.get("password") {
-                obj.insert("password".to_string(), json!(p));
-            }
-            if node.protocol == ProxyProtocol::Socks5Tls || bool_param("tls", false) {
-                let sni = node
-                    .params
-                    .get("sni")
-                    .cloned()
-                    .unwrap_or_else(|| node.server.clone());
-                obj.insert(
-                    "tls".to_string(),
-                    json!({
-                        "enabled": true,
-                        "server_name": sni,
-                        "insecure": bool_param("skip-cert-verify", false)
-                    }),
-                );
-            }
+            outbound["type"] = json!("socks");
+            outbound["version"] = json!("5");
+            add_proxy_credentials(node, &mut outbound);
         }
-        ProxyProtocol::AnyTls => {
-            let password = node.params.get("password").cloned().unwrap_or_default();
-            let sni = node
-                .params
-                .get("sni")
-                .cloned()
-                .unwrap_or_else(|| node.server.clone());
-            obj.insert("type".to_string(), json!("anytls"));
-            obj.insert("server".to_string(), json!(node.server));
-            obj.insert("server_port".to_string(), json!(node.port));
-            obj.insert("password".to_string(), json!(password));
-            obj.insert(
-                "tls".to_string(),
-                json!({
-                    "enabled": true,
-                    "server_name": sni,
-                    "insecure": bool_param("skip-cert-verify", false)
-                }),
-            );
-        }
-        other => {
-            return Err(format!(
-                "节点 '{}' (协议: {}) 暂未编译进 sing-box 出站列表，已自动忽略。",
-                node.name,
-                other.label()
-            ));
-        }
+        ProxyProtocol::AnyTls => compile_anytls(node, server, &mut outbound, warnings)?,
+        _ => unreachable!("protocol compiled separately"),
     }
-
-    if !node.server.is_empty() && !is_ip_literal(&node.server) {
-        obj.insert("domain_resolver".to_string(), domain_resolver.clone());
+    if matches!(
+        node.protocol,
+        ProxyProtocol::Shadowsocks
+            | ProxyProtocol::Trojan
+            | ProxyProtocol::VMess
+            | ProxyProtocol::Tuic
+            | ProxyProtocol::Socks5
+    ) && !strict_bool_param(node, "udp-relay", true)?
+    {
+        outbound["network"] = json!("tcp");
     }
-    Ok(Some(Value::Object(obj)))
+    Ok(outbound)
 }
 
-fn websocket_transport(node: &ProxyNode) -> Value {
-    let mut transport = json!({
-        "type": "ws", "path": node.params.get("ws-path").map(String::as_str).unwrap_or("/")
-    });
-    if let Some(headers) = node.params.get("ws-headers") {
-        let headers = headers.trim();
-        let headers = headers
-            .strip_prefix('{')
-            .and_then(|value| value.strip_suffix('}'))
-            .or_else(|| {
-                headers
-                    .strip_prefix('(')
-                    .and_then(|value| value.strip_suffix(')'))
-            })
-            .unwrap_or(headers);
-        let headers: BTreeMap<_, _> = headers
-            .split('|')
-            .filter_map(|header| header.split_once([':', '=']))
-            .map(|(key, value)| (key.trim(), value.trim()))
-            .filter(|(key, _)| !key.is_empty())
-            .collect();
-        if !headers.is_empty() {
-            transport["headers"] = json!(headers);
+fn add_proxy_credentials(node: &ProxyNode, outbound: &mut Value) {
+    for key in ["username", "password"] {
+        if let Some(value) = node.params.get(key) {
+            outbound[key] = json!(value);
         }
     }
-    transport
+}
+
+fn compile_shadowsocks(node: &ProxyNode, outbound: &mut Value) -> Result<(), String> {
+    outbound["type"] = json!("shadowsocks");
+    outbound["method"] = json!(required_param(node, "encrypt-method")?.trim());
+    outbound["password"] = json!(required_param(node, "password")?);
+    if let Some(mode) = nonempty_param(node, "obfs") {
+        let mode = mode.to_ascii_lowercase();
+        match mode.as_str() {
+            "none" => {}
+            "http" | "tls" => {
+                let mut opts = vec![format!("obfs={mode}")];
+                for key in ["obfs-host", "obfs-uri"] {
+                    if let Some(value) = nonempty_param(node, key) {
+                        opts.push(format!("{key}={value}"));
+                    }
+                }
+                outbound["plugin"] = json!("obfs-local");
+                outbound["plugin_opts"] = json!(opts.join(";"));
+            }
+            _ => return Err(node_error(node, "obfs 指定了不支持的混淆类型。")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_outbound_uuid(node: &ProxyNode, value: &str) -> Result<String, String> {
+    if !is_standard_uuid(value) || value == "00000000-0000-0000-0000-000000000000" {
+        return Err(node_error(node, "uuid 必须为带连字符的标准非全零 UUID。"));
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+fn compile_trojan_or_vmess(
+    node: &ProxyNode,
+    server: &str,
+    outbound: &mut Value,
+    target: &CompileTarget,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let trojan = node.protocol == ProxyProtocol::Trojan;
+    let tls_enabled = trojan || strict_bool_param(node, "tls", false)?;
+    if trojan {
+        outbound["type"] = json!("trojan");
+        outbound["password"] = json!(required_param(node, "password")?);
+    } else {
+        let uuid = node
+            .params
+            .get("username")
+            .or_else(|| node.params.get("uuid"))
+            .ok_or_else(|| node_error(node, "缺少 username 或 uuid。"))?;
+        outbound["type"] = json!("vmess");
+        outbound["uuid"] = json!(validate_outbound_uuid(node, uuid)?);
+        outbound["alter_id"] = json!(u8::from(!strict_bool_param(node, "vmess-aead", true)?));
+        let cipher = node
+            .params
+            .get("encrypt-method")
+            .or_else(|| node.params.get("cipher"))
+            .or_else(|| node.params.get("security"))
+            .map_or("", |value| value.trim())
+            .to_ascii_lowercase();
+        let security = match cipher.as_str() {
+            "" => "auto",
+            "chacha20-ietf-poly1305" => "chacha20-poly1305",
+            "auto" | "none" | "zero" | "aes-128-gcm" | "chacha20-poly1305" | "aes-128-ctr" => {
+                &cipher
+            }
+            _ => return Err(node_error(node, "unsupported cipher (encrypt-method)。")),
+        };
+        outbound["security"] = json!(security);
+    }
+
+    let ws = strict_bool_param(node, "ws", false)?;
+    let http_upgrade = strict_bool_param(node, "ws-http-upgrade", false)?;
+    let grpc = strict_bool_param(node, "grpc", false)?;
+    if http_upgrade && !ws {
+        return Err(node_error(node, "ws-http-upgrade 需要启用 ws。"));
+    }
+    if ws && grpc {
+        return Err(node_error(node, "ws 和 grpc 互斥。"));
+    }
+    check_grpc_mode(node, grpc, warnings)?;
+    let sni = validate_sni(node, server)?;
+    if let Some(tls) = compile_tls(
+        node,
+        sni,
+        TlsOptions {
+            enabled: tls_enabled,
+            grpc,
+            ..Default::default()
+        },
+        warnings,
+    )? {
+        outbound["tls"] = tls;
+    }
+    if ws {
+        outbound["transport"] = compile_ws(node, http_upgrade)?;
+    } else if grpc {
+        outbound["transport"] = compile_grpc(node, sni, target, tls_enabled, trojan, warnings)?;
+    }
+    Ok(())
+}
+
+fn compile_tuic(
+    node: &ProxyNode,
+    server: &str,
+    outbound: &mut Value,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let uuid = node
+        .params
+        .get("uuid")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            node_error(
+                node,
+                "TUIC v5 需要 uuid，当前编译器不支持仅使用 token 的 TUIC v4。",
+            )
+        })?;
+    outbound["type"] = json!("tuic");
+    outbound["uuid"] = json!(validate_outbound_uuid(node, uuid)?);
+    if let Some(password) = node
+        .params
+        .get("password")
+        .or_else(|| node.params.get("token"))
+    {
+        outbound["password"] = json!(password);
+    }
+    let congestion = node
+        .params
+        .get("congestion-controller")
+        .map_or("bbr", |value| value.trim())
+        .to_ascii_lowercase();
+    let congestion = match congestion.as_str() {
+        "bbr" | "cubic" => congestion.as_str(),
+        "new-reno" | "new_reno" => "new_reno",
+        _ => return Err(node_error(node, "congestion-controller 无效。")),
+    };
+    outbound["congestion_control"] = json!(congestion);
+    if let Some(mode) = node.params.get("udp-relay-mode") {
+        let mode = mode.trim().to_ascii_lowercase();
+        if !matches!(mode.as_str(), "native" | "quic") {
+            return Err(node_error(node, "udp-relay-mode 无效。"));
+        }
+        outbound["udp_relay_mode"] = json!(mode);
+    }
+    if node.params.contains_key("reduce-rtt") {
+        outbound["zero_rtt_handshake"] = json!(strict_bool_param(node, "reduce-rtt", false)?);
+    }
+    if let Some(heartbeat) = node.params.get("heartbeat") {
+        outbound["heartbeat"] = json!(parse_positive_duration(node, "heartbeat", heartbeat)?.0);
+    }
+    let sni = validate_sni(node, server)?;
+    if let Some(tls) = compile_tls(
+        node,
+        sni,
+        TlsOptions {
+            transport: TlsTransport::Quic,
+            ..Default::default()
+        },
+        warnings,
+    )? {
+        outbound["tls"] = tls;
+    }
+    Ok(())
+}
+
+fn compile_anytls(
+    node: &ProxyNode,
+    server: &str,
+    outbound: &mut Value,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    outbound["type"] = json!("anytls");
+    outbound["password"] = json!(required_param(node, "password")?);
+    for (key, field) in [
+        ("idle-session-check-interval", "idle_session_check_interval"),
+        ("idle-session-timeout", "idle_session_timeout"),
+    ] {
+        if let Some(value) = node.params.get(key) {
+            outbound[field] = json!(parse_positive_duration(node, key, value)?.0);
+        }
+    }
+    if let Some(value) = node.params.get("min-idle-session") {
+        let value = value.trim();
+        let minimum = value
+            .parse::<u16>()
+            .ok()
+            .filter(|_| value.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| node_error(node, "min-idle-session 必须为 0 到 65535 的整数。"))?;
+        outbound["min_idle_session"] = json!(minimum);
+    }
+    let sni = validate_sni(node, server)?;
+    if let Some(tls) = compile_tls(node, sni, TlsOptions::default(), warnings)? {
+        outbound["tls"] = tls;
+    }
+    if !strict_bool_param(node, "udp-relay", true)? {
+        warnings.push(node_message(
+            node,
+            "当前 sing-box 的 AnyTLS 出站已忽略 udp-relay=false。",
+        ));
+    }
+    Ok(())
 }
 
 fn apply_node_detours(
-    nodes: &[&ProxyNode],
+    nodes: &[(&ProxyNode, String)],
     outbounds: &mut [Value],
+    endpoints: &mut [Value],
     tags: &BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) {
-    let by_tag: BTreeMap<_, _> = outbounds
-        .iter()
-        .enumerate()
-        .filter_map(|(i, outbound)| Some((outbound["tag"].as_str()?.to_owned(), i)))
+    let mut by_tag: BTreeMap<_, _> = outbounds
+        .iter_mut()
+        .chain(endpoints)
+        .filter_map(|item| Some((item["tag"].as_str()?.to_owned(), item)))
         .collect();
-    for node in nodes {
+    for (node, outer_tag) in nodes {
         let Some(target) = node
             .params
             .get("underlying-proxy")
@@ -1689,49 +1983,33 @@ fn apply_node_detours(
         if target == "DIRECT" {
             continue;
         }
-        let Some(&index) = by_tag.get(&node.name) else {
-            continue;
-        };
-        if matches!(
-            outbounds[index]["type"].as_str(),
-            Some("selector" | "urltest" | "direct")
-        ) {
-            continue;
-        }
         let mut pending = vec![target];
         let mut visited = BTreeSet::new();
         let mut cyclic = false;
         while let Some(tag) = pending.pop() {
-            if tag == node.name {
+            if tag == outer_tag {
                 cyclic = true;
                 break;
             }
             if !visited.insert(tag) {
                 continue;
             }
-            if let Some(&i) = by_tag.get(tag) {
-                if let Some(detour) = outbounds[i]["detour"].as_str() {
+            if let Some(item) = by_tag.get(tag) {
+                if let Some(detour) = item["detour"].as_str() {
                     pending.push(detour);
                 }
-                if let Some(members) = outbounds[i]["outbounds"].as_array() {
+                if let Some(members) = item["outbounds"].as_array() {
                     pending.extend(members.iter().filter_map(Value::as_str));
                 }
             }
         }
         if !tags.contains(target) || cyclic {
-            if node.protocol == ProxyProtocol::Vless {
-                warnings.push(format!(
-                    "节点 '{}' 的 underlying-proxy 无效或形成循环，已跳过该参数。",
-                    node.name
-                ));
-            } else {
-                warnings.push(format!(
-                    "节点 '{}' 的 underlying-proxy '{}' 无效或形成循环，已跳过。",
-                    node.name, target
-                ));
-            }
+            warnings.push(node_message(
+                node,
+                "underlying-proxy 无效或形成循环，已跳过该参数。",
+            ));
         } else {
-            outbounds[index]["detour"] = json!(target);
+            by_tag.get_mut(outer_tag).unwrap()["detour"] = json!(target);
         }
     }
 }

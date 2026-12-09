@@ -32,6 +32,8 @@ export function formatProtocolLabel(proto: string | { unsupported: string }): st
     hysteria2: "Hysteria2",
     tuic: "TUIC v5",
     wireguard: "WireGuard",
+    shadowtls: "ShadowTLS",
+    ssh: "SSH",
     http: "HTTP",
     https: "HTTPS",
     socks5: "SOCKS5",

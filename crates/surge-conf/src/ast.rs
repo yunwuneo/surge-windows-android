@@ -75,6 +75,8 @@ pub enum ProxyProtocol {
     Hysteria2,
     Tuic,
     WireGuard,
+    ShadowTls,
+    Ssh,
     Http,
     Https,
     Socks5,
@@ -96,6 +98,8 @@ impl ProxyProtocol {
             Self::Hysteria2 => "Hysteria2",
             Self::Tuic => "TUIC",
             Self::WireGuard => "WireGuard",
+            Self::ShadowTls => "ShadowTLS",
+            Self::Ssh => "SSH",
             Self::Http => "HTTP",
             Self::Https => "HTTPS",
             Self::Socks5 => "SOCKS5",
@@ -109,7 +113,7 @@ impl ProxyProtocol {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyNode {
     pub name: String,
@@ -119,6 +123,139 @@ pub struct ProxyNode {
     pub params: BTreeMap<String, String>,
     pub line_number: usize,
     pub source: String,
+    #[serde(skip)]
+    pub allow_local_keys: bool,
+}
+
+impl ProxyNode {
+    pub fn is_sensitive_param(key: &str) -> bool {
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "password"
+                | "obfs-password"
+                | "salamander-password"
+                | "shadow-tls-password"
+                | "private-key"
+                | "private-key-path"
+                | "private-key-passphrase"
+                | "passphrase"
+                | "token"
+                | "username"
+                | "uuid"
+                | "psk"
+                | "reality-short-id"
+                | "ws-headers"
+        )
+    }
+}
+
+impl std::fmt::Debug for ProxyNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: BTreeMap<_, _> = self
+            .params
+            .iter()
+            .map(|(key, value)| {
+                let value = if Self::is_sensitive_param(key) {
+                    "<redacted>"
+                } else {
+                    value.as_str()
+                };
+                (key, value)
+            })
+            .collect();
+        f.debug_struct("ProxyNode")
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("params", &params)
+            .field("line_number", &self.line_number)
+            .field("source", &self.source)
+            .field("allow_local_keys", &self.allow_local_keys)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireGuardSection {
+    pub section_name: String,
+    #[serde(default, skip_serializing)]
+    pub private_key: Option<String>,
+    pub self_ip: Option<String>,
+    pub self_ip_v6: Option<String>,
+    pub dns_server: Vec<String>,
+    pub mtu: Option<u16>,
+    pub prefer_ipv6: Option<bool>,
+    pub peers: Vec<WireGuardPeer>,
+    #[serde(default, skip_serializing)]
+    pub invalid: bool,
+    pub line_number: usize,
+    pub source: String,
+}
+
+impl std::fmt::Debug for WireGuardSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireGuardSection")
+            .field("section_name", &self.section_name)
+            .field("self_ip", &self.self_ip)
+            .field("self_ip_v6", &self.self_ip_v6)
+            .field("dns_server", &self.dns_server)
+            .field("mtu", &self.mtu)
+            .field("prefer_ipv6", &self.prefer_ipv6)
+            .field("peers", &self.peers)
+            .field("line_number", &self.line_number)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireGuardPeer {
+    pub public_key: String,
+    pub allowed_ips: Vec<String>,
+    pub endpoint: String,
+    #[serde(default, skip_serializing)]
+    pub preshared_key: Option<String>,
+    pub keepalive: Option<u16>,
+    pub client_id: Option<String>,
+}
+
+impl std::fmt::Debug for WireGuardPeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireGuardPeer")
+            .field("public_key", &self.public_key)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("endpoint", &self.endpoint)
+            .field("keepalive", &self.keepalive)
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeystoreEntry {
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing)]
+    pub base64: String,
+    #[serde(default, skip_serializing)]
+    pub passphrase: Option<String>,
+    pub line_number: usize,
+    pub source: String,
+}
+
+impl std::fmt::Debug for KeystoreEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeystoreEntry")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("line_number", &self.line_number)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -495,6 +632,12 @@ pub struct SurgeConfig {
     pub managed: Option<ManagedConfigMeta>,
     pub general: GeneralConfig,
     pub proxies: Vec<ProxyNode>,
+    /// Keys are lowercase WireGuard section names.
+    #[serde(default)]
+    pub wireguard_sections: BTreeMap<String, WireGuardSection>,
+    /// Keys are lowercase keystore entry names.
+    #[serde(default)]
+    pub keystores: BTreeMap<String, KeystoreEntry>,
     pub proxy_groups: Vec<ProxyGroup>,
     pub rules: Vec<SurgeRule>,
     pub hosts: Vec<HostEntry>,

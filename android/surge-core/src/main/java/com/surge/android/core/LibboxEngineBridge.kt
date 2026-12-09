@@ -121,6 +121,8 @@ internal class LibboxEngineBridge(
         private const val REDACTION_LOOKAHEAD = 128
         private val url = Regex("""[a-zA-Z][a-zA-Z0-9+.-]*+://[^\s"'<>]++""")
         private val uuid = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+        private val privateKey = Regex("""-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)""")
+        private val sshHostKey = Regex("""(?i)(host key mismatch,\s*server send\s+)\S+\s+[A-Za-z0-9+/=_-]+""")
         private val longBase64 = Regex("(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+/-]{40,}={0,2}(?![A-Za-z0-9_+/-])")
         private val longHex = Regex("[0-9a-fA-F]{32,}")
         private val setupLock = Any()
@@ -135,6 +137,8 @@ internal class LibboxEngineBridge(
                 raw
             }
             val redacted = window
+                .replace(privateKey, "<redacted-private-key>")
+                .replace(sshHostKey, "$1<redacted>")
                 .replace(url, "<redacted-url>")
                 .replace(uuid, "<redacted>")
                 .replace(longBase64, "<redacted>")

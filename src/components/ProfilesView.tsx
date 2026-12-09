@@ -62,7 +62,7 @@ DOMAIN-SUFFIX,cursor.sh,{{{ai_policy}}}
 hostname = %APPEND% {{{extra_mitm}}}
 `;
 
-const CONFIG_SECTIONS = ["General", "Host", "Proxy", "Proxy Group", "Rule", "URL Rewrite", "MITM", "Script"];
+const CONFIG_SECTIONS = ["General", "Host", "Proxy", "Proxy Group", "Rule", "URL Rewrite", "MITM", "Script", "Keystore"];
 const SEVERITY = {
   error: { label: "ERROR", tone: "red" },
   warning: { label: "WARN", tone: "orange" },
@@ -116,10 +116,19 @@ export function ProfilesView({
   const lines = useMemo(() => draft.content.split(/\r?\n/), [draft.content]);
   const sections = useMemo(() => {
     const headings = new Map<string, number>();
+    const seen = new Set<string>();
     lines.forEach((line, index) => {
-      const match = /^\s*\[([^\]]+)\]/.exec(line);
-      const section = match && CONFIG_SECTIONS.find((name) => name.toLowerCase() === match[1].trim().toLowerCase());
-      if (section && !headings.has(section)) headings.set(section, index + 1);
+      const heading = /^\s*\[([^\]]+)\](?:[ \t]+(?:#|;|\/\/).*)?\s*$/.exec(line)?.[1].trim();
+      if (!heading) return;
+      const wireguard = /^WireGuard\s+(.+)$/i.exec(heading);
+      const section = wireguard ? `WireGuard ${wireguard[1]}`
+        : CONFIG_SECTIONS.find((name) => name.toLowerCase() === heading.toLowerCase());
+      if (!section) return;
+      const key = section.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        headings.set(section, index + 1);
+      }
     });
     return headings;
   }, [lines]);

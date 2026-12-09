@@ -10,6 +10,7 @@ pub use mitm::{
 pub use parser::{
     parse_proxy_list_text, parse_sgmodule_meta, parse_surge_conf, parse_surge_conf_raw,
     redact_mitm_ca_values, resolve_surge_config, restore_mitm_ca_values, split_surge_csv,
+    wireguard_section_name,
 };
 pub use rule_engine::{
     evaluate_rules, evaluate_rules_with_rulesets, normalize_eval_target, resolve_policy_chain,
@@ -48,6 +49,67 @@ FINAL,Proxy,dns-failed
 [MITM]
 hostname = *.example.com
 "#;
+
+    #[test]
+    fn omitted_hysteria2_port_does_not_consume_a_bare_hopping_token() {
+        let node = "Hop = hy2, edge.example, port-hopping=443, 8443, password=fixture";
+        let local = parse_surge_conf_raw(&format!("[Proxy]\n{node}"));
+        let remote = parse_proxy_list_text(node, "profile");
+        for (nodes, diagnostics) in [
+            (&local.proxies, &local.diagnostics),
+            (&remote.proxies, &remote.diagnostics),
+        ] {
+            assert_eq!(nodes[0].port, 0);
+            assert_eq!(nodes[0].params["port-hopping"], "443");
+            assert_eq!(nodes[0].params["password"], "fixture");
+            assert_eq!(diagnostics.len(), 1);
+            assert!(diagnostics[0].message.contains("额外位置参数"));
+        }
+        let ssh = parse_surge_conf_raw(
+            "[Proxy]\nSsh = ssh, example.org, 22, server-fingerprint=ssh-ed25519 YQ==, =garbage, username=fixture",
+        );
+        assert!(!ssh.proxies[0].params.contains_key(""));
+        assert_eq!(
+            ssh.proxies[0].params["server-fingerprint"],
+            "ssh-ed25519 YQ==,=garbage"
+        );
+        assert_eq!(ssh.proxies[0].params["username"], "fixture");
+    }
+
+    #[test]
+    fn module_argument_locations_cover_credentials_and_preserve_safe_metadata() {
+        let module = r#"
+#!name=Credentials
+#!arguments=ca:ca-value, pin:pin-value, identity:id-value, peer:peer-value, encoded:blob-value, unlock:unlock-value, a:a-value, b:b-value, c:c-value, d:d-value, e:e-value, f:f-value, g:g-value, h:h-value, visible:shown
+[MITM] # section comment
+ca-p12 = {{{ca}}}
+ca-passphrase = "{{{pin}}}"
+[WireGuard Travel]
+PrIvAtE-kEy = {{{identity}}}
+peer = (public-key=pub, preshared-key={{{peer}}}, endpoint=peer.example:51820)
+[Keystore]
+Ssh = type=pem, base64={{{encoded}}}, private-key-passphrase="{{{unlock}}}"
+[Proxy]
+Node = anytls, example.org, 443, password="{{{a}}}:{{{b}}}", obfs-password={{{c}}}, salamander-password={{{d}}}, shadow-tls-password={{{e}}}, private-key-passphrase={{{f}}}, passphrase={{{g}}}, token={{{h}}}, sni={{{visible}}} # token={{{visible}}}
+"#;
+        let mut config = parse_surge_conf_raw("");
+        config.apply_sgmodule_raw(module, &BTreeMap::new());
+        let defaults = &config.applied_modules[0].default_arguments;
+        assert!(!defaults.contains_key("ca"));
+        assert!(!defaults.contains_key("pin"));
+        for key in [
+            "identity", "peer", "encoded", "unlock", "a", "b", "c", "d", "e", "f", "g", "h",
+        ] {
+            assert_eq!(defaults[key], "<redacted>", "{key}");
+        }
+        assert_eq!(defaults["visible"], "shown");
+        assert_eq!(config.proxies[0].params["password"], "a-value:b-value");
+        assert!(config.proxies[0].allow_local_keys);
+        let serialized = serde_json::to_value(&config.proxies[0]).unwrap();
+        assert!(serialized.get("allowLocalKeys").is_none());
+        let older: ProxyNode = serde_json::from_value(serialized).unwrap();
+        assert!(!older.allow_local_keys);
+    }
 
     #[test]
     fn parses_conf_and_reports_snell_warning() {
@@ -313,6 +375,130 @@ hostname = %APPEND% {{{extra_host}}}
     }
 
     #[test]
+    fn parses_wireguard_and_keystore_with_secret_fields_redacted() {
+        let mut config = parse_surge_conf_raw(
+            r#"[WireGuard  Travel.Link ]
+private-key = private-key-fixture=
+self-ip = 192.0.2.1
+self-ip-v6 = 2001:db8::1
+dns-server = 192.0.2.53, 192.0.2.54 2001:db8::53
+mtu = 1400
+prefer-ipv6 = true
+peer = (public-key = public-fixture=, allowed-ips = "0.0.0.0/0, ::/0", endpoint = [2001:db8::2]:51820, preshared-key = psk-fixture=, keepalive = 25, client-id = 1/2/3)
+peer = (public-key = other-fixture=, endpoint = peer.example:51820)
+[Keystore]
+Key = type=openssh-private-key, base64=key-base64-fixture==, passphrase="keystore-passphrase-fixture"
+"#,
+        );
+        assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);
+        let section = &config.wireguard_sections["travel.link"];
+        assert_eq!(section.section_name, "Travel.Link");
+        assert_eq!(section.source, "profile");
+        assert_eq!(section.line_number, 1);
+        assert_eq!(section.private_key.as_deref(), Some("private-key-fixture="));
+        assert_eq!(section.self_ip.as_deref(), Some("192.0.2.1"));
+        assert_eq!(section.self_ip_v6.as_deref(), Some("2001:db8::1"));
+        assert_eq!(
+            section.dns_server,
+            ["192.0.2.53", "192.0.2.54", "2001:db8::53"]
+        );
+        assert_eq!(section.mtu, Some(1400));
+        assert_eq!(section.prefer_ipv6, Some(true));
+        assert_eq!(section.peers.len(), 2);
+        let peer = &section.peers[0];
+        assert_eq!(peer.public_key, "public-fixture=");
+        assert_eq!(peer.allowed_ips, ["0.0.0.0/0", "::/0"]);
+        assert_eq!(peer.endpoint, "[2001:db8::2]:51820");
+        assert_eq!(peer.preshared_key.as_deref(), Some("psk-fixture="));
+        assert_eq!(peer.keepalive, Some(25));
+        assert_eq!(peer.client_id.as_deref(), Some("1/2/3"));
+        assert_eq!(config.keystores["key"].kind, "openssh-private-key");
+        assert_eq!(config.keystores["key"].base64, "key-base64-fixture==");
+
+        for view in [
+            format!("{config:?}"),
+            serde_json::to_string(&config).unwrap(),
+        ] {
+            for secret in [
+                "private-key-fixture",
+                "psk-fixture",
+                "key-base64-fixture",
+                "keystore-passphrase-fixture",
+            ] {
+                assert!(!view.contains(secret));
+            }
+        }
+        config.apply_sgmodule_raw(
+            "#!name=Override\n[wIREgUARD travel.link]\npeer = (public-key=replace-fixture=, endpoint=example.test:1000)\n[Keystore]\nkEY = type=openssh-private-key, base64=replaced==",
+            &BTreeMap::new(),
+        );
+        let section = &config.wireguard_sections["travel.link"];
+        assert_eq!(section.source, "module:Override");
+        assert!(section.private_key.is_none());
+        assert_eq!(section.peers.len(), 1);
+        assert_eq!(section.peers[0].public_key, "replace-fixture=");
+        assert_eq!(config.keystores["key"].source, "module:Override");
+        assert_eq!(config.keystores["key"].base64, "replaced==");
+        assert!(wireguard_section_name("WireGuard ").is_none());
+        assert!(wireguard_section_name("WireGuard bad\u{7f}name").is_none());
+
+        let mut old = serde_json::to_value(&config).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        fields.remove("wireguardSections");
+        fields.remove("keystores");
+        let restored: SurgeConfig = serde_json::from_value(old).unwrap();
+        assert!(restored.wireguard_sections.is_empty());
+        assert!(restored.keystores.is_empty());
+    }
+
+    #[test]
+    fn parses_new_protocols_and_checks_remote_hopping_ports() {
+        let items = r#"Shadow = shadow-tls, edge.example, 443
+SSH = ssh, ssh.example, 22
+Omitted = hy2, edge.example, port-hopping="443,20000-50000"
+Zero = hysteria2, edge.example, 0, port-hopping=443;8443
+Extra = hy2, edge.example, 443, port-hopping=443,private-extra
+BadText = hy2, edge.example, private-port, port-hopping=443
+BadRange = hy2, edge.example, 70000, port-hopping=443
+BadHost = hy2, edge.example:123, 0, port-hopping=443
+ZeroNoHop = hy2, edge.example, 0
+Old = snell, edge.example, 443"#;
+        let profile = parse_surge_conf_raw(&format!("[Proxy]\n{items}"));
+        for bad in ["BadText", "BadRange"] {
+            assert!(!profile.proxies.iter().any(|node| node.name == bad));
+        }
+        assert!(profile
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("暂未启用 Snell")));
+        let list = parse_proxy_list_text(items, "subscription");
+        assert_eq!(
+            list.proxies
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Shadow", "SSH", "Omitted", "Zero", "Extra", "Old"]
+        );
+        for (node, label, json) in [
+            (&list.proxies[0], "ShadowTLS", "shadowtls"),
+            (&list.proxies[1], "SSH", "ssh"),
+        ] {
+            assert_eq!(node.protocol.label(), label);
+            assert_eq!(serde_json::to_value(&node.protocol).unwrap(), json);
+        }
+        assert_eq!(list.proxies[2].port, 0);
+        assert_eq!(list.proxies[2].params["port-hopping"], "443,20000-50000");
+        assert_eq!(list.proxies[3].port, 0);
+        assert!(list
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("port-hopping")));
+        for diagnostic in profile.diagnostics.iter().chain(&list.diagnostics) {
+            assert!(!diagnostic.message.contains("private-"));
+        }
+    }
+
+    #[test]
     fn proxy_list_rejects_foreign_formats_and_redacts_invalid_lines() {
         for (body, expected) in [
             (
@@ -351,10 +537,7 @@ hostname = %APPEND% {{{extra_host}}}
                 .collect::<Vec<_>>(),
             ["Valid", "Legacy"]
         );
-        assert!(matches!(
-            result.proxies[1].protocol,
-            ProxyProtocol::Unsupported(_)
-        ));
+        assert_eq!(result.proxies[1].protocol, ProxyProtocol::Ssh);
         let diagnostics = serde_json::to_string(&result.diagnostics).unwrap();
         for secret in [
             "private-credential",
@@ -521,5 +704,28 @@ hostname = %APPEND% {{{extra_host}}}
                 .line_number,
             5
         );
+    }
+
+    #[test]
+    fn redacts_nested_brace_chained_and_cross_syntax_module_arguments() {
+        let module = "\
+#!name=SecretChain
+#!arguments=a:{{{b}}}, b:chained-secret, c:brace-secret, kv:password=inline-secret
+[Proxy]
+N1 = trojan, edge.example, 443, password={{{a}}}
+N2 = trojan, edge.example, 443, password={{{{c}}}}
+N3 = trojan, edge.example, 443, {{{kv}}}
+";
+        let mut config = parse_surge_conf_raw("[General]\n");
+        config.apply_sgmodule_raw(module, &BTreeMap::new());
+        let applied = &config.applied_modules[0].default_arguments;
+        for key in ["a", "b", "c", "kv"] {
+            assert_eq!(
+                applied.get(key).map(String::as_str),
+                Some("<redacted>"),
+                "expected argument `{key}` to be redacted, got {:?}",
+                applied
+            );
+        }
     }
 }

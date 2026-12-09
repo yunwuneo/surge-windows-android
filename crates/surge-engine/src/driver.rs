@@ -140,15 +140,48 @@ fn config_redactions(config_json: &str, controller_secret: &str) -> Vec<String> 
         let secret = &config["experimental"]["clash_api"]["secret"];
         redactions.extend(secret.as_str().filter(|s| !s.is_empty()).map(str::to_owned));
         for outbound in config["outbounds"].as_array().into_iter().flatten() {
-            for field in ["username", "password", "uuid"] {
+            for field in [
+                "username",
+                "user",
+                "password",
+                "uuid",
+                "private_key_passphrase",
+            ] {
                 redactions.extend(
                     outbound[field]
                         .as_str()
                         .filter(|s| {
-                            !s.is_empty() && (field == "password" || s.chars().count() >= 4)
+                            !s.is_empty()
+                                && (matches!(field, "password" | "private_key_passphrase")
+                                    || s.chars().count() >= 4)
                         })
                         .map(str::to_owned),
                 );
+            }
+            if let Some(key) = outbound["private_key"]
+                .as_str()
+                .filter(|key| !key.is_empty())
+            {
+                redactions.push(key.to_owned());
+                redactions.extend(
+                    key.lines()
+                        .map(str::trim)
+                        .filter(|line| {
+                            line.len() >= 8
+                                && !line.starts_with("-----BEGIN ")
+                                && !line.starts_with("-----END ")
+                        })
+                        .map(str::to_owned),
+                );
+            }
+            for key in outbound["host_key"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+            {
+                redactions.push(key.to_owned());
+                redactions.extend(key.split_whitespace().nth(1).map(str::to_owned));
             }
             redactions.extend(
                 outbound["obfs"]["password"]
@@ -189,6 +222,28 @@ fn config_redactions(config_json: &str, controller_secret: &str) -> Vec<String> 
                             .map(str::to_owned),
                     );
                 }
+            }
+        }
+        for endpoint in config["endpoints"].as_array().into_iter().flatten() {
+            redactions.extend(
+                endpoint["private_key"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            );
+            for peer in endpoint["peers"].as_array().into_iter().flatten() {
+                redactions.extend(
+                    peer["pre_shared_key"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                );
+                redactions.extend(
+                    peer["public_key"]
+                        .as_str()
+                        .filter(|s| s.len() >= 8)
+                        .map(str::to_owned),
+                );
             }
         }
         for server in config["dns"]["servers"].as_array().into_iter().flatten() {
@@ -239,8 +294,20 @@ fn redact_kernel_message(bytes: &[u8], secrets: &[String]) -> String {
         LazyLock::new(|| regex::Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+"#).unwrap());
     static TERMINAL_ESCAPES: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
+    static SSH_HOST_KEYS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(host key mismatch,\s*server send\s+)\S+\s+[A-Za-z0-9+/=_-]+")
+            .unwrap()
+    });
+    static PEM_PRIVATE_KEYS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
+        )
+        .unwrap()
+    });
     let raw = String::from_utf8_lossy(bytes);
     let raw = TERMINAL_ESCAPES.replace_all(&raw, "");
+    let raw = SSH_HOST_KEYS.replace_all(&raw, "${1}<redacted>");
+    let raw = PEM_PRIVATE_KEYS.replace_all(&raw, "<redacted-private-key>");
     let mut clean = URLS.replace_all(&raw, "<redacted-url>").into_owned();
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
         clean = clean.replace(secret, "<redacted>");
@@ -866,6 +933,41 @@ mod tests {
         ] {
             assert!(!diagnostic.contains(secret));
         }
+    }
+
+    #[test]
+    fn redacts_ssh_and_wireguard_kernel_diagnostics() {
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nfixtureKeyBodyA\nfixtureKeyBodyB\n-----END OPENSSH PRIVATE KEY-----";
+        let config = serde_json::json!({
+            "outbounds": [
+                {"user": "alice", "private_key": pem, "private_key_passphrase": "pw",
+                    "host_key": ["ssh-ed25519 fixturePinnedKey"]},
+                {"user": "bob"},
+            ],
+            "endpoints": [{"private_key": "wireguardPrivate",
+                "peers": [{"pre_shared_key": "psk", "public_key": "wireguardPublic"}]}]
+        });
+        let secrets = config_redactions(&config.to_string(), "");
+        let diagnostic = redact_kernel_message(
+            format!("alice bob pw {pem}\nfixtureKeyBodyB fixturePinnedKey wireguardPrivate psk wireguardPublic\nhost key mismatch, server send ssh-ed25519 Zml4dHVyZUtleQ==").as_bytes(),
+            &secrets,
+        );
+        assert_eq!(diagnostic,
+            "<redacted> bob <redacted> <redacted-private-key>\n<redacted> <redacted> <redacted> <redacted> <redacted>\nhost key mismatch, server send <redacted>");
+        let escaped = serde_json::to_string(pem).unwrap();
+        assert_eq!(
+            redact_kernel_message(escaped.as_bytes(), &secrets),
+            "\"<redacted-private-key>\""
+        );
+    }
+
+    #[test]
+    fn redacts_pem_with_short_tail_lines_and_without_a_closing_marker() {
+        let message = "bad key -----BEGIN EC PRIVATE KEY-----\r\nunlisted-body\r\nAQ==\r\n-----END EC PRIVATE KEY-----\nnext exception -----BEGIN PRIVATE KEY-----\nsecond-unlisted-body\nb=";
+        assert_eq!(
+            redact_kernel_message(message.as_bytes(), &[]),
+            "bad key <redacted-private-key>\nnext exception <redacted-private-key>"
+        );
     }
 
     #[test]

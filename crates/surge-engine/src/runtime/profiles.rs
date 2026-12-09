@@ -16,7 +16,11 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-use surge_conf::{parse_sgmodule_meta, parse_surge_conf_raw, DiagnosticSeverity, SurgeConfig};
+use surge_conf::parser::{is_sensitive_module_argument, sensitive_module_arguments_with_args};
+use surge_conf::{
+    parse_sgmodule_meta, parse_surge_conf_raw, wireguard_section_name, DiagnosticSeverity,
+    SurgeConfig,
+};
 use url::Url;
 
 const DEFAULT_PROFILE: &str = "default.conf";
@@ -77,8 +81,11 @@ struct StoredModule {
 pub(super) struct ProfileModules(Vec<StoredModule>);
 
 impl ProfileModules {
-    pub fn records(&self) -> Vec<AppliedModuleRecord> {
-        self.0.iter().map(|entry| entry.record.clone()).collect()
+    pub fn records(&self, data_dir: &Path) -> Vec<AppliedModuleRecord> {
+        self.0
+            .iter()
+            .map(|entry| entry.redacted_record(data_dir))
+            .collect()
     }
 
     pub fn compose(&self, mut config: SurgeConfig, data_dir: &Path) -> (SurgeConfig, Vec<String>) {
@@ -101,6 +108,27 @@ impl ProfileModules {
 }
 
 impl StoredModule {
+    fn redacted_record(&self, data_dir: &Path) -> AppliedModuleRecord {
+        let mut record = self.record.clone();
+        if record.args.is_empty() && record.default_arguments.is_empty() {
+            return record;
+        }
+        let text = self.read_text(data_dir).ok();
+        let sensitive = text.as_deref().map(|content| {
+            let (mut keys, extra) = sensitive_module_arguments_with_args(content, &record.args);
+            keys.extend(extra);
+            keys
+        });
+        for (key, value) in record.args.iter_mut().chain(&mut record.default_arguments) {
+            if is_sensitive_module_argument(key)
+                || sensitive.as_ref().is_none_or(|keys| keys.contains(key))
+            {
+                *value = "<redacted>".into();
+            }
+        }
+        record
+    }
+
     fn read_text(&self, data_dir: &Path) -> Result<String> {
         let path = module_path(data_dir, &self.content_hash)?;
         ensure!(profile_file_exists(&path)?, "模块原文不存在");
@@ -277,9 +305,10 @@ fn has_config_section(text: &str) -> bool {
             return false;
         };
         let rest = rest.trim();
+        let name = name.trim();
         (rest.is_empty() || rest.starts_with(['#', ';']) || rest.starts_with("//"))
-            && matches!(
-                name.trim().to_ascii_lowercase().as_str(),
+            && (matches!(
+                name.to_ascii_lowercase().as_str(),
                 "general"
                     | "proxy"
                     | "proxy group"
@@ -290,7 +319,8 @@ fn has_config_section(text: &str) -> bool {
                     | "map local"
                     | "mitm"
                     | "script"
-            )
+                    | "keystore"
+            ) || wireguard_section_name(name).is_some())
     })
 }
 
@@ -317,6 +347,8 @@ fn validate_config_text(text: &str) -> Result<()> {
             || !config.url_rewrites.is_empty()
             || !config.header_rewrites.is_empty()
             || !config.map_locals.is_empty()
+            || !config.wireguard_sections.is_empty()
+            || !config.keystores.is_empty()
             || text.lines().map(str::trim_start).any(|line| {
                 !line.starts_with(['#', ';']) && !line.starts_with("//") && line.contains('=')
             }),
@@ -574,8 +606,14 @@ impl SurgeRuntime {
         reason: &str,
     ) -> Result<ProfileSummary> {
         let (config, warnings) = modules.compose(parse_surge_conf_raw(&content), &self.data_dir);
-        self.apply_base_change(config, (name, content), modules.records(), warnings, reason)
-            .await
+        self.apply_base_change(
+            config,
+            (name, content),
+            modules.records(&self.data_dir),
+            warnings,
+            reason,
+        )
+        .await
     }
 
     pub(super) async fn save_profile_locked(
@@ -717,19 +755,7 @@ impl SurgeRuntime {
     }
 
     pub fn list_applied_modules(&self) -> Vec<AppliedModuleRecord> {
-        let mut modules = self.state.read().applied_modules.clone();
-        for module in &mut modules {
-            for (key, value) in &mut module.args {
-                let key = key.to_ascii_lowercase();
-                if ["p12", "passphrase", "password", "secret", "token"]
-                    .iter()
-                    .any(|part| key.contains(part))
-                {
-                    *value = "<redacted>".into();
-                }
-            }
-        }
-        modules
+        self.state.read().applied_modules.clone()
     }
 
     pub(super) async fn install_module_locked(
@@ -957,6 +983,102 @@ mod tests {
         assert_eq!(
             RuntimePrefs::load(path).active_profile_name,
             DEFAULT_PROFILE
+        );
+    }
+
+    #[tokio::test]
+    async fn accepts_wireguard_and_keystore_sections_and_hides_sensitive_module_arguments() {
+        assert!(validate_config_text("[wIrEgUaRd Travel.Link]\nself-ip = 192.0.2.1").is_ok());
+        assert!(validate_config_text(
+            "[Keystore]\nkey = type=openssh-private-key, base64=fixture=="
+        )
+        .is_ok());
+        assert!(validate_config_text("[WireGuard ]\nself-ip = 192.0.2.1").is_err());
+        assert!(validate_config_text("[WireGuard bad\u{7f}name]\nself-ip = 192.0.2.1").is_err());
+
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = desktop(directory.path());
+        let module = "#!name=Tunnel key\n#!arguments=private-key:module-default,psk:module-default,keystore:module-default,salamander:module-default\n[WireGuard Travel.Link]\nprivate-key={{{private-key}}}";
+        let overrides = ["private-key", "psk", "keystore", "salamander"]
+            .into_iter()
+            .map(|key| (key.to_string(), "module-override".to_string()))
+            .collect();
+        let applied = runtime
+            .apply_sgmodule_to_active(module, overrides)
+            .await
+            .unwrap();
+        let record = runtime.list_applied_modules().pop().unwrap();
+        for key in ["private-key", "psk", "keystore", "salamander"] {
+            assert_eq!(record.args[key], "<redacted>");
+            assert_eq!(record.default_arguments[key], "<redacted>");
+            assert_eq!(
+                applied.parsed.applied_modules[0].default_arguments[key],
+                "<redacted>"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn module_list_redacts_credentials_by_location_for_active_and_stored_modules() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = desktop(directory.path());
+        let module = r#"
+#!name=Module credentials
+#!arguments=identity:wg-default, encoded:blob-default, pass:phrase-default, server:default.example
+[WireGuard Office]
+private-key={{{identity}}}
+[Keystore]
+Laptop = type=pem, base64={{{encoded}}}, passphrase={{{pass}}}
+[Proxy]
+Web = https, {{{server}}}, 443
+"#;
+        let args = BTreeMap::from([
+            ("identity".into(), "wg-override".into()),
+            ("encoded".into(), "blob-override".into()),
+            ("pass".into(), "phrase-override".into()),
+            ("server".into(), "override.example".into()),
+        ]);
+        let applied = runtime
+            .apply_sgmodule_to_active(module, args)
+            .await
+            .unwrap();
+        assert_eq!(applied.parsed.proxies[0].server, "override.example");
+        let record = runtime.list_applied_modules().pop().unwrap();
+        for key in ["identity", "encoded", "pass"] {
+            assert_eq!(
+                applied.parsed.applied_modules[0].default_arguments[key],
+                "<redacted>"
+            );
+            assert_eq!(record.args[key], "<redacted>");
+            assert_eq!(record.default_arguments[key], "<redacted>");
+        }
+        assert_eq!(record.args["server"], "override.example");
+        assert_eq!(record.default_arguments["server"], "default.example");
+        runtime
+            .toggle_applied_module(&record.id, false)
+            .await
+            .unwrap();
+        drop(runtime);
+
+        let reopened = desktop(directory.path());
+        let stored = reopened.list_applied_modules().pop().unwrap();
+        assert!(!stored.enabled);
+        assert_eq!(stored.args, record.args);
+        assert_eq!(stored.default_arguments, record.default_arguments);
+        reopened
+            .toggle_applied_module(&record.id, true)
+            .await
+            .unwrap();
+        let guard = reopened.state.read();
+        assert_eq!(
+            guard.parsed_conf.wireguard_sections["office"]
+                .private_key
+                .as_deref(),
+            Some("wg-override")
+        );
+        assert_eq!(
+            guard.parsed_conf.keystores["laptop"].base64,
+            "blob-override"
         );
     }
 

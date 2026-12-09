@@ -87,6 +87,21 @@ class SurgeCoreUtilsTest {
     }
 
     @Test
+    fun `libbox error sanitization removes PEM blocks and mismatched SSH host keys`() {
+        val message = "parse private key: -----BEGIN OPENSSH PRIVATE KEY-----\nshort-body\n" +
+            "-----END OPENSSH PRIVATE KEY-----\nhost key mismatch, server send ssh-ed25519 U2hvcnRLZXk="
+        val sanitized = LibboxEngineBridge.sanitizeError(IllegalStateException(message))
+        assertEquals(
+            "IllegalStateException: parse private key: <redacted-private-key>\nhost key mismatch, server send <redacted>",
+            sanitized,
+        )
+        val incomplete = LibboxEngineBridge.sanitizeError(
+            IllegalStateException("-----BEGIN PRIVATE KEY-----\npartial-body"),
+        )
+        assertEquals("IllegalStateException: <redacted-private-key>", incomplete)
+    }
+
+    @Test
     fun `libbox error sanitization redacts secrets and bounds long inputs`() {
         val uuid = "2cae91b3-f85c-433b-88ee-a002b9ed6d61"
         val publicKey = "dwrjY6KiAMPxKdlF7T4AWFXXBtsxeHCXtBQYeCOdZV4"
