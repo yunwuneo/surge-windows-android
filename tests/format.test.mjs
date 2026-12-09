@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  buildRefreshFeedback, formatFingerprint, formatScriptPhase, isSensitiveHttpHeader,
+  buildRefreshFeedback, formatFingerprint, formatProtocolLabel, formatScriptPhase, isSensitiveHttpHeader,
   sanitizeInspectionPattern, sanitizeInspectionText, sanitizeInspectionUrl, sanitizeRemoteRule, sanitizeRemoteText, sanitizeRemoteUrl,
 } from "../src/lib/format.ts";
 import { parseModuleArguments } from "../src/lib/sgmodule.ts";
 import { isDirectPolicy, isReject, isRejectPolicy, policyTone } from "../src/lib/policy.ts";
+
+test("formats the VLESS protocol label", () => {
+  assert.equal(formatProtocolLabel("vless"), "VLESS");
+});
 
 test("policy tones distinguish direct, reject variants, and proxy policies", () => {
   assert.equal(policyTone("direct"), "green");

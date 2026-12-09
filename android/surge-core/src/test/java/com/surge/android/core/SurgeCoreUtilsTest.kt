@@ -85,4 +85,24 @@ class SurgeCoreUtilsTest {
         assertEquals(mapOf("valid" to "yes"), parseModuleArguments(module))
         assertEquals(emptyMap<String, String>(), parseModuleArguments("#!arguments-desc=valid:description"))
     }
+
+    @Test
+    fun `libbox error sanitization redacts secrets and bounds long inputs`() {
+        val uuid = "2cae91b3-f85c-433b-88ee-a002b9ed6d61"
+        val publicKey = "dwrjY6KiAMPxKdlF7T4AWFXXBtsxeHCXtBQYeCOdZV4"
+        val error = IllegalStateException(
+            "failed at https://secret.example/sub?token=abc uuid=$uuid pbk=$publicKey"
+        )
+        val sanitized = LibboxEngineBridge.sanitizeError(error)
+        assertFalse(sanitized.contains("secret.example"))
+        assertFalse(sanitized.contains(uuid))
+        assertFalse(sanitized.contains(publicKey))
+        assertTrue(sanitized.contains("<redacted-url>"))
+        assertTrue(sanitized.contains("<redacted>"))
+
+        val longNoise = "a".repeat(25_000)
+        val bounded = LibboxEngineBridge.sanitizeError(IllegalArgumentException(longNoise))
+        assertTrue(bounded.length <= 8192)
+        assertTrue(bounded.endsWith("…"))
+    }
 }

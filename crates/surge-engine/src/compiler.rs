@@ -15,6 +15,10 @@ use surge_conf::{
 };
 use url::Url;
 
+mod vless;
+#[cfg(test)]
+mod vless_tests;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutboundMode {
@@ -223,7 +227,7 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         {
             continue;
         }
-        match compile_proxy_node(node, &domain_resolver) {
+        match compile_proxy_node(node, &domain_resolver, &opts.target, &mut warnings) {
             Ok(Some(val)) => {
                 compiled_nodes.push(node);
                 valid_tags.insert(node.name.clone());
@@ -1310,7 +1314,12 @@ fn resolve_outbound_or_direct(
     "DIRECT".to_string()
 }
 
-fn compile_proxy_node(node: &ProxyNode, domain_resolver: &Value) -> Result<Option<Value>, String> {
+fn compile_proxy_node(
+    node: &ProxyNode,
+    domain_resolver: &Value,
+    target: &CompileTarget,
+    warnings: &mut Vec<String>,
+) -> Result<Option<Value>, String> {
     let mut obj = Map::new();
     obj.insert("tag".to_string(), json!(node.name));
 
@@ -1323,6 +1332,12 @@ fn compile_proxy_node(node: &ProxyNode, domain_resolver: &Value) -> Result<Optio
 
     match &node.protocol {
         ProxyProtocol::Direct | ProxyProtocol::Reject => return Ok(None),
+        ProxyProtocol::Vless => {
+            let mut node_warnings = Vec::new();
+            let value = vless::compile(node, domain_resolver, target, &mut node_warnings)?;
+            warnings.extend(node_warnings);
+            return Ok(Some(value));
+        }
         ProxyProtocol::Shadowsocks => {
             let cipher = node
                 .params
@@ -1704,10 +1719,17 @@ fn apply_node_detours(
             }
         }
         if !tags.contains(target) || cyclic {
-            warnings.push(format!(
-                "节点 '{}' 的 underlying-proxy '{}' 无效或形成循环，已跳过。",
-                node.name, target
-            ));
+            if node.protocol == ProxyProtocol::Vless {
+                warnings.push(format!(
+                    "节点 '{}' 的 underlying-proxy 无效或形成循环，已跳过该参数。",
+                    node.name
+                ));
+            } else {
+                warnings.push(format!(
+                    "节点 '{}' 的 underlying-proxy '{}' 无效或形成循环，已跳过。",
+                    node.name, target
+                ));
+            }
         } else {
             outbounds[index]["detour"] = json!(target);
         }

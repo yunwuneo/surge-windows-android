@@ -771,12 +771,16 @@ pub fn parse_proxy_list_text(content: &str, source_label: &str) -> ParsedProxyLi
         }
         match parse_proxy_line(line, number, source_label) {
             Ok(Some((node, warning))) if valid_remote_proxy(&node) => {
-                if warning.is_some() {
-                    parsed.diagnostics.push(proxy_list_diagnostic(
-                        number,
-                        DiagnosticSeverity::Warning,
-                        "代理使用了当前内核不支持的 Surge 协议",
-                    ));
+                if let Some(warning) = warning {
+                    if node.protocol == ProxyProtocol::Vless {
+                        parsed.diagnostics.push(warning);
+                    } else {
+                        parsed.diagnostics.push(proxy_list_diagnostic(
+                            number,
+                            DiagnosticSeverity::Warning,
+                            "代理使用了当前内核不支持的 Surge 协议",
+                        ));
+                    }
                 }
                 parsed.proxies.push(node);
             }
@@ -837,7 +841,7 @@ fn valid_remote_proxy(node: &ProxyNode) -> bool {
         ProxyProtocol::Unsupported(protocol)
             if !matches!(
                 protocol.as_str(),
-                "snell" | "ssh" | "vless" | "tuic-v4" | "mieru" | "shadowtls"
+                "snell" | "ssh" | "tuic-v4" | "mieru" | "shadowtls"
             ) =>
         {
             return false
@@ -923,6 +927,7 @@ fn parse_proxy_line(
         "ss" | "custom" => ProxyProtocol::Shadowsocks,
         "trojan" => ProxyProtocol::Trojan,
         "vmess" => ProxyProtocol::VMess,
+        "vless" => ProxyProtocol::Vless,
         "hysteria2" | "hy2" => ProxyProtocol::Hysteria2,
         "tuic" | "tuic-v5" => ProxyProtocol::Tuic,
         "wireguard" => ProxyProtocol::WireGuard,
@@ -973,6 +978,11 @@ fn parse_proxy_line(
     }
 
     let diagnostic = match &protocol {
+        ProxyProtocol::Vless if positional.len() > 2 => Some(proxy_list_diagnostic(
+            line_no,
+            DiagnosticSeverity::Warning,
+            &format!("节点 '{name}' 包含未识别的额外位置参数。alpn 包含多个值时请用引号包裹。"),
+        )),
         ProxyProtocol::Unsupported(raw) if raw == "snell" => Some(ParseDiagnostic {
             severity: DiagnosticSeverity::Warning,
             line_number: line_no,

@@ -128,4 +128,52 @@ impl ExternalKernelBridge for CallbackSlot<dyn LibboxBridgeCallback> {
     fn wake(&self) -> anyhow::Result<()> {
         Ok(self.libbox()?.wake()?)
     }
+
+    fn redact_error(&self, error: anyhow::Error, message: String) -> anyhow::Error {
+        let Some(callback_error) = error.downcast_ref::<PlatformCallbackError>() else {
+            return anyhow::Error::msg(message);
+        };
+        let sanitized = match callback_error {
+            PlatformCallbackError::VpnNotPrepared { .. } => {
+                PlatformCallbackError::VpnNotPrepared { message }
+            }
+            PlatformCallbackError::ConfigInvalid { .. } => {
+                PlatformCallbackError::ConfigInvalid { message }
+            }
+            PlatformCallbackError::BoxServiceError { .. } => {
+                PlatformCallbackError::BoxServiceError { message }
+            }
+            PlatformCallbackError::Failed { .. } => PlatformCallbackError::Failed { message },
+        };
+        anyhow::Error::new(sanitized)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_error_preserves_platform_callback_variant_without_original_cause() {
+        let slot: CallbackSlot<dyn LibboxBridgeCallback> = CallbackSlot::default();
+        let original = anyhow::Error::new(PlatformCallbackError::BoxServiceError {
+            message: "secret-uuid-value".into(),
+        });
+        let redacted = slot.redact_error(original, "<redacted>".into());
+        assert!(matches!(
+            redacted.downcast_ref::<PlatformCallbackError>(),
+            Some(PlatformCallbackError::BoxServiceError { message }) if message == "<redacted>"
+        ));
+        assert!(!format!("{redacted:#}").contains("secret-uuid-value"));
+
+        let config = anyhow::Error::new(PlatformCallbackError::ConfigInvalid {
+            message: "secret-key".into(),
+        });
+        let redacted_config = slot.redact_error(config, "<redacted>".into());
+        assert!(matches!(
+            redacted_config.downcast_ref::<PlatformCallbackError>(),
+            Some(PlatformCallbackError::ConfigInvalid { message }) if message == "<redacted>"
+        ));
+        assert!(!format!("{redacted_config:#}").contains("secret-key"));
+    }
 }

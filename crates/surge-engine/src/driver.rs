@@ -145,7 +145,7 @@ fn config_redactions(config_json: &str, controller_secret: &str) -> Vec<String> 
                     outbound[field]
                         .as_str()
                         .filter(|s| {
-                            !s.is_empty() && (field != "username" || s.chars().count() >= 4)
+                            !s.is_empty() && (field == "password" || s.chars().count() >= 4)
                         })
                         .map(str::to_owned),
                 );
@@ -156,7 +156,23 @@ fn config_redactions(config_json: &str, controller_secret: &str) -> Vec<String> 
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
             );
-            if let Some(headers) = outbound["transport"]["headers"].as_object() {
+            let reality = &outbound["tls"]["reality"];
+            let transport = &outbound["transport"];
+            for value in [
+                reality["public_key"].as_str(),
+                reality["short_id"].as_str(),
+                transport["path"].as_str().filter(|path| *path != "/"),
+                transport["service_name"]
+                    .as_str()
+                    .filter(|name| *name != "GunService"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|value| value.chars().count() >= 8)
+            {
+                redactions.push(value.to_owned());
+            }
+            if let Some(headers) = transport["headers"].as_object() {
                 for header in headers.values() {
                     redactions.extend(
                         header
@@ -210,6 +226,15 @@ fn config_redactions(config_json: &str, controller_secret: &str) -> Vec<String> 
 }
 
 fn redact_stderr(bytes: &[u8], secrets: &[String]) -> String {
+    let diagnostic = redact_kernel_message(bytes, secrets);
+    if diagnostic.is_empty() {
+        String::new()
+    } else {
+        format!(": {diagnostic}")
+    }
+}
+
+fn redact_kernel_message(bytes: &[u8], secrets: &[String]) -> String {
     static URLS: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+"#).unwrap());
     static TERMINAL_ESCAPES: LazyLock<regex::Regex> =
@@ -222,12 +247,7 @@ fn redact_stderr(bytes: &[u8], secrets: &[String]) -> String {
     }
     clean.retain(|character| !character.is_control() || matches!(character, '\t' | '\r' | '\n'));
     clean.truncate(clean.floor_char_boundary(DIAGNOSTIC_LIMIT.min(clean.len())));
-    let diagnostic = clean.trim();
-    if diagnostic.is_empty() {
-        String::new()
-    } else {
-        format!(": {diagnostic}")
-    }
+    clean.trim().to_owned()
 }
 
 #[cfg(windows)]
@@ -526,12 +546,17 @@ pub trait ExternalKernelBridge: Send + Sync {
     fn reset_network(&self) -> Result<()>;
     fn pause(&self) -> Result<()>;
     fn wake(&self) -> Result<()>;
+    fn redact_error(&self, error: anyhow::Error, message: String) -> anyhow::Error {
+        let _ = error;
+        anyhow::Error::msg(message)
+    }
 }
 
 pub struct ExternalKernelDriver {
     target: CompileTarget,
     data_dir: PathBuf,
     bridge: Arc<dyn ExternalKernelBridge>,
+    redactions: Mutex<Vec<String>>,
 }
 
 impl ExternalKernelDriver {
@@ -544,6 +569,7 @@ impl ExternalKernelDriver {
             target,
             data_dir,
             bridge,
+            redactions: Mutex::new(Vec::new()),
         }
     }
 
@@ -556,6 +582,29 @@ impl ExternalKernelDriver {
             .await
             .context("External kernel callback failed")
     }
+
+    fn redact_error(&self, error: anyhow::Error) -> anyhow::Error {
+        redact_external_error(self.bridge.as_ref(), error, &self.redactions.lock())
+    }
+}
+
+fn redact_external_error(
+    bridge: &dyn ExternalKernelBridge,
+    error: anyhow::Error,
+    redactions: &[String],
+) -> anyhow::Error {
+    let formatted = format!("{error:#}");
+    let message = redact_kernel_message(formatted.as_bytes(), redactions);
+    bridge.redact_error(error, message)
+}
+
+fn merge_redactions(previous: &[String], next: &[String]) -> Vec<String> {
+    let mut merged = Vec::with_capacity(previous.len() + next.len());
+    merged.extend(previous.iter().cloned());
+    merged.extend(next.iter().cloned());
+    merged.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    merged.dedup();
+    merged
 }
 
 impl KernelDriver for ExternalKernelDriver {
@@ -594,7 +643,9 @@ impl KernelDriver for ExternalKernelDriver {
             let config_json = config_json.to_owned();
             self.call(move |bridge| {
                 anyhow::ensure!(bridge.is_available(), "External kernel is unavailable");
-                bridge.check_config(&config_json)
+                bridge.check_config(&config_json).map_err(|error| {
+                    redact_external_error(bridge, error, &config_redactions(&config_json, ""))
+                })
             })
             .await?
         })
@@ -602,10 +653,18 @@ impl KernelDriver for ExternalKernelDriver {
 
     fn start<'a>(&'a self, request: KernelStartRequest<'a>) -> DriverFuture<'a, Result<()>> {
         Box::pin(async move {
+            let next_redactions = config_redactions(request.config_json, request.controller_secret);
+            let combined_redactions = {
+                let mut current = self.redactions.lock();
+                let merged = merge_redactions(&current, &next_redactions);
+                *current = merged.clone();
+                merged
+            };
             let config_json = request.config_json.to_owned();
             let result = async {
                 self.call(move |bridge| bridge.start_box(&config_json))
                     .await??;
+                *self.redactions.lock() = next_redactions.clone();
                 if let Some(controller) = request.controller_addr {
                     wait_for_controller(controller, request.controller_secret, || {
                         self.call(|bridge| bridge.is_running())
@@ -618,7 +677,9 @@ impl KernelDriver for ExternalKernelDriver {
             if result.is_err() {
                 let _ = self.stop().await;
             }
-            result
+            result.map_err(|error| {
+                redact_external_error(self.bridge.as_ref(), error, &combined_redactions)
+            })
         })
     }
 
@@ -631,28 +692,34 @@ impl KernelDriver for ExternalKernelDriver {
                 Ok(())
             })
             .await?
+            .map_err(|error| self.redact_error(error))
         })
     }
 
     fn running_state(&self) -> DriverFuture<'_, KernelRunningState> {
         Box::pin(async {
-            self.call(|bridge| {
-                let running = bridge.is_running();
-                let last_exit_error = if running {
-                    None
-                } else {
-                    bridge.last_exit_error()
-                };
-                KernelRunningState {
-                    running,
-                    last_exit_error,
-                }
-            })
-            .await
-            .unwrap_or_else(|error| KernelRunningState {
-                running: false,
-                last_exit_error: Some(error.to_string()),
-            })
+            let mut state = self
+                .call(|bridge| {
+                    let running = bridge.is_running();
+                    let last_exit_error = if running {
+                        None
+                    } else {
+                        bridge.last_exit_error()
+                    };
+                    KernelRunningState {
+                        running,
+                        last_exit_error,
+                    }
+                })
+                .await
+                .unwrap_or_else(|error| KernelRunningState {
+                    running: false,
+                    last_exit_error: Some(format!("{error:#}")),
+                });
+            if let Some(message) = state.last_exit_error.as_mut() {
+                *message = redact_kernel_message(message.as_bytes(), &self.redactions.lock());
+            }
+            state
         })
     }
 
@@ -661,22 +728,36 @@ impl KernelDriver for ExternalKernelDriver {
     }
 
     fn reset_network(&self) -> DriverFuture<'_, Result<()>> {
-        Box::pin(async { self.call(|bridge| bridge.reset_network()).await? })
+        Box::pin(async {
+            self.call(|bridge| bridge.reset_network())
+                .await?
+                .map_err(|error| self.redact_error(error))
+        })
     }
 
     fn pause(&self) -> DriverFuture<'_, Result<()>> {
-        Box::pin(async { self.call(|bridge| bridge.pause()).await? })
+        Box::pin(async {
+            self.call(|bridge| bridge.pause())
+                .await?
+                .map_err(|error| self.redact_error(error))
+        })
     }
 
     fn wake(&self) -> DriverFuture<'_, Result<()>> {
-        Box::pin(async { self.call(|bridge| bridge.wake()).await? })
+        Box::pin(async {
+            self.call(|bridge| bridge.wake())
+                .await?
+                .map_err(|error| self.redact_error(error))
+        })
     }
 
     fn shutdown_sync(&self) {
         let bridge = self.bridge.clone();
+        let redactions = self.redactions.lock().clone();
         let cleanup = move || {
             if bridge.is_running() {
                 if let Err(error) = bridge.stop_box() {
+                    let error = redact_external_error(bridge.as_ref(), error, &redactions);
                     tracing::warn!(%error, "Failed to stop the external kernel");
                 }
             }
@@ -803,6 +884,198 @@ mod tests {
             diagnostic,
             ": FATAL ab <redacted> <redacted> <redacted> <redacted> /dns-query"
         );
+    }
+
+    const FIXTURE_UUID: &str = "45a2aa48-b6ff-421d-abbf-fcabbee0ef03";
+    const FIXTURE_PUBLIC_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+    const LIBBOX_MESSAGE: &str = concat!(
+        "invalid config: 45a2aa48-b6ff-421d-abbf-fcabbee0ef03 ",
+        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE 0123abcd ",
+        "/private/path private-service 1234 ab GunService",
+    );
+    const REDACTED_LIBBOX_MESSAGE: &str =
+        "invalid config: <redacted> <redacted> <redacted> <redacted> <redacted> 1234 ab GunService";
+
+    fn vless_config_json() -> String {
+        serde_json::json!({
+            "outbounds": [
+                {
+                    "uuid": FIXTURE_UUID,
+                    "tls": {"reality": {"public_key": FIXTURE_PUBLIC_KEY, "short_id": "0123abcd"}},
+                },
+                {"uuid": "ab", "tls": {"reality": {"short_id": "1234"}}, "transport": {"path": "/"}},
+                {"transport": {"path": "/private/path", "service_name": "private-service"}},
+                {"transport": {"service_name": "GunService"}},
+            ],
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn redacts_vless_identifiers_and_substantial_transport_values() {
+        let secrets = config_redactions(&vless_config_json(), "");
+        assert_eq!(secrets.len(), 5);
+        assert_eq!(
+            redact_kernel_message(LIBBOX_MESSAGE.as_bytes(), &secrets),
+            REDACTED_LIBBOX_MESSAGE
+        );
+    }
+
+    struct InvalidLibboxConfig;
+
+    impl ExternalKernelBridge for InvalidLibboxConfig {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn kernel_version(&self) -> Option<String> {
+            Some("1.12.12".into())
+        }
+        fn check_config(&self, _: &str) -> Result<()> {
+            anyhow::bail!(LIBBOX_MESSAGE)
+        }
+        fn start_box(&self, _: &str) -> Result<()> {
+            anyhow::bail!(LIBBOX_MESSAGE)
+        }
+        fn stop_box(&self) -> Result<()> {
+            anyhow::bail!(LIBBOX_MESSAGE)
+        }
+        fn is_running(&self) -> bool {
+            false
+        }
+        fn last_exit_error(&self) -> Option<String> {
+            Some(LIBBOX_MESSAGE.into())
+        }
+        fn reset_network(&self) -> Result<()> {
+            Err(anyhow::anyhow!(LIBBOX_MESSAGE).context("reset failed"))
+        }
+        fn pause(&self) -> Result<()> {
+            anyhow::bail!(LIBBOX_MESSAGE)
+        }
+        fn wake(&self) -> Result<()> {
+            anyhow::bail!(LIBBOX_MESSAGE)
+        }
+    }
+
+    struct FailingStopBridge;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct MarkerError(String);
+
+    impl ExternalKernelBridge for FailingStopBridge {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn kernel_version(&self) -> Option<String> {
+            Some("1.12.12".into())
+        }
+        fn check_config(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn start_box(&self, _: &str) -> Result<()> {
+            Err(anyhow::Error::new(MarkerError(LIBBOX_MESSAGE.into())))
+        }
+        fn stop_box(&self) -> Result<()> {
+            Err(anyhow::Error::new(MarkerError(LIBBOX_MESSAGE.into())))
+        }
+        fn is_running(&self) -> bool {
+            true
+        }
+        fn last_exit_error(&self) -> Option<String> {
+            Some(LIBBOX_MESSAGE.into())
+        }
+        fn reset_network(&self) -> Result<()> {
+            Ok(())
+        }
+        fn pause(&self) -> Result<()> {
+            Ok(())
+        }
+        fn wake(&self) -> Result<()> {
+            Ok(())
+        }
+        fn redact_error(&self, error: anyhow::Error, message: String) -> anyhow::Error {
+            if error.is::<MarkerError>() {
+                anyhow::Error::new(MarkerError(message))
+            } else {
+                anyhow::Error::msg(message)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn libbox_callback_errors_are_redacted_for_validation_and_lifecycle() {
+        let driver = ExternalKernelDriver::new(
+            PathBuf::new(),
+            CompileTarget::android_libbox(),
+            Arc::new(InvalidLibboxConfig),
+        );
+        let config_json = vless_config_json();
+        let validation = driver.check_config(&config_json, 1, 2).await.unwrap_err();
+        assert_eq!(validation.to_string(), REDACTED_LIBBOX_MESSAGE);
+        let start = driver
+            .start(KernelStartRequest {
+                config_json: &config_json,
+                controller_addr: None,
+                controller_secret: "",
+                suppress_kernel_output: false,
+                restoring: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(start.to_string(), REDACTED_LIBBOX_MESSAGE);
+        assert_eq!(
+            driver.reset_network().await.unwrap_err().to_string(),
+            format!("reset failed: {REDACTED_LIBBOX_MESSAGE}")
+        );
+        assert_eq!(
+            driver.pause().await.unwrap_err().to_string(),
+            REDACTED_LIBBOX_MESSAGE
+        );
+        assert_eq!(
+            driver.wake().await.unwrap_err().to_string(),
+            REDACTED_LIBBOX_MESSAGE
+        );
+        assert_eq!(
+            driver.running_state().await.last_exit_error.as_deref(),
+            Some(REDACTED_LIBBOX_MESSAGE)
+        );
+        // A subsequent failing start must retain previous redactions so stale last_exit_error stays redacted.
+        let empty_start = driver
+            .start(KernelStartRequest {
+                config_json: r#"{"outbounds":[]}"#,
+                controller_addr: None,
+                controller_secret: "",
+                suppress_kernel_output: false,
+                restoring: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(empty_start.to_string(), REDACTED_LIBBOX_MESSAGE);
+        assert_eq!(
+            driver.running_state().await.last_exit_error.as_deref(),
+            Some(REDACTED_LIBBOX_MESSAGE)
+        );
+
+        let typed = ExternalKernelDriver::new(
+            PathBuf::new(),
+            CompileTarget::android_libbox(),
+            Arc::new(FailingStopBridge),
+        );
+        let start_err = typed
+            .start(KernelStartRequest {
+                config_json: &config_json,
+                controller_addr: None,
+                controller_secret: "",
+                suppress_kernel_output: false,
+                restoring: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(start_err.is::<MarkerError>());
+        assert_eq!(start_err.to_string(), REDACTED_LIBBOX_MESSAGE);
+        let stop_err = typed.stop().await.unwrap_err();
+        assert!(stop_err.is::<MarkerError>());
+        assert_eq!(stop_err.to_string(), REDACTED_LIBBOX_MESSAGE);
     }
 
     #[cfg(windows)]

@@ -16,8 +16,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use surge_conf::{
-    parse_proxy_list_text, resolve_surge_config, CachedRuleSet, ProxyNode, RuleKind, ScriptKind,
-    SurgeConfig,
+    parse_proxy_list_text, resolve_surge_config, CachedRuleSet, ProxyNode, ProxyProtocol, RuleKind,
+    ScriptKind, SurgeConfig,
 };
 
 pub(crate) const MAX_RULESET_BYTES: usize = 16 * 1024 * 1024;
@@ -546,6 +546,24 @@ struct CachePayload {
     data: PayloadData,
 }
 
+fn proxy_canonical_bytes(proxies: &[ProxyNode], legacy_vless: bool) -> Option<Vec<u8>> {
+    let unsupported = ProxyProtocol::Unsupported("vless".to_owned());
+    serde_json::to_vec(
+        &proxies
+            .iter()
+            .map(|node| {
+                let protocol = if legacy_vless && node.protocol == ProxyProtocol::Vless {
+                    &unsupported
+                } else {
+                    &node.protocol
+                };
+                (&node.name, protocol, &node.server, node.port, &node.params)
+            })
+            .collect::<Vec<_>>(),
+    )
+    .ok()
+}
+
 impl CachePayload {
     fn new(
         spec: &ResourceSpec,
@@ -558,13 +576,7 @@ impl CachePayload {
                 bytes = serde_json::to_vec(&rules.to_singbox_source_json()).ok()?;
                 &bytes
             }
-            PayloadData::Proxies(proxies) => &serde_json::to_vec(
-                &proxies
-                    .iter()
-                    .map(|p| (&p.name, &p.protocol, &p.server, p.port, &p.params))
-                    .collect::<Vec<_>>(),
-            )
-            .ok()?,
+            PayloadData::Proxies(proxies) => &proxy_canonical_bytes(proxies, false)?,
             PayloadData::Script => &bytes,
         };
         let hash = sha256(canonical);
@@ -613,6 +625,16 @@ impl CachePayload {
         }
         let rules = ruleset::read_ruleset_json(&bytes)?;
         Self::new(spec, data_dir, PayloadData::Rules(rules), Vec::new())
+    }
+
+    fn matches_legacy_vless_hash(&self, hash: &str) -> bool {
+        let PayloadData::Proxies(proxies) = &self.data else {
+            return false;
+        };
+        proxies
+            .iter()
+            .any(|node| node.protocol == ProxyProtocol::Vless)
+            && proxy_canonical_bytes(proxies, true).is_some_and(|bytes| sha256(&bytes) == hash)
     }
 }
 
@@ -701,16 +723,37 @@ pub(crate) struct ResourceState {
 
 impl ResourceState {
     fn load(spec: ResourceSpec, data_dir: &Path) -> Self {
-        let meta: Option<CacheMeta> = read_limited(&spec.meta_path(data_dir), 8192)
+        let mut meta: Option<CacheMeta> = read_limited(&spec.meta_path(data_dir), 8192)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let payload = meta.as_ref().and_then(|meta| {
+        let payload = meta.as_mut().and_then(|meta| {
             let hash = meta
                 .active_canonical_sha256
                 .as_deref()
                 .filter(|hash| valid_hash(hash, 64))?;
-            CachePayload::read(&spec, data_dir, &spec.payload_path(data_dir, hash))
-                .filter(|payload| payload.hash == hash)
+            let path = spec.payload_path(data_dir, hash);
+            let mut payload = CachePayload::read(&spec, data_dir, &path)?;
+            if payload.hash != hash {
+                if !payload.matches_legacy_vless_hash(hash) {
+                    return None;
+                }
+                let next = CacheMeta {
+                    active_canonical_sha256: Some(payload.hash.clone()),
+                    ..meta.clone()
+                };
+                if let Ok(file) = prepare_payload(&spec, data_dir, &payload) {
+                    if persist_meta(&spec, data_dir, &next).is_ok() {
+                        if let Some(file) = file {
+                            file.keep();
+                        }
+                        *meta = next;
+                        return Some(payload);
+                    }
+                }
+                // The canonical content still matches on read-only caches.
+                payload.path = path;
+            }
+            Some(payload)
         });
         let migrate = meta
             .as_ref()
@@ -1561,8 +1604,10 @@ fn apply_response(
             .etag
             .filter(|etag| safe_etag(etag, &next.spec.url, &payload.data));
         next.meta.last_modified = response.last_modified;
-        if staged.content_changed || next.meta.active_canonical_sha256.is_none() {
+        if next.meta.active_canonical_sha256.as_deref() != Some(payload.hash.as_str()) {
             next.meta.active_canonical_sha256 = Some(payload.hash.clone());
+        }
+        if staged.content_changed || next.meta.last_updated_at.is_none() {
             next.meta.last_updated_at = Some(Utc::now());
         }
         if active.is_none() {
@@ -1625,6 +1670,119 @@ pub(crate) mod tests {
             body.len()
         );
         stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    const VLESS_LIST: &[u8] = b"Node = vless, proxy.example.test, 443, username=example\nHop = socks5, hop.example.test, 1080";
+
+    fn legacy_vless_cache(data_dir: &Path, bytes: &[u8]) -> (ResourceSpec, CacheMeta, PathBuf) {
+        // This is the canonical JSON emitted before VLESS had a protocol variant.
+        let canonical = br#"[["Node",{"unsupported":"vless"},"proxy.example.test",443,{"username":"example"}],["Hop","socks5","hop.example.test",1080,{}]]"#;
+        let config = surge_conf::parse_surge_conf_raw(
+            "[Proxy Group]\nFeed = select, policy-path=https://example.test/proxies.list",
+        );
+        let spec = collect_specs(&config).into_values().next().unwrap();
+        let hash = sha256(canonical);
+        let path = spec.payload_path(data_dir, &hash);
+        let meta = CacheMeta {
+            active_canonical_sha256: Some(hash),
+            etag: Some("\"policy-v1\"".into()),
+            status: ExternalResourceSyncStatus::NotModified,
+            ..Default::default()
+        };
+        persist_meta(&spec, data_dir, &meta).unwrap();
+        fs::write(&path, bytes).unwrap();
+        (spec, meta, path)
+    }
+
+    #[test]
+    fn migrates_authenticated_legacy_vless_policy_path_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let (spec, legacy, old_path) = legacy_vless_cache(root.path(), VLESS_LIST);
+        let resource = ResourceState::load(spec.clone(), root.path());
+        assert!(resource.validated_disk_cache(root.path()));
+        let payload = resource.payload.unwrap();
+        assert_ne!(payload.path, old_path);
+        assert!(old_path.is_file());
+        let PayloadData::Proxies(nodes) = &payload.data else {
+            panic!("policy-path proxies");
+        };
+        assert_eq!(nodes[0].protocol, ProxyProtocol::Vless);
+        assert_eq!(nodes[1].protocol, ProxyProtocol::Socks5);
+        let persisted: CacheMeta =
+            serde_json::from_slice(&fs::read(spec.meta_path(root.path())).unwrap()).unwrap();
+        assert_eq!(
+            persisted.active_canonical_sha256.as_deref(),
+            Some(payload.hash.as_str())
+        );
+        assert_eq!(persisted.etag, legacy.etag);
+        assert!(ResourceState::load(spec, root.path()).validated_disk_cache(root.path()));
+    }
+
+    #[test]
+    fn accepts_valid_legacy_vless_cache_when_migration_cannot_write() {
+        let root = tempfile::tempdir().unwrap();
+        let (spec, legacy, old_path) = legacy_vless_cache(root.path(), VLESS_LIST);
+        let new_path = CachePayload::proxies(&spec, root.path(), VLESS_LIST.to_vec())
+            .unwrap()
+            .path;
+        fs::create_dir(&new_path).unwrap();
+        let resource = ResourceState::load(spec, root.path());
+        assert!(resource.validated_disk_cache(root.path()));
+        assert_eq!(
+            resource.meta.active_canonical_sha256,
+            legacy.active_canonical_sha256
+        );
+        assert_eq!(resource.payload.as_ref().unwrap().path, old_path);
+
+        // Once the cache becomes writable again, an identical 200 OK must update active_canonical_sha256.
+        fs::remove_dir(&new_path).unwrap();
+        let expected_hash = resource.payload.as_ref().unwrap().hash.clone();
+        let mut staged = StagedResource {
+            next: resource.clone(),
+            previous: resource,
+            content_changed: false,
+            file: None,
+        };
+        apply_response(
+            root.path(),
+            &mut staged,
+            Ok(RemoteReply {
+                status: StatusCode::OK,
+                etag: None,
+                last_modified: None,
+                body: Ok(VLESS_LIST.to_vec()),
+            }),
+            false,
+        )
+        .unwrap();
+        if let Some(file) = staged.file.take() {
+            file.keep();
+        }
+        persist_meta(&staged.next.spec, root.path(), &staged.next.meta).unwrap();
+        assert!(!staged.content_changed);
+        assert_eq!(
+            staged.next.meta.active_canonical_sha256.as_deref(),
+            Some(expected_hash.as_str())
+        );
+        assert_eq!(staged.next.payload.as_ref().unwrap().path, new_path);
+        fs::remove_file(&old_path).unwrap();
+        let reloaded = ResourceState::load(staged.next.spec, root.path());
+        assert_eq!(reloaded.payload.as_ref().unwrap().path, new_path);
+        assert_eq!(
+            reloaded.meta.active_canonical_sha256.as_deref(),
+            Some(expected_hash.as_str())
+        );
+    }
+
+    #[test]
+    fn legacy_vless_cache_rejects_modified_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let (spec, _, _) = legacy_vless_cache(
+            root.path(),
+            b"Node = vless, other.example.test, 443, username=example\nHop = socks5, hop.example.test, 1080",
+        );
+        let resource = ResourceState::load(spec, root.path());
+        assert!(resource.payload.is_none());
     }
 
     #[tokio::test]

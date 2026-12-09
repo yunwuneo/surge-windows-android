@@ -265,6 +265,54 @@ hostname = %APPEND% {{{extra_host}}}
     }
 
     #[test]
+    fn parses_vless_and_preserves_quoted_and_padded_parameters() {
+        let line = r#"Node = vless, [2001:db8::1], 443, username=" a ", reality-public-key=fixture=, ws-headers="(Host: example.test|X-Test: a=b)", alpn="h2,http/1.1""#;
+        let profile = parse_surge_conf_raw(&format!("[Proxy]\n{line}"));
+        assert!(profile.diagnostics.is_empty());
+        let node = &profile.proxies[0];
+        assert_eq!(node.protocol, ProxyProtocol::Vless);
+        assert_eq!(node.protocol.label(), "VLESS");
+        assert_eq!(serde_json::to_value(&node.protocol).unwrap(), "vless");
+        assert_eq!(node.params["username"], " a ");
+        assert_eq!(node.params["reality-public-key"], "fixture=");
+        assert_eq!(
+            node.params["ws-headers"],
+            "(Host: example.test|X-Test: a=b)"
+        );
+        assert_eq!(node.params["alpn"], "h2,http/1.1");
+
+        let list = parse_proxy_list_text(line, "subscription");
+        assert!(list.diagnostics.is_empty());
+        assert_eq!(list.proxies[0].protocol, ProxyProtocol::Vless);
+        let invalid = parse_proxy_list_text(
+            "BadAddress = vless, example.test/private-marker, 443\nBadPort = vless, example.test, 0",
+            "subscription",
+        );
+        assert!(invalid.proxies.is_empty());
+        assert!(invalid
+            .diagnostics
+            .iter()
+            .all(|d| !d.message.contains("private-marker")));
+    }
+
+    #[test]
+    fn vless_extra_positionals_are_warned_about_without_echoing_values() {
+        let line = "Node = vless, example.test, 443, username=private-id, alpn=h2,private-extra";
+        let profile = parse_surge_conf_raw(&format!("[Proxy]\n{line}"));
+        let list = parse_proxy_list_text(line, "subscription");
+        for diagnostics in [&profile.diagnostics, &list.diagnostics] {
+            assert_eq!(diagnostics.len(), 1);
+            let warning = &diagnostics[0];
+            assert_eq!(warning.severity, DiagnosticSeverity::Warning);
+            assert!(warning.message.contains("alpn"));
+            assert!(warning.message.contains("Node"));
+            assert!(!warning.message.contains("private"));
+        }
+        assert_eq!(profile.proxies[0].params["alpn"], "h2");
+        assert_eq!(list.proxies[0].params["alpn"], "h2");
+    }
+
+    #[test]
     fn proxy_list_rejects_foreign_formats_and_redacts_invalid_lines() {
         for (body, expected) in [
             (

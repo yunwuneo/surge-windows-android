@@ -124,12 +124,14 @@
 
 | 类别 | v0.1.1 支持范围 |
 | --- | --- |
-| 出站协议 | 可编译 `ss`、`trojan`、`vmess`、`hysteria2`、`tuic`、`anytls`、`http` / `https`、`socks5` / `socks5-tls`，内置 `DIRECT` / `REJECT`。`wireguard` 仅解析，编译出站时自动跳过并告警。 |
+| 出站协议 | 可编译 `ss`、`trojan`、`vmess`、`vless`、`hysteria2`、`tuic`、`anytls`、`http` / `https`、`socks5` / `socks5-tls`，内置 `DIRECT` / `REJECT`。`wireguard` 仅解析，编译出站时自动跳过并告警。 |
 | 策略组 | `select` 映射为 `selector`。`url-test`、`fallback` 和 `smart` 映射为 `urltest`。`load-balance` 和 `subnet` 解析后降级为 `selector`。支持 `policy-path`、`policy-regex-filter`、`include-other-group`、`include-all-proxies`。 |
 | 配置段落 | 解析 `[General]`、`[Proxy]`、`[Proxy Group]`、`[Rule]`、`[Host]`、`[URL Rewrite]`、`[Header Rewrite]`、`[Map Local]`、`[MITM]`、`[Script]`。 |
 | 规则类型 | `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP`、`DEST-PORT`、`PROTOCOL`、`PROCESS-NAME`、`PROCESS-PATH`、`RULE-SET`、`DOMAIN-SET`、`AND`、`OR`、`NOT`、`FINAL`。Android 另支持精确包名 `PACKAGE-NAME`。`GEOIP` 当前仅编译 `GEOIP,CN`，依赖 `geoip-cn.srs`。 |
 | MITM 与重写 | HTTPS MITM 按主机名包含／排除规则生效，支持 URL 重写及请求／响应头重写。Map Local 支持内联 `text`、`base64`、`tiny-gif`，出于安全策略跳过本地 `file` 读取。 |
 | QuickJS 脚本 | 执行 `type=http-request`、`type=http-response`。`cron`、`event`、`dns`、`rule`、`generic` 当前仅解析，暂不调度。 |
+
+VLESS 支持 TLS、REALITY、Vision、WebSocket、HTTPUpgrade、gRPC 和 XUDP。REALITY 和 TLS 指纹需要启用 `with_utls` 的内核。多值 `alpn` 需用引号包裹，例如 `alpn="h2,http/1.1"`。`xtls-rprx-vision-udp443` 会规范化为 `xtls-rprx-vision`，sing-box 的 Vision 默认允许 UDP/443。启用 `xhttp`、非 `none` 的 VLESS `encryption` 或 `reality-mldsa65-verify` 的节点会跳过。编译器也会跳过使用 `server-cert-fingerprint-sha256`、`server-cert-verify-name`、`client-cert` 或 `ech-config` 的节点，避免丢失配置指定的安全校验。
 
 ## 双端能力对比
 

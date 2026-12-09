@@ -35,7 +35,7 @@ internal class LibboxEngineBridge(
             setup(context)
             Libbox.checkConfig(configJson)
         } catch (error: Exception) {
-            Log.e("SurgeLibbox", "checkConfig failed: ${sanitizeError(error)}")
+            Log.e("SurgeLibbox", "checkConfig failed: ${error.javaClass.simpleName}")
             throw PlatformCallbackException.ConfigInvalid("libbox could not validate the compiled configuration: ${sanitizeError(error)}")
         } catch (error: LinkageError) {
             Log.e("SurgeLibbox", "checkConfig linkage failed: ${error.javaClass.simpleName}")
@@ -54,7 +54,7 @@ internal class LibboxEngineBridge(
             service.start()
             state = State.RUNNING
         } catch (error: Exception) {
-            Log.e("SurgeLibbox", "startBox failed: ${sanitizeError(error)}")
+            Log.e("SurgeLibbox", "startBox failed: ${error.javaClass.simpleName}")
             throw failStart(error)
         } catch (error: LinkageError) {
             Log.e("SurgeLibbox", "startBox linkage failed: ${error.javaClass.simpleName}")
@@ -77,11 +77,6 @@ internal class LibboxEngineBridge(
         lastError = message
         return PlatformCallbackException.BoxServiceException(message)
     }
-
-    private fun sanitizeError(error: Throwable): String =
-        "${error.javaClass.simpleName}: ${error.message.orEmpty()}"
-            .replace(Regex("[0-9a-fA-F]{32,}"), "<redacted>")
-            .take(240)
 
     override fun stopBox() {
         synchronized(boxLock) {
@@ -121,9 +116,37 @@ internal class LibboxEngineBridge(
         }
     }
 
-    private companion object {
+    internal companion object {
+        private const val MAX_ERROR_LENGTH = 8192
+        private const val REDACTION_LOOKAHEAD = 128
+        private val url = Regex("""[a-zA-Z][a-zA-Z0-9+.-]*+://[^\s"'<>]++""")
+        private val uuid = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+        private val longBase64 = Regex("(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+/-]{40,}={0,2}(?![A-Za-z0-9_+/-])")
+        private val longHex = Regex("[0-9a-fA-F]{32,}")
         private val setupLock = Any()
         private var initialized = false
+
+        internal fun sanitizeError(error: Throwable): String {
+            val raw = "${error.javaClass.simpleName}: ${error.message.orEmpty()}"
+            val truncated = raw.length > MAX_ERROR_LENGTH
+            val window = if (truncated) {
+                raw.take(MAX_ERROR_LENGTH + REDACTION_LOOKAHEAD)
+            } else {
+                raw
+            }
+            val redacted = window
+                .replace(url, "<redacted-url>")
+                .replace(uuid, "<redacted>")
+                .replace(longBase64, "<redacted>")
+                .replace(longHex, "<redacted>")
+            if (!truncated && redacted.length <= MAX_ERROR_LENGTH) {
+                return redacted
+            }
+            val limit = (MAX_ERROR_LENGTH - 1).coerceAtMost(redacted.length)
+            val boundary = redacted.lastIndexOfAny(charArrayOf(' ', '\t', '\n', '\r'), limit)
+            val cutoff = if (boundary > limit / 2) boundary else limit
+            return redacted.substring(0, cutoff).trimEnd() + "…"
+        }
 
         fun setup(context: Context) = synchronized(setupLock) {
             if (initialized) return@synchronized

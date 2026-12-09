@@ -28,6 +28,7 @@ export function formatProtocolLabel(proto: string | { unsupported: string }): st
     shadowsocks: "Shadowsocks",
     trojan: "Trojan",
     vmess: "VMess",
+    vless: "VLESS",
     hysteria2: "Hysteria2",
     tuic: "TUIC v5",
     wireguard: "WireGuard",
