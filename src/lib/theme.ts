@@ -1,5 +1,4 @@
 import { useCallback, useState } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauriRuntime } from "./bridge";
 
 export type ThemePreference = "system" | "light" | "dark";
@@ -29,7 +28,9 @@ export function applyTheme(pref: ThemePreference): void {
     // storage unavailable
   }
   if (isTauriRuntime()) {
-    void Promise.resolve().then(() => getCurrentWindow().setTheme(pref === "system" ? null : pref)).catch(() => {});
+    void import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) => getCurrentWindow().setTheme(pref === "system" ? null : pref))
+      .catch(() => {});
   }
 }
 

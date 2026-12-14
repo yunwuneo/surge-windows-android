@@ -1,0 +1,34 @@
+[
+  {
+    "host": "direct.m0.test",
+    "line": 29,
+    "source": "profile",
+    "raw": "DOMAIN,direct.m0.test,DIRECT",
+    "chain": ["DIRECT"],
+    "kernelRule": "domain=direct.m0.test => route(DIRECT)"
+  },
+  {
+    "host": "through.m0.test",
+    "line": 30,
+    "source": "profile",
+    "raw": "DOMAIN-SUFFIX,through.m0.test,M0 Select",
+    "chain": ["M0 Select", "M0 Relay"],
+    "kernelRule": "domain_suffix=through.m0.test => route(M0 Select)"
+  },
+  {
+    "host": "module.m0.test",
+    "line": 6,
+    "source": "module:M0 Module",
+    "raw": "DOMAIN,module.m0.test,DIRECT",
+    "chain": ["DIRECT"],
+    "kernelRule": "domain=module.m0.test => route(DIRECT)"
+  },
+  {
+    "host": "unmatched.m0.test",
+    "line": 40,
+    "source": "profile",
+    "raw": "FINAL,M0 Select",
+    "chain": ["M0 Select", "M0 Relay"],
+    "kernelRule": "final"
+  }
+]

@@ -35,7 +35,7 @@ export function Banner({ tone = "red", icon, onDismiss, className, children }: B
           type="button"
           onClick={onDismiss}
           aria-label="关闭"
-          className="-my-1 -mr-1 flex size-6 shrink-0 items-center justify-center rounded-md opacity-85 transition-colors duration-120 hover:bg-current/10 hover:opacity-100"
+          className="-my-1 -mr-1 flex size-6 max-md:size-9 max-md:touch-target shrink-0 items-center justify-center rounded-md opacity-85 transition-colors duration-120 hover:bg-current/10 hover:opacity-100"
         >
           <X className="size-3.5" />
         </button>

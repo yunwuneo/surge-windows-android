@@ -4,9 +4,10 @@ use chrono::DateTime;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Component;
 use surge_mitm::{
-    CaInfo, CompiledMitmPlan, MitmCredentials, MitmEngineHandle, MitmEngineOptions, MitmEventSink,
-    MitmRequestEvent, PersistentStoreEntrySummary, QuickJsExecutor, RawHeaderEntry,
-    ScriptLogsSnapshot, ScriptNotificationRecord, ScriptNotificationSink, Socks5UpstreamDialer,
+    CaInfo, CompiledMitmPlan, MitmControlHandle, MitmCredentials, MitmEngineHandle,
+    MitmEngineOptions, MitmEventSink, MitmRequestEvent, PersistentStoreEntrySummary,
+    QuickJsExecutor, QuickJsLimits, RawHeaderEntry, ScriptLogsSnapshot, ScriptNotificationRecord,
+    ScriptNotificationSink, Socks5UpstreamDialer,
 };
 
 const MITM_STATE_FILE: &str = "mitm-enabled.json";
@@ -63,11 +64,21 @@ pub struct CaExportPayload {
     pub path: PathBuf,
 }
 
+#[derive(Clone)]
+pub(super) struct ActiveMitmControl {
+    pub handle: MitmControlHandle,
+    pub executor: Arc<QuickJsExecutor>,
+    pub base_blocked_ports: Vec<u16>,
+    pub base_config: SurgeConfig,
+    pub enforce_mandatory_exclusions: bool,
+}
+
 pub(super) struct ActiveMitm {
     pub handle: MitmEngineHandle,
     pub bridge: MitmCompileBridge,
     pub executor: Arc<QuickJsExecutor>,
     pub traffic_baseline: (u64, u64),
+    pub control: ActiveMitmControl,
 }
 
 impl ActiveMitm {
@@ -426,39 +437,62 @@ impl SurgeRuntime {
         if !enabled {
             return Ok(None);
         }
-        let mut config = trace.config.clone();
-        config.mitm.enable = true;
-        let plan = Arc::new(CompiledMitmPlan::new(&config)?);
+        let enforce_mandatory_exclusions = matches!(opts.target, CompileTarget::LinuxServer)
+            || !self.mandatory_mitm_exclusions.read().is_empty();
+        let mut base_config = trace.config.clone();
+        base_config.mitm.enable = true;
+        let effective_config = if enforce_mandatory_exclusions {
+            self.apply_mandatory_mitm_exclusions(&base_config)
+        } else {
+            base_config.clone()
+        };
+        let plan = Arc::new(CompiledMitmPlan::new(&effective_config)?);
         if plan.matcher().compiled_rules().0.is_empty() && !plan.has_http_handlers() {
             return Ok(None);
         }
         self.ca_operation(CaOperation::Generate(false)).await?;
-        let mut blocked = vec![opts.mixed_port];
-        blocked.extend(opts.socks_port);
-        blocked.extend(
+        let mut base_blocked = Vec::new();
+        if !matches!(opts.target, CompileTarget::LinuxServer) {
+            base_blocked.push(opts.mixed_port);
+            base_blocked.extend(opts.socks_port);
+        }
+        base_blocked.extend(
             opts.controller_addr
                 .parse::<SocketAddr>()
                 .ok()
                 .map(|addr| addr.port()),
         );
+        let extra_ports = self.extra_blocked_ports.read().clone();
+        let extra_ips = self.extra_blocked_ips.read().clone();
+        let mut all_blocked = base_blocked.clone();
+        for &port in &extra_ports {
+            if !all_blocked.contains(&port) {
+                all_blocked.push(port);
+            }
+        }
         let reserved = loop {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-            if !blocked.contains(&listener.local_addr()?.port()) {
+            if !all_blocked.contains(&listener.local_addr()?.port()) {
                 break listener;
             }
         };
         let upstream_socks5_addr = reserved.local_addr()?;
-        blocked.push(upstream_socks5_addr.port());
+        base_blocked.push(upstream_socks5_addr.port());
+        all_blocked.push(upstream_socks5_addr.port());
         let listen_credentials = MitmCredentials::generate()?;
         let upstream_credentials = MitmCredentials::generate()?;
         let dialer = Socks5UpstreamDialer::new(upstream_socks5_addr, upstream_credentials.clone())?;
-        let executor = Arc::new(QuickJsExecutor::new(
+        let executor = Arc::new(QuickJsExecutor::new_with_limits(
             sources,
             self.persistent_store.clone(),
             self.script_logs.clone(),
             Some(Arc::new(NotificationSink(self.events.clone()))),
             dialer,
-            blocked.clone(),
+            QuickJsLimits {
+                blocked_ips: extra_ips.clone(),
+                blocked_ports: all_blocked.clone(),
+                ..QuickJsLimits::default()
+            },
         )?);
         let handle = MitmEngineHandle::start(MitmEngineOptions {
             plan,
@@ -466,7 +500,9 @@ impl SurgeRuntime {
             listen_credentials: listen_credentials.clone(),
             upstream_socks5_addr,
             upstream_credentials: upstream_credentials.clone(),
-            blocked_loop_ports: blocked,
+            blocked_loop_ports: base_blocked.clone(),
+            blocked_ips: extra_ips.clone(),
+            enforce_ssrf_guard: matches!(opts.target, CompileTarget::LinuxServer),
             script_executor: executor.clone(),
             event_sink: Arc::new(RequestSink {
                 state: self.state.clone(),
@@ -475,17 +511,27 @@ impl SurgeRuntime {
             }),
         })
         .await?;
+        handle.set_extra_blocked_endpoints(extra_ports, extra_ips);
         handle.set_capture_enabled(
             self.http_capture_enabled
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
         let listen_port = handle.listen_addr().port();
+        base_blocked.push(listen_port);
         executor.block_control_port(listen_port);
+        let control = ActiveMitmControl {
+            handle: handle.control_handle(),
+            executor: executor.clone(),
+            base_blocked_ports: base_blocked,
+            base_config,
+            enforce_mandatory_exclusions,
+        };
         drop(reserved);
         Ok(Some(ActiveMitm {
             handle,
             executor,
             traffic_baseline: (0, 0),
+            control,
             bridge: MitmCompileBridge {
                 mitm_listen_port: listen_port,
                 mitm_out_user: listen_credentials.username.to_string(),
@@ -927,7 +973,7 @@ mod tests {
         let config_json = serde_json::to_string_pretty(&plan.config_json).unwrap();
         runtime
             .driver
-            .check_config(&config_json, trace.generation, trace.revision)
+            .check_config(&config_json, trace.generation, trace.revision, None)
             .await
             .unwrap();
         let conflict = TcpListener::bind((Ipv4Addr::LOCALHOST, reinject)).unwrap();
@@ -935,6 +981,7 @@ mod tests {
             .run_checked(
                 &plan,
                 &config_json,
+                None,
                 None,
                 Some(EngineActivation {
                     trace,

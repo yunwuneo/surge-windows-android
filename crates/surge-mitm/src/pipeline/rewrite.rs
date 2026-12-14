@@ -2,7 +2,7 @@ use super::{
     body::ProxyBody, elapsed_ms, normalize_response_framing, response, rewrite_url,
     CompiledMitmPlan, CompiledRule, Exchange, Outcome, StepKind, MAX_BODY_SIZE,
 };
-use crate::events::HttpPipelineStep;
+use crate::{events::HttpPipelineStep, socks5::Socks5Server};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderName, HeaderValue, Response, StatusCode, Uri};
@@ -285,6 +285,7 @@ pub(super) enum UrlAction {
 pub(super) fn apply_url_rewrite(
     plan: &CompiledMitmPlan,
     url: &Url,
+    server: &Socks5Server,
     exchange: &mut Exchange,
 ) -> Option<UrlAction> {
     for rule in &plan.urls {
@@ -294,9 +295,27 @@ pub(super) fn apply_url_rewrite(
         let started = Instant::now();
         let mode = UrlRewriteMode::from_keyword(&rule.entry.mode);
         let expanded = || expand_surge_captures(&rule.entry.replacement, &captures);
+        let mut blocked_ssrf = false;
         let action = match mode {
-            Some(UrlRewriteMode::Header) => rewrite_url(url, &expanded())
-                .map(|(url, uri, authority)| UrlAction::Rewrite(url, uri, authority)),
+            Some(UrlRewriteMode::Header) => match rewrite_url(url, &expanded()) {
+                Some((updated, uri, authority)) => {
+                    let port = updated.port_or_known_default().unwrap_or(80);
+                    let host = updated.host_str().unwrap_or("");
+                    if updated.origin() != url.origin()
+                        && (server.is_blocked_port(port) || server.is_blocked_host_literal(host))
+                    {
+                        blocked_ssrf = true;
+                        exchange.event.policy_rejected = true;
+                        Some(UrlAction::Respond(response(
+                            StatusCode::FORBIDDEN,
+                            Bytes::new(),
+                        )))
+                    } else {
+                        Some(UrlAction::Rewrite(updated, uri, authority))
+                    }
+                }
+                None => None,
+            },
             Some(UrlRewriteMode::Redirect302 | UrlRewriteMode::Redirect307) => {
                 let status = if mode == Some(UrlRewriteMode::Redirect302) {
                     StatusCode::FOUND
@@ -315,7 +334,9 @@ pub(super) fn apply_url_rewrite(
             Some(mode) => Some(UrlAction::Respond(reject_response(mode, exchange))),
             None => None,
         };
-        let (outcome, summary) = if action.is_some() {
+        let (outcome, summary) = if blocked_ssrf {
+            (Outcome::Error, "URL rewrite blocked by SSRF policy")
+        } else if action.is_some() {
             (Outcome::Applied, "URL rewrite applied")
         } else {
             (Outcome::Error, "Invalid URL rewrite")

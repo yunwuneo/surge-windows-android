@@ -1,0 +1,7 @@
+#!name=M0 Module
+#!desc=Sanitized module precedence and arguments fixture
+#!arguments=host:default.m0.test
+
+[Rule]
+DOMAIN,{{{host}}},DIRECT
+DOMAIN,direct.m0.test,REJECT

@@ -1939,3 +1939,541 @@ fn parse_script_line(line: &str, line_no: usize, source: &str) -> Option<ScriptE
     script.kind = ScriptKind::from_keyword(&script.script_type);
     Some(script)
 }
+
+/// Redacts all sensitive credentials, keys, passphrases, URL userinfo/query tokens,
+/// and sensitive `[Header Rewrite]` values from a Surge profile for safe export or backup.
+/// Uses the same inline-comment stripping and section/field parsing rules as `parse_surge_conf`.
+pub fn redact_profile_for_export(raw: &str) -> String {
+    let ca_redacted = redact_mitm_ca_values(raw);
+    let mut section = String::new();
+    let mut out = String::with_capacity(ca_redacted.len());
+
+    for (line_idx, line) in ca_redacted.split_inclusive('\n').enumerate() {
+        let (content, ending) = if let Some(stripped) = line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (line, "")
+        };
+
+        let (bom, content_no_bom) = if line_idx == 0 {
+            if let Some(stripped) = content.strip_prefix('\u{feff}') {
+                ("\u{feff}", stripped)
+            } else {
+                ("", content)
+            }
+        } else {
+            ("", content)
+        };
+        out.push_str(bom);
+
+        let trimmed = content_no_bom.trim();
+        if trimmed.is_empty() {
+            out.push_str(content_no_bom);
+            out.push_str(ending);
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("#!MANAGED-CONFIG") {
+            out.push_str(&redact_managed_header_line(rest));
+            out.push_str(ending);
+            continue;
+        }
+
+        if trimmed.starts_with('#') || trimmed.starts_with(';') || trimmed.starts_with("//") {
+            out.push_str(content_no_bom);
+            out.push_str(ending);
+            continue;
+        }
+
+        let clean_line = strip_inline_comment(trimmed);
+        if clean_line.is_empty() {
+            out.push_str(content_no_bom);
+            out.push_str(ending);
+            continue;
+        }
+
+        if clean_line.starts_with('[') && clean_line.ends_with(']') {
+            let name = clean_line[1..clean_line.len() - 1].trim();
+            section = name.to_ascii_lowercase();
+            out.push_str(content_no_bom);
+            out.push_str(ending);
+            continue;
+        }
+
+        if wireguard_section_name(&section).is_some() {
+            out.push_str(&redact_wireguard_export_line(clean_line));
+        } else {
+            match section.as_str() {
+                "proxy" => out.push_str(&redact_proxy_export_line(clean_line)),
+                "keystore" => out.push_str(&redact_keystore_export_line(clean_line)),
+                "proxy group" => out.push_str(&redact_proxy_group_export_line(clean_line)),
+                "rule" => out.push_str(&redact_rule_export_line(clean_line)),
+                "script" => out.push_str(&redact_script_export_line(clean_line)),
+                "header rewrite" => out.push_str(&redact_header_rewrite_export_line(clean_line)),
+                _ => out.push_str(content_no_bom),
+            }
+        }
+        out.push_str(ending);
+    }
+
+    out
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "key"
+            | "secret"
+            | "auth"
+            | "password"
+            | "passwd"
+            | "pass"
+            | "pwd"
+            | "sig"
+            | "signature"
+            | "sign"
+            | "jwt"
+            | "session"
+            | "cookie"
+            | "credential"
+            | "access_token"
+            | "api_key"
+            | "apikey"
+    ) || [
+        "token", "secret", "key", "auth", "pass", "pwd", "sig", "cookie", "session",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_sensitive_header_rewrite_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth"
+    ) || [
+        "token", "secret", "api-key", "apikey", "password", "passwd", "auth",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn redact_url_secrets(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (quoted, inner) =
+        if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+            (true, &trimmed[1..trimmed.len() - 1])
+        } else {
+            (false, trimmed)
+        };
+    let Ok(mut url) = url::Url::parse(inner) else {
+        return trimmed.to_owned();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return trimmed.to_owned();
+    }
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
+    if has_userinfo {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+    }
+
+    let query_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let has_sensitive_query = query_pairs.iter().any(|(k, _)| is_sensitive_query_key(k));
+    let fragment = url.fragment().map(str::to_owned);
+    let sensitive_fragment = fragment.as_deref().is_some_and(|frag| {
+        let lower = frag.to_ascii_lowercase();
+        ["token=", "key=", "secret=", "auth=", "password=", "sig="]
+            .iter()
+            .any(|needle| lower.contains(needle))
+    });
+
+    if !has_userinfo && !has_sensitive_query && !sensitive_fragment {
+        return trimmed.to_owned();
+    }
+
+    let mut base = url.clone();
+    base.set_query(None);
+    base.set_fragment(None);
+    let mut rendered = base.to_string();
+    if !query_pairs.is_empty() {
+        rendered.push('?');
+        for (idx, (k, v)) in query_pairs.iter().enumerate() {
+            if idx > 0 {
+                rendered.push('&');
+            }
+            let encoded_k: String = url::form_urlencoded::byte_serialize(k.as_bytes()).collect();
+            rendered.push_str(&encoded_k);
+            rendered.push('=');
+            if is_sensitive_query_key(k) {
+                rendered.push_str("<redacted>");
+            } else {
+                let encoded_v: String =
+                    url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
+                rendered.push_str(&encoded_v);
+            }
+        }
+    }
+    if let Some(frag) = fragment {
+        rendered.push('#');
+        if sensitive_fragment {
+            rendered.push_str("<redacted>");
+        } else {
+            rendered.push_str(&frag);
+        }
+    }
+    if quoted {
+        format!("\"{rendered}\"")
+    } else {
+        rendered
+    }
+}
+
+fn redact_embedded_urls(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let rest_lower = &lower[cursor..];
+        let next_http = rest_lower.find("http://");
+        let next_https = rest_lower.find("https://");
+        let rel = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                out.push_str(&text[cursor..]);
+                break;
+            }
+        };
+        out.push_str(&text[cursor..cursor + rel]);
+        let start = cursor + rel;
+        let url_tail = &text[start..];
+        let end_rel = url_tail
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ')' | '"' | '\''))
+            .unwrap_or(url_tail.len());
+        let candidate = &url_tail[..end_rel];
+        out.push_str(&redact_url_secrets(candidate));
+        cursor = start + end_rel;
+    }
+    out
+}
+
+fn redact_managed_header_line(rest: &str) -> String {
+    let mut tokens: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
+    if let Some(first) = tokens.first_mut() {
+        *first = redact_url_secrets(first);
+    }
+    if tokens.is_empty() {
+        "#!MANAGED-CONFIG".to_owned()
+    } else {
+        format!("#!MANAGED-CONFIG {}", tokens.join(" "))
+    }
+}
+
+fn redact_proxy_export_line(line: &str) -> String {
+    let Some((lhs, rhs)) = line.split_once('=') else {
+        return line.to_owned();
+    };
+    let tokens = split_surge_csv(rhs);
+    if tokens.is_empty() {
+        return line.to_owned();
+    }
+    let proto_raw = tokens[0].trim().to_ascii_lowercase();
+    let mut out_parts = Vec::with_capacity(tokens.len());
+    out_parts.push(tokens[0].trim().to_owned());
+
+    let mut seen_kv = false;
+    let mut positional_idx = 0usize;
+    let mut reading_host_keys = false;
+
+    for token in tokens.iter().skip(1) {
+        let trimmed = token.trim();
+        let assignment = trimmed.split_once('=');
+        if reading_host_keys
+            && !assignment.is_some_and(|(key, _)| {
+                let key = key.trim();
+                !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        {
+            out_parts.push(trimmed.to_owned());
+        } else if let Some((k, _)) = assignment {
+            seen_kv = true;
+            let key = k.trim();
+            reading_host_keys =
+                proto_raw == "ssh" && key.eq_ignore_ascii_case("server-fingerprint");
+            if ProxyNode::is_sensitive_param(key) {
+                out_parts.push(format!("{key}=<redacted>"));
+            } else {
+                out_parts.push(trimmed.to_owned());
+            }
+        } else if !trimmed.is_empty() {
+            if !seen_kv {
+                let redact_positional = match proto_raw.as_str() {
+                    "custom" => positional_idx == 3,
+                    "http" | "https" | "socks5" | "socks5-tls" => matches!(positional_idx, 2 | 3),
+                    _ => false,
+                };
+                positional_idx += 1;
+                if redact_positional {
+                    out_parts.push("<redacted>".to_owned());
+                } else {
+                    out_parts.push(trimmed.to_owned());
+                }
+            } else {
+                out_parts.push(trimmed.to_owned());
+            }
+        }
+    }
+
+    format!("{} = {}", lhs.trim(), out_parts.join(", "))
+}
+
+fn redact_wireguard_export_line(line: &str) -> String {
+    let Some((lhs, rhs)) = line.split_once('=') else {
+        return line.to_owned();
+    };
+    let key = lhs.trim();
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "private-key"
+            | "private_key"
+            | "pre-shared-key"
+            | "preshared-key"
+            | "psk"
+            | "passphrase"
+            | "password"
+    ) {
+        return format!("{key} = <redacted>");
+    }
+    if lower == "peer" {
+        let raw_rhs = rhs.trim();
+        let (quoted, unquoted_rhs) =
+            if raw_rhs.len() >= 2 && raw_rhs.starts_with('"') && raw_rhs.ends_with('"') {
+                (true, raw_rhs[1..raw_rhs.len() - 1].trim())
+            } else {
+                (false, raw_rhs)
+            };
+        let (wrapped_parens, inner) = if let Some(inner) = unquoted_rhs
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            (true, inner)
+        } else {
+            (false, unquoted_rhs)
+        };
+        let redacted_items: Vec<String> = split_surge_csv(inner)
+            .into_iter()
+            .map(|item| {
+                let item = item.trim();
+                if let Some((k, _)) = item.split_once('=') {
+                    let kk = k.trim().to_ascii_lowercase();
+                    if matches!(
+                        kk.as_str(),
+                        "preshared-key"
+                            | "pre-shared-key"
+                            | "psk"
+                            | "private-key"
+                            | "private_key"
+                            | "password"
+                            | "secret"
+                    ) {
+                        return format!("{}=<redacted>", k.trim());
+                    }
+                }
+                item.to_owned()
+            })
+            .collect();
+        let joined = redacted_items.join(", ");
+        let body = if wrapped_parens {
+            format!("({joined})")
+        } else {
+            joined
+        };
+        return if quoted {
+            format!("{key} = \"{body}\"")
+        } else {
+            format!("{key} = {body}")
+        };
+    }
+    line.to_owned()
+}
+
+fn redact_keystore_export_line(line: &str) -> String {
+    let Some((lhs, rhs)) = line.split_once('=') else {
+        return line.to_owned();
+    };
+    let key = lhs.trim();
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "private-key"
+            | "private_key"
+            | "private-key-passphrase"
+            | "private_key_passphrase"
+            | "passphrase"
+            | "base64"
+            | "key"
+            | "password"
+            | "secret"
+    ) {
+        return format!("{key} = <redacted>");
+    }
+    if rhs.contains('=') {
+        let parts = split_surge_csv(rhs);
+        let redacted: Vec<String> = parts
+            .into_iter()
+            .map(|p| {
+                let trimmed = p.trim();
+                if let Some((k, _)) = trimmed.split_once('=') {
+                    let kk = k.trim().to_ascii_lowercase();
+                    if matches!(
+                        kk.as_str(),
+                        "base64"
+                            | "passphrase"
+                            | "private-key-passphrase"
+                            | "private_key_passphrase"
+                            | "private-key"
+                            | "private_key"
+                            | "password"
+                            | "secret"
+                            | "key"
+                    ) {
+                        return format!("{}=<redacted>", k.trim());
+                    }
+                }
+                trimmed.to_owned()
+            })
+            .collect();
+        return format!("{key} = {}", redacted.join(", "));
+    }
+    line.to_owned()
+}
+
+fn redact_proxy_group_export_line(line: &str) -> String {
+    let Some((lhs, rhs)) = line.split_once('=') else {
+        return line.to_owned();
+    };
+    let parts = split_surge_csv(rhs);
+    let mut changed = false;
+    let redacted: Vec<String> = parts
+        .into_iter()
+        .map(|part| {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("policy-path") {
+                    let new_v = redact_url_secrets(v);
+                    if new_v != v.trim() {
+                        changed = true;
+                    }
+                    return format!("{}={new_v}", k.trim());
+                }
+            }
+            trimmed.to_owned()
+        })
+        .collect();
+    if changed {
+        format!("{} = {}", lhs.trim(), redacted.join(", "))
+    } else {
+        line.to_owned()
+    }
+}
+
+fn redact_rule_export_line(line: &str) -> String {
+    let parts = split_surge_csv(line);
+    if parts.is_empty() {
+        return line.to_owned();
+    }
+    let kind = parts[0].trim().to_ascii_uppercase();
+    if matches!(kind.as_str(), "RULE-SET" | "DOMAIN-SET") && parts.len() >= 2 {
+        let mut out = parts;
+        let new_url = redact_url_secrets(&out[1]);
+        if new_url != out[1].trim() {
+            out[1] = new_url;
+            return out.join(",");
+        }
+        return line.to_owned();
+    }
+    if matches!(kind.as_str(), "AND" | "OR" | "NOT") {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("http://") || lower.contains("https://") {
+            return redact_embedded_urls(line);
+        }
+    }
+    line.to_owned()
+}
+
+fn redact_script_export_line(line: &str) -> String {
+    let Some((lhs, rhs)) = line.split_once('=') else {
+        return line.to_owned();
+    };
+    let parts = split_surge_csv(rhs);
+    let mut changed = false;
+    let redacted: Vec<String> = parts
+        .into_iter()
+        .map(|part| {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("script-path") {
+                    let new_v = redact_url_secrets(v);
+                    if new_v != v.trim() {
+                        changed = true;
+                    }
+                    return format!("{}={new_v}", k.trim());
+                }
+            }
+            trimmed.to_owned()
+        })
+        .collect();
+    if changed {
+        format!("{} = {}", lhs.trim(), redacted.join(", "))
+    } else {
+        line.to_owned()
+    }
+}
+
+fn redact_header_rewrite_export_line(line: &str) -> String {
+    let Some(words) = rewrite_words(line) else {
+        return line.to_owned();
+    };
+    let slice = match words
+        .first()
+        .map(|(_, w)| w.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("http-request" | "http-response") => &words[1..],
+        _ => words.as_slice(),
+    };
+    let [(_, _pattern), (_, action), (_, name), rest @ ..] = slice else {
+        return line.to_owned();
+    };
+    if !is_sensitive_header_rewrite_name(&rewrite_value(name)) {
+        return line.to_owned();
+    }
+    let val_start = match (action.to_ascii_lowercase().as_str(), rest) {
+        ("header-add" | "header-replace", [(start, _), ..]) => Some(*start),
+        ("header-replace-regex", [(_, _regex), (start, _), ..]) => Some(*start),
+        _ => None,
+    };
+    match val_start {
+        Some(start) => format!("{}<redacted>", &line[..start]),
+        None => line.to_owned(),
+    }
+}

@@ -40,8 +40,8 @@ impl RuleSet {
         }
         let (atom, regex) = if host == "*" {
             (MitmHostAtom::Any, None)
-        } else if let Ok(ip) = host.parse() {
-            (MitmHostAtom::ExactIp(ip), None)
+        } else if let Ok(ip) = host.parse::<IpAddr>() {
+            (MitmHostAtom::ExactIp(ip.to_canonical()), None)
         } else if let Some(suffix) = host
             .strip_prefix("*.")
             .filter(|suffix| !suffix.is_empty() && !suffix.contains(['*', '?']))
@@ -127,10 +127,16 @@ impl MitmHostnameMatcher {
 
     fn allowed_host(&self, host: &str, port: u16) -> Option<(String, Option<IpAddr>)> {
         let host = normalize_host(host);
-        let ip = host.parse::<IpAddr>().ok();
-        let loopback = ip.is_some_and(|ip| ip.to_canonical().is_loopback())
-            || matches!(url::Host::parse(&host), Ok(url::Host::Ipv4(ip)) if ip.is_loopback());
-        if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || loopback {
+        let ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+        let blocked_ip = ip.is_some_and(|ip| {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 0)
+        }) || matches!(
+            url::Host::parse(&host),
+            Ok(url::Host::Ipv4(ip)) if ip.is_loopback() || ip.is_unspecified() || ip.octets()[0] == 0
+        );
+        if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || blocked_ip {
             return None;
         }
         (!self.exclude.matches(&host, ip, port, self.tcp_connection)).then_some((host, ip))

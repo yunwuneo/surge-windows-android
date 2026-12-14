@@ -1,20 +1,24 @@
 import { useId, useRef, type ReactNode } from "react";
 import {
-  Activity, ArrowDown, ArrowUp, Check, ChevronDown, FileCode2, Gauge, GitFork, Layers,
-  Monitor, Moon, Play, Radio, RotateCw, Search, Settings, Shield, Square, Sun, type LucideIcon,
+  Activity, ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, FileCode2, Gauge, GitFork, Layers,
+  LogOut, Monitor, Moon, Play, Radio, RotateCw, Search, Settings, Shield, Square, Sun, X, type LucideIcon,
 } from "lucide-react";
+import { isLinuxServerCapabilities, useCapabilities } from "../lib/capabilities";
 import { SIDEBAR_UNOFFICIAL_SUBTITLE } from "../lib/disclaimer";
 import { formatBytes, formatSpeed } from "../lib/format";
 import type { ThemePreference } from "../lib/theme";
+import type { GatewayStatus } from "../types/server";
 import type { NavTab, OutboundMode, RuntimeStatus, TelemetrySnapshot } from "../types/surge";
 import { ResourceIssueDot } from "./ExternalResourceUi";
+import { formatFailurePolicyLabel, useGatewayShortBadge } from "./GatewayPanel";
 import { Button, cn, SegmentedControl, StatusDot, Switch, Tag } from "./ui";
 import type { SegmentOption } from "./ui/SegmentedControl";
 
-interface SidebarProps {
+export interface SidebarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   status: RuntimeStatus;
+  gatewayStatus?: GatewayStatus | null;
   telemetry: TelemetrySnapshot;
   resourceIssue?: "red" | "orange";
   busyAction: string | null;
@@ -30,12 +34,18 @@ interface SidebarProps {
   onOpenCommands: () => void;
   onCheckForUpdates: () => void;
   onOpenWelcome: () => void;
+  onOpenGatewaySettings?: () => void;
+  onOpenSystemDiagnostics?: () => void;
+  onLogout?: () => void;
   onToggleEngine: () => void;
   onRestartEngine: () => void;
   onChangeMode: (mode: OutboundMode) => void;
   onToggleSystemProxy: () => void;
   onToggleTun: () => void;
   onToggleMitm: () => void;
+  writeDisabled?: boolean;
+  className?: string;
+  onCloseDrawer?: () => void;
 }
 
 export const MODE_OPTIONS = [
@@ -73,36 +83,58 @@ export const NAV_ITEMS: NavItem[] = [
 ];
 
 export function Sidebar({
-  activeTab, onSelectTab, status, telemetry, resourceIssue, busyAction, mitmBusy, mitmHostCount,
+  activeTab, onSelectTab, status, gatewayStatus, telemetry, resourceIssue, busyAction, mitmBusy, mitmHostCount,
   scriptErrorCount, appVersion, updateAvailable, theme, onThemeChange, profileList, onSwitchProfile,
-  onOpenCommands, onCheckForUpdates, onOpenWelcome, onToggleEngine, onRestartEngine, onChangeMode,
-  onToggleSystemProxy, onToggleTun, onToggleMitm,
+  onOpenCommands, onCheckForUpdates, onOpenWelcome, onOpenGatewaySettings, onOpenSystemDiagnostics,
+  onLogout, onToggleEngine, onRestartEngine, onChangeMode, onToggleSystemProxy, onToggleTun, onToggleMitm,
+  writeDisabled = false, className, onCloseDrawer,
 }: SidebarProps) {
+  const capabilities = useCapabilities();
+  const isLinux = isLinuxServerCapabilities(capabilities);
   const profileMenuId = useId();
   const profileMenu = useRef<HTMLDivElement>(null);
-  const busy = busyAction !== null;
+  const busy = busyAction !== null || writeDisabled;
   const port = status.mixedListen.match(/:(\d+)$/)?.[1];
   const engineState = status.engineRunning ? "sing-box 运行中" : status.demoMode ? "演示模式" : "引擎已停止";
-  const needsTrust = status.mitm.enabled && status.mitm.ca.trustStatus !== "trusted";
-  const caExpired = status.mitm.ca.trustStatus === "expired";
+  const caStatus = status.mitm.ca.trustStatus;
+  const caExpired = caStatus === "expired";
+  const needsTrust = isLinux
+    ? status.mitm.enabled && (caStatus === "missing" || caExpired)
+    : status.mitm.enabled && caStatus !== "trusted";
+  const gatewayBadge = useGatewayShortBadge(status, gatewayStatus);
+  const explicitLan = gatewayStatus?.explicitProxy.lanEnabled ?? false;
+
+  const handleSelectNav = (id: NavTab) => {
+    onSelectTab(id);
+    onCloseDrawer?.();
+  };
 
   return (
-    <aside className="flex w-[236px] shrink-0 flex-col text-sidebar-title">
+    <aside className={cn("flex w-[236px] shrink-0 flex-col text-sidebar-title", className)}>
       <div className="shrink-0 px-3.5 pt-3.5 pb-2">
         <div className="flex items-center gap-2">
           <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-selected-soft text-accent-fg">
             <Radio className="size-4" aria-hidden="true" />
           </span>
           <div className="min-w-0 flex-1">
-            <div className="truncate font-display text-body leading-[15px] font-semibold">Surge</div>
-            <button
-              type="button"
-              onClick={onOpenWelcome}
-              title="非官方独立开源项目，与正版 Surge 无任何关系（点击查看声明）"
-              className="block max-w-full truncate rounded-sm text-left text-caption leading-[13px] font-medium text-orange-fg hover:underline focus-visible:outline-2 focus-visible:outline-accent"
-            >
-              {SIDEBAR_UNOFFICIAL_SUBTITLE}
-            </button>
+            <div className="truncate font-display text-body leading-[15px] font-semibold" title={capabilities.hostname || undefined}>
+              {isLinux ? "Surge Server" : "Surge"}
+            </div>
+            <div className="mt-0.5 flex min-w-0 items-center gap-1 leading-[13px]">
+              <button
+                type="button"
+                onClick={onOpenWelcome}
+                title="非官方独立开源项目，与正版 Surge 无任何关系（点击查看声明）"
+                className="shrink-0 rounded-sm text-left text-caption font-medium text-orange-fg hover:underline focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                {SIDEBAR_UNOFFICIAL_SUBTITLE}
+              </button>
+              {isLinux && capabilities.hostname && (
+                <span className="min-w-0 truncate font-mono text-caption text-secondary" title={capabilities.hostname}>
+                  · {capabilities.hostname}
+                </span>
+              )}
+            </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
             {status.engineRunning && (
@@ -118,6 +150,11 @@ export function Sidebar({
             >
               {status.engineRunning ? "停止" : "启动"}
             </Button>
+            {onCloseDrawer && (
+              <Button variant="plain" square aria-label="收起侧栏" onClick={onCloseDrawer} className="ml-0.5">
+                <X className="size-3.5" aria-hidden="true" />
+              </Button>
+            )}
           </div>
         </div>
 
@@ -125,7 +162,7 @@ export function Sidebar({
           <span role="img" aria-label={engineState} title={engineState} className="flex shrink-0 pl-0.5">
             {status.engineRunning
               ? <span className="running-dot size-1.5 rounded-full bg-green" />
-              : <StatusDot tone={status.demoMode ? "teal" : "gray"} />}
+              : <StatusDot tone={status.demoMode ? "teal" : status.dataPlaneState === "error" ? "red" : "gray"} />}
           </span>
           <button
             type="button"
@@ -142,7 +179,9 @@ export function Sidebar({
             <span className="truncate">{status.activeProfileName}</span>
             <ChevronDown className="size-3 shrink-0" aria-hidden="true" />
           </button>
-          {status.demoMode && !status.engineRunning && <span className="shrink-0 text-caption text-teal-fg">演示</span>}
+          {capabilities.features.demoMode && status.demoMode && !status.engineRunning && (
+            <span className="shrink-0 text-caption text-teal-fg">演示</span>
+          )}
           {port && <span className="ml-auto shrink-0 font-mono tabular-nums">:{port}</span>}
           <div
             ref={profileMenu}
@@ -160,7 +199,10 @@ export function Sidebar({
                   aria-current={selected ? "true" : undefined}
                   onClick={() => {
                     profileMenu.current?.hidePopover();
-                    if (!selected) onSwitchProfile(name);
+                    if (!selected) {
+                      onSwitchProfile(name);
+                      onCloseDrawer?.();
+                    }
                   }}
                   className={cn("flex min-h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs hover:bg-hover", selected && "bg-selected-soft text-accent-fg")}
                 >
@@ -174,12 +216,15 @@ export function Sidebar({
 
         <button
           type="button"
-          onClick={onOpenCommands}
+          onClick={() => {
+            onCloseDrawer?.();
+            onOpenCommands();
+          }}
           className="mt-2 flex h-7 w-full items-center gap-2 rounded-md border border-outline bg-surface-subtle px-2 text-left text-xs text-secondary hover:border-outline-strong hover:bg-hover"
         >
           <Search className="size-3.5 shrink-0" aria-hidden="true" />
           <span className="flex-1">搜索或命令</span>
-          <kbd className="rounded-sm border border-outline-strong bg-surface px-1 font-mono text-caption">Ctrl+K</kbd>
+          <kbd className="hidden rounded-sm border border-outline-strong bg-surface px-1 font-mono text-caption md:inline">Ctrl+K</kbd>
         </button>
       </div>
 
@@ -187,28 +232,119 @@ export function Sidebar({
         <div className="mb-1 text-caption font-semibold text-sidebar-header">出站模式</div>
         <SegmentedControl fill aria-label="出站模式" options={MODE_OPTIONS} value={status.outboundMode} onChange={onChangeMode} disabled={busy} />
         <div className="mt-1.5">
-          <SwitchRow
-            label="系统代理"
-            description={status.systemProxy.enabled ? status.systemProxy.server : "WinInet 未接管"}
-            checked={status.systemProxy.enabled}
-            disabled={busy}
-            onChange={onToggleSystemProxy}
-          />
-          <SwitchRow
-            label="增强模式"
-            description={status.isElevated ? "WinTun 透明分流" : (
-              <button type="button" className="rounded-sm text-accent-fg hover:underline" onClick={() => onSelectTab("settings")}>需要管理员权限</button>
-            )}
-            checked={status.tunEnabled}
-            disabled={busy || (!status.isElevated && !status.tunEnabled)}
-            onChange={onToggleTun}
-          />
+          {capabilities.features.systemProxy && (
+            <SwitchRow
+              label="系统代理"
+              description={status.systemProxy.enabled ? status.systemProxy.server : "WinInet 未接管"}
+              checked={status.systemProxy.enabled}
+              disabled={busy}
+              onChange={onToggleSystemProxy}
+            />
+          )}
+
+          {capabilities.features.lanExplicitProxy && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenGatewaySettings?.();
+                onCloseDrawer?.();
+              }}
+              className="-mx-1 flex min-h-9 w-[calc(100%+0.5rem)] items-center gap-2 rounded-md px-1 text-left transition-colors hover:bg-hover"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-xs font-medium">
+                  <span>显式代理</span>
+                  <Tag tone={explicitLan ? "teal" : "gray"}>{explicitLan ? "LAN 允许" : "仅本机"}</Tag>
+                </div>
+                <div className="truncate font-mono text-caption leading-tight text-sidebar-header">
+                  {status.mixedListen || "127.0.0.1:6152"}
+                </div>
+              </div>
+              <ChevronRight className="size-3.5 shrink-0 text-tertiary" aria-hidden="true" />
+            </button>
+          )}
+
+          {capabilities.features.localTun && (
+            <SwitchRow
+              label={isLinux ? "本机 TUN" : "增强模式"}
+              description={
+                isLinux ? (
+                  capabilities.localTunCapable || status.tunEnabled ? (
+                    "surgetun0 · 仅本机 IPv4"
+                  ) : (
+                    <button
+                      type="button"
+                      className="rounded-sm text-accent-fg hover:underline"
+                      onClick={() => {
+                        onOpenGatewaySettings?.();
+                        onCloseDrawer?.();
+                      }}
+                    >
+                      需配置 systemd tun.conf
+                    </button>
+                  )
+                ) : status.isElevated ? (
+                  "WinTun 透明分流"
+                ) : (
+                  <button type="button" className="rounded-sm text-accent-fg hover:underline" onClick={() => handleSelectNav("settings")}>
+                    需要管理员权限
+                  </button>
+                )
+              }
+              checked={status.tunEnabled}
+              disabled={
+                busy ||
+                (isLinux
+                  ? !capabilities.localTunCapable && !status.tunEnabled
+                  : !status.isElevated && !status.tunEnabled)
+              }
+              onChange={onToggleTun}
+            />
+          )}
+
+          {capabilities.features.lanGateway && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenGatewaySettings?.();
+                onCloseDrawer?.();
+              }}
+              className="-mx-1 flex min-h-9 w-[calc(100%+0.5rem)] items-center gap-2 rounded-md px-1 text-left transition-colors hover:bg-hover"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-xs font-medium">
+                  <span>旁路网关</span>
+                  <Tag tone={gatewayBadge.tone}>{gatewayBadge.label}</Tag>
+                  {gatewayBadge.ipv6Warn && (
+                    <span title="IPv6 部分接管" aria-label="IPv6 部分接管">
+                      <StatusDot tone="orange" />
+                    </span>
+                  )}
+                </div>
+                <div className="truncate text-caption leading-tight text-sidebar-header">
+                  {gatewayStatus?.config.lanInterface
+                    ? `${gatewayStatus.config.lanInterface} · ${formatFailurePolicyLabel(gatewayStatus.config.failurePolicy)}`
+                    : "配置单网卡透明接管"}
+                </div>
+              </div>
+              <ChevronRight className="size-3.5 shrink-0 text-tertiary" aria-hidden="true" />
+            </button>
+          )}
+
           <SwitchRow
             label="HTTPS 解密"
             description={mitmHostCount ? `${mitmHostCount} 个匹配主机名` : "未配置解密主机名"}
             checked={status.mitm.enabled}
-            disabled={mitmBusy}
-            badge={needsTrust ? <Tag tone={caExpired ? "red" : "orange"}>{caExpired ? "CA 已过期" : "CA 待信任"}</Tag> : undefined}
+            disabled={mitmBusy || writeDisabled}
+            badge={
+              needsTrust ? (
+                <Tag tone={caExpired ? "red" : "orange"}>
+                  {caExpired ? "CA 已过期" : isLinux ? "CA 未生成" : "CA 待信任"}
+                </Tag>
+              ) : isLinux && status.mitm.enabled ? (
+                <Tag tone="gray">终端手动信任</Tag>
+              ) : undefined
+            }
             onChange={onToggleMitm}
           />
         </div>
@@ -223,7 +359,7 @@ export function Sidebar({
               type="button"
               aria-current={active ? "page" : undefined}
               aria-keyshortcuts={`Control+${index + 1}`}
-              onClick={() => onSelectTab(id)}
+              onClick={() => handleSelectNav(id)}
               className={cn("relative flex h-8 w-full items-center gap-2.5 rounded-md pr-2 pl-3 text-left text-body transition-colors hover:bg-hover", active && "bg-selected-soft font-medium")}
             >
               {active && <span aria-hidden="true" className="absolute left-0.5 h-4 w-[3px] rounded-full bg-accent" />}
@@ -240,6 +376,11 @@ export function Sidebar({
                 </span>
               )}
               {id === "profiles" && <ResourceIssueDot tone={resourceIssue} />}
+              {id === "settings" && isLinux && gatewayBadge.fault && (
+                <span className="inline-flex" role="img" aria-label="旁路网关告警" title="旁路网关告警">
+                  <StatusDot tone={gatewayBadge.tone === "red" ? "red" : "orange"} />
+                </span>
+              )}
             </button>
           );
         })}
@@ -251,17 +392,46 @@ export function Sidebar({
           <TrafficRate label="上传" icon={ArrowUp} tint="text-teal-fg" rate={telemetry.uploadBps} total={telemetry.totalUploadBytes} />
         </div>
         <div className="flex items-center justify-between gap-1">
-          <button
-            type="button"
-            onClick={onCheckForUpdates}
-            className="flex min-w-0 items-center gap-1.5 rounded-md px-1 py-1 text-caption text-secondary hover:bg-hover hover:text-primary"
-            title={updateAvailable ? "发现新版本" : "检查更新"}
-          >
-            {appVersion && <span className="truncate font-mono tabular-nums">v{appVersion} ·</span>}
-            <span className="shrink-0">更新</span>
-            {updateAvailable && <span role="img" aria-label="发现新版本" className="size-1.5 shrink-0 rounded-full bg-accent" />}
-          </button>
-          <SegmentedControl size="sm" aria-label="主题" options={THEME_ICON_OPTIONS} value={theme} onChange={onThemeChange} />
+          {capabilities.features.appSelfUpdate ? (
+            <button
+              type="button"
+              onClick={onCheckForUpdates}
+              className="flex min-w-0 items-center gap-1.5 rounded-md px-1 py-1 text-caption text-secondary hover:bg-hover hover:text-primary"
+              title={updateAvailable ? "发现新版本" : "检查更新"}
+            >
+              {appVersion && <span className="truncate font-mono tabular-nums">v{appVersion} ·</span>}
+              <span className="shrink-0">更新</span>
+              {updateAvailable && <span role="img" aria-label="发现新版本" className="size-1.5 shrink-0 rounded-full bg-accent" />}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenSystemDiagnostics?.();
+                onCloseDrawer?.();
+              }}
+              className="flex min-w-0 items-center gap-1 rounded-md px-1 py-1 text-caption text-secondary hover:bg-hover hover:text-primary"
+              title="查看服务诊断与升级指引"
+            >
+              <span className="truncate font-mono tabular-nums">
+                {appVersion ? `v${appVersion}` : capabilities.version ? `v${capabilities.version}` : "Linux Server"}
+              </span>
+            </button>
+          )}
+          <div className="flex shrink-0 items-center gap-1">
+            <SegmentedControl size="sm" aria-label="主题" options={THEME_ICON_OPTIONS} value={theme} onChange={onThemeChange} />
+            {isLinux && onLogout && (
+              <Button
+                variant="plain"
+                square
+                title="退出登录"
+                aria-label="退出登录"
+                onClick={onLogout}
+              >
+                <LogOut className="size-3.5" aria-hidden="true" />
+              </Button>
+            )}
+          </div>
         </div>
       </footer>
     </aside>

@@ -2,7 +2,11 @@ use crate::ruleset::{self, ParsedRuleSet};
 use crate::write_atomic;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::StreamExt;
-use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION};
+use parking_lot::RwLock;
+use reqwest::header::{
+    HeaderMap, AUTHORIZATION, COOKIE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
+    LOCATION, PROXY_AUTHORIZATION,
+};
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,7 +15,7 @@ use std::error::Error;
 use std::fs;
 use std::future::Future;
 use std::io::{self, Read};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1087,6 +1091,40 @@ impl ResolvedResources {
     }
 }
 
+pub(crate) fn export_linux_inline_resources(
+    resources: &Resources,
+) -> (Vec<crate::driver::InlineRuleSet>, BTreeMap<String, String>) {
+    let mut inline_rule_sets = Vec::new();
+    let mut policy_path_lists = BTreeMap::new();
+    for resource in resources.values() {
+        let Some(payload) = &resource.payload else {
+            continue;
+        };
+        match &payload.data {
+            PayloadData::Rules(_) => {
+                if let Ok(content_json) = String::from_utf8(payload.bytes.clone()) {
+                    let digest: String = Sha256::digest(content_json.as_bytes())
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect();
+                    inline_rule_sets.push(crate::driver::InlineRuleSet {
+                        url: resource.spec.url.clone(),
+                        content_json,
+                        sha256: digest,
+                    });
+                }
+            }
+            PayloadData::Proxies(_) => {
+                if let Ok(raw_list) = String::from_utf8(payload.bytes.clone()) {
+                    policy_path_lists.insert(resource.spec.url.clone(), raw_list);
+                }
+            }
+            PayloadData::Script => {}
+        }
+    }
+    (inline_rule_sets, policy_path_lists)
+}
+
 fn persist_meta(spec: &ResourceSpec, data_dir: &Path, meta: &CacheMeta) -> io::Result<()> {
     fs::create_dir_all(spec.directory(data_dir))?;
     write_atomic(&spec.meta_path(data_dir), &serde_json::to_vec(meta)?)
@@ -1192,6 +1230,51 @@ impl StagedResource {
     }
 }
 
+/// Shared SSRF endpoint guard injected into `remote_cache` fetches and redirects.
+/// Blocks host interface IPs (including host public IPs) and strictly internal anti-loop
+/// daemon ports (`controller_port`, `internal_fetch_port`, `dns_internal_port`) alongside
+/// standard non-public/private/metadata IP checks. Client-facing service ports (such as
+/// `webui_port` or `explicit_proxy` ports) are intentionally NOT globally blacklisted here
+/// so public `:443` / `:8443` / `:8080` resources remain reachable while host/loopback IPs
+/// are blocked on every port.
+#[derive(Clone, Default, Debug)]
+pub struct RemoteFetchGuard {
+    pub blocked_ips: Arc<RwLock<Vec<IpAddr>>>,
+    pub blocked_ports: Arc<RwLock<Vec<u16>>>,
+}
+
+impl RemoteFetchGuard {
+    pub fn new(
+        blocked_ips: Arc<RwLock<Vec<IpAddr>>>,
+        blocked_ports: Arc<RwLock<Vec<u16>>>,
+    ) -> Self {
+        Self {
+            blocked_ips,
+            blocked_ports,
+        }
+    }
+
+    pub fn has_custom_blocks(&self) -> bool {
+        !self.blocked_ips.read().is_empty() || !self.blocked_ports.read().is_empty()
+    }
+
+    pub fn is_ip_allowed(&self, ip: IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        if !surge_mitm::script::is_public_http_ip(canonical) {
+            return false;
+        }
+        !self
+            .blocked_ips
+            .read()
+            .iter()
+            .any(|blocked| blocked.to_canonical() == canonical)
+    }
+
+    pub fn is_port_allowed(&self, port: u16) -> bool {
+        port != 0 && !self.blocked_ports.read().contains(&port)
+    }
+}
+
 fn localhost_name(url: &Url) -> bool {
     url.host_str().is_some_and(|host| {
         let host = host.trim_end_matches('.');
@@ -1199,59 +1282,160 @@ fn localhost_name(url: &Url) -> bool {
     })
 }
 
-fn is_public_origin(url: &Url) -> bool {
+fn is_public_origin_with_guard(url: &Url, guard: &RemoteFetchGuard) -> bool {
+    if !url
+        .port_or_known_default()
+        .is_some_and(|port| guard.is_port_allowed(port))
+    {
+        return false;
+    }
     match url.host() {
         Some(url::Host::Domain(host)) => {
             host.trim_end_matches('.').contains('.') && !localhost_name(url)
         }
-        Some(url::Host::Ipv4(addr)) => surge_mitm::script::is_public_http_ip(addr.into()),
-        Some(url::Host::Ipv6(addr)) => surge_mitm::script::is_public_http_ip(addr.into()),
+        Some(url::Host::Ipv4(addr)) => guard.is_ip_allowed(addr.into()),
+        Some(url::Host::Ipv6(addr)) => guard.is_ip_allowed(addr.into()),
         None => false,
     }
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("remote hostname resolved to a private address")]
+#[error("remote hostname resolved to a private or blocked host address")]
 struct BlockedAddressError;
 
-fn public_addresses(
+fn public_addresses_with_guard(
     addresses: impl Iterator<Item = SocketAddr>,
+    guard: &RemoteFetchGuard,
 ) -> Result<reqwest::dns::Addrs, Box<dyn Error + Send + Sync>> {
     let addresses: Vec<_> = addresses.collect();
-    if addresses
-        .iter()
-        .any(|addr| !surge_mitm::script::is_public_http_ip(addr.ip()))
-    {
+    if addresses.iter().any(|addr| !guard.is_ip_allowed(addr.ip())) {
         return Err(BlockedAddressError.into());
     }
     Ok(Box::new(addresses.into_iter()))
 }
 
-#[derive(Debug)]
-struct PublicDns;
+#[cfg(test)]
+fn public_addresses(
+    addresses: impl Iterator<Item = SocketAddr>,
+) -> Result<reqwest::dns::Addrs, Box<dyn Error + Send + Sync>> {
+    public_addresses_with_guard(addresses, &RemoteFetchGuard::default())
+}
+
+#[derive(Debug, Clone)]
+struct PublicDns {
+    guard: RemoteFetchGuard,
+}
 
 impl reqwest::dns::Resolve for PublicDns {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(
-            async move { public_addresses(tokio::net::lookup_host((name.as_str(), 0)).await?) },
-        )
+        let guard = self.guard.clone();
+        Box::pin(async move {
+            public_addresses_with_guard(tokio::net::lookup_host((name.as_str(), 0)).await?, &guard)
+        })
     }
 }
 
-fn public_http_origin(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https")
-        && url.port_or_known_default().is_some_and(|port| port != 0)
-        && is_public_origin(url)
+fn public_http_origin_with_guard(url: &Url, guard: &RemoteFetchGuard) -> bool {
+    matches!(url.scheme(), "http" | "https") && is_public_origin_with_guard(url, guard)
 }
 
-fn redirect_permitted(public_origin: bool, previous: &[Url], next: &Url) -> bool {
+#[derive(Clone, PartialEq, Eq)]
+pub struct RemoteFetchProxy {
+    pub port: u16,
+    pub credentials: Option<(String, String)>,
+}
+
+impl RemoteFetchProxy {
+    pub fn unauthenticated(port: u16) -> Self {
+        Self {
+            port,
+            credentials: None,
+        }
+    }
+
+    pub fn authenticated(port: u16, username: String, password: String) -> Self {
+        Self {
+            port,
+            credentials: Some((username, password)),
+        }
+    }
+}
+
+impl std::fmt::Debug for RemoteFetchProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteFetchProxy")
+            .field("port", &self.port)
+            .field("authenticated", &self.credentials.is_some())
+            .finish()
+    }
+}
+
+fn redirect_permitted_with_guard(
+    public_origin: bool,
+    previous: &[Url],
+    next: &Url,
+    guard: &RemoteFetchGuard,
+) -> bool {
     previous.len() <= 5
         && matches!(next.scheme(), "http" | "https")
-        && !(next.scheme() == "http" && previous.last().is_some_and(|url| url.scheme() == "https"))
-        && (!public_origin || is_public_origin(next))
+        && next
+            .port_or_known_default()
+            .is_some_and(|port| guard.is_port_allowed(port))
+        && !(next.scheme() == "http" && previous.iter().any(|url| url.scheme() == "https"))
+        && (!public_origin || is_public_origin_with_guard(next, guard))
 }
 
-fn http_client(initial: &Url, mixed_port: Option<u16>) -> Result<Client, CacheError> {
+#[cfg(test)]
+fn redirect_permitted(public_origin: bool, previous: &[Url], next: &Url) -> bool {
+    redirect_permitted_with_guard(public_origin, previous, next, &RemoteFetchGuard::default())
+}
+
+fn strip_cross_origin_sensitive_headers(headers: &mut HeaderMap) {
+    headers.retain(|name, _| {
+        !matches!(
+            *name,
+            AUTHORIZATION | PROXY_AUTHORIZATION | COOKIE | IF_NONE_MATCH | IF_MODIFIED_SINCE
+        ) && !surge_mitm::events::is_sensitive_header(name.as_str())
+    });
+}
+
+async fn reject_resolved_private_host(
+    url: &Url,
+    guard: &RemoteFetchGuard,
+) -> Result<(), CacheError> {
+    let Some(port) = url.port_or_known_default() else {
+        return Err(CacheError::BlockedAddress);
+    };
+    if !guard.is_port_allowed(port) {
+        return Err(CacheError::BlockedAddress);
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) if !guard.is_ip_allowed(ip.into()) => {
+            return Err(CacheError::BlockedAddress);
+        }
+        Some(url::Host::Ipv6(ip)) if !guard.is_ip_allowed(ip.into()) => {
+            return Err(CacheError::BlockedAddress);
+        }
+        Some(url::Host::Domain(host)) => {
+            if let Ok(addresses) = tokio::net::lookup_host((host, port)).await {
+                if addresses
+                    .into_iter()
+                    .any(|addr| !guard.is_ip_allowed(addr.ip()))
+                {
+                    return Err(CacheError::BlockedAddress);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn http_client_with_guard(
+    initial: &Url,
+    proxy: Option<&RemoteFetchProxy>,
+    guard: &RemoteFetchGuard,
+) -> Result<Client, CacheError> {
     let mut builder = Client::builder()
         .no_proxy()
         .user_agent(concat!(
@@ -1261,14 +1445,20 @@ fn http_client(initial: &Url, mixed_port: Option<u16>) -> Result<Client, CacheEr
         .connect_timeout(Duration::from_secs(5))
         .timeout(HTTP_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(port) = mixed_port {
-        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|err| {
-            let _ = err.without_url();
-            CacheError::Network
-        })?;
-        builder = builder.proxy(proxy);
-    } else if is_public_origin(initial) {
-        builder = builder.dns_resolver(Arc::new(PublicDns));
+    if let Some(proxy_cfg) = proxy {
+        let mut req_proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{}", proxy_cfg.port))
+            .map_err(|err| {
+                let _ = err.without_url();
+                CacheError::Network
+            })?;
+        if let Some((username, password)) = &proxy_cfg.credentials {
+            req_proxy = req_proxy.basic_auth(username, password);
+        }
+        builder = builder.proxy(req_proxy);
+    } else if is_public_origin_with_guard(initial, guard) {
+        builder = builder.dns_resolver(Arc::new(PublicDns {
+            guard: guard.clone(),
+        }));
     }
     builder.build().map_err(|err| {
         let _ = err.without_url();
@@ -1276,20 +1466,38 @@ fn http_client(initial: &Url, mixed_port: Option<u16>) -> Result<Client, CacheEr
     })
 }
 
+fn initial_request_headers(etag: Option<&str>, modified: Option<&str>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Some(etag) = etag.and_then(|v| v.parse().ok()) {
+        headers.insert(IF_NONE_MATCH, etag);
+    }
+    if let Some(modified) = modified.and_then(|v| v.parse().ok()) {
+        headers.insert(IF_MODIFIED_SINCE, modified);
+    }
+    headers
+}
+
+async fn send_with_headers(
+    client: &Client,
+    url: &Url,
+    headers: &HeaderMap,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut request = client.get(url.clone());
+    if !headers.is_empty() {
+        request = request.headers(headers.clone());
+    }
+    request.send().await.map_err(reqwest::Error::without_url)
+}
+
+#[cfg(test)]
 async fn send(
     client: &Client,
     url: &Url,
     etag: Option<&str>,
     modified: Option<&str>,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    let mut request = client.get(url.clone());
-    if let Some(etag) = etag {
-        request = request.header(IF_NONE_MATCH, etag);
-    }
-    if let Some(modified) = modified {
-        request = request.header(IF_MODIFIED_SINCE, modified);
-    }
-    request.send().await.map_err(reqwest::Error::without_url)
+    let headers = initial_request_headers(etag, modified);
+    send_with_headers(client, url, &headers).await
 }
 
 struct RemoteReply {
@@ -1341,12 +1549,12 @@ impl DownloadPolicy {
         }
     }
 
-    fn permits(self, url: &Url) -> bool {
+    fn permits(self, url: &Url, guard: &RemoteFetchGuard) -> bool {
         #[cfg(test)]
-        if self.allow_test_fixture && tests::fixture_origin(url) {
+        if self.allow_test_fixture && !guard.has_custom_blocks() && tests::fixture_origin(url) {
             return true;
         }
-        public_http_origin(url)
+        public_http_origin_with_guard(url, guard)
     }
 }
 
@@ -1357,16 +1565,18 @@ async fn download_once(
     etag: Option<&str>,
     modified: Option<&str>,
     via_mixed: bool,
+    guard: &RemoteFetchGuard,
 ) -> Result<RemoteReply, CacheError> {
     let deadline = tokio::time::Instant::now() + HTTP_TIMEOUT;
-    let first = tokio::time::timeout_at(deadline, send(client, &url, etag, modified))
+    let headers = initial_request_headers(etag, modified);
+    let first = tokio::time::timeout_at(deadline, send_with_headers(client, &url, &headers))
         .await
         .map_err(|_| CacheError::Network)?
         .map_err(classify_connect_error)?;
     // Follow only permitted redirects. Transport failures on those hops can retry via mixed.
     let response = tokio::time::timeout_at(
         deadline,
-        follow_redirects(client, url, first, etag, modified, via_mixed, policy),
+        follow_redirects_with_headers(client, url, first, headers, via_mixed, policy, guard),
     )
     .await
     .map_err(|_| CacheError::Network)??;
@@ -1417,27 +1627,37 @@ async fn download(
     spec: &ResourceSpec,
     etag: Option<&str>,
     modified: Option<&str>,
-    mixed_port: impl Future<Output = Option<u16>>,
+    mixed_proxy: impl Future<Output = Option<RemoteFetchProxy>>,
+    guard: &RemoteFetchGuard,
 ) -> Result<RemoteReply, CacheError> {
     let url = Url::parse(&spec.url).map_err(|_| CacheError::Network)?;
     let policy = DownloadPolicy::resource(spec);
-    if !policy.permits(&url) {
+    if !policy.permits(&url, guard) {
         return Err(CacheError::Redirect);
     }
-    let client = http_client(&url, None)?;
-    download_with_client(policy, url, &client, etag, modified, mixed_port).await
+    let client = http_client_with_guard(&url, None, guard)?;
+    download_with_client(policy, url, &client, etag, modified, mixed_proxy, guard).await
 }
 
+#[cfg(test)]
 pub(crate) async fn download_profile(
     url: Url,
-    mixed_port: impl Future<Output = Option<u16>>,
+    mixed_proxy: impl Future<Output = Option<RemoteFetchProxy>>,
+) -> Result<String, CacheError> {
+    download_profile_with_guard(url, mixed_proxy, &RemoteFetchGuard::default()).await
+}
+
+pub(crate) async fn download_profile_with_guard(
+    url: Url,
+    mixed_proxy: impl Future<Output = Option<RemoteFetchProxy>>,
+    guard: &RemoteFetchGuard,
 ) -> Result<String, CacheError> {
     let policy = DownloadPolicy::profile();
-    if !policy.permits(&url) {
+    if !policy.permits(&url, guard) {
         return Err(CacheError::BlockedAddress);
     }
-    let client = http_client(&url, None)?;
-    let reply = download_with_client(policy, url, &client, None, None, mixed_port).await?;
+    let client = http_client_with_guard(&url, None, guard)?;
+    let reply = download_with_client(policy, url, &client, None, None, mixed_proxy, guard).await?;
     if reply.status != StatusCode::OK {
         return Err(CacheError::BadStatus);
     }
@@ -1450,33 +1670,60 @@ async fn download_with_client(
     client: &Client,
     etag: Option<&str>,
     modified: Option<&str>,
-    mixed_port: impl Future<Output = Option<u16>>,
+    mixed_proxy: impl Future<Output = Option<RemoteFetchProxy>>,
+    guard: &RemoteFetchGuard,
 ) -> Result<RemoteReply, CacheError> {
-    let direct = download_once(policy, url.clone(), client, etag, modified, false).await;
+    let direct = download_once(policy, url.clone(), client, etag, modified, false, guard).await;
     let transport_failed = match &direct {
-        Err(CacheError::Network | CacheError::BlockedAddress) => true,
+        // BlockedAddress is a hard SSRF security rejection and must NEVER fall back
+        // through a local proxy (prevents DNS rebinding / loopback / metadata bypass).
+        Err(CacheError::Network) => true,
         Ok(reply) => matches!(reply.body, Err(CacheError::Network)),
         Err(_) => false,
     };
-    if transport_failed && is_public_origin(&url) {
-        if let Some(port) = mixed_port.await {
-            let client = http_client(&url, Some(port))?;
-            return download_once(policy, url, &client, etag, modified, true).await;
+    if transport_failed && is_public_origin_with_guard(&url, guard) {
+        reject_resolved_private_host(&url, guard).await?;
+        if let Some(proxy) = mixed_proxy.await {
+            let client = http_client_with_guard(&url, Some(&proxy), guard)?;
+            return download_once(policy, url, &client, etag, modified, true, guard).await;
         }
     }
     direct
 }
 
+#[cfg(test)]
 async fn follow_redirects(
     client: &Client,
     initial: Url,
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     etag: Option<&str>,
     modified: Option<&str>,
     via_mixed: bool,
     policy: DownloadPolicy,
 ) -> Result<reqwest::Response, CacheError> {
-    let public_origin = via_mixed || is_public_origin(&initial);
+    let headers = initial_request_headers(etag, modified);
+    follow_redirects_with_headers(
+        client,
+        initial,
+        response,
+        headers,
+        via_mixed,
+        policy,
+        &RemoteFetchGuard::default(),
+    )
+    .await
+}
+
+async fn follow_redirects_with_headers(
+    client: &Client,
+    initial: Url,
+    mut response: reqwest::Response,
+    mut request_headers: HeaderMap,
+    via_mixed: bool,
+    policy: DownloadPolicy,
+    guard: &RemoteFetchGuard,
+) -> Result<reqwest::Response, CacheError> {
+    let public_origin = via_mixed || is_public_origin_with_guard(&initial, guard);
     let mut previous = vec![initial];
     while matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
         let current = previous.last().expect("initial resource URL");
@@ -1485,19 +1732,28 @@ async fn follow_redirects(
             .get(LOCATION)
             .and_then(|value| value.to_str().ok())
             .ok_or(CacheError::Redirect)?;
-        let next = current.join(location).map_err(|_| CacheError::Redirect)?;
-        if !redirect_permitted(public_origin, &previous, &next)
-            || (policy.reject_html && !policy.permits(&next))
+        let mut next = current.join(location).map_err(|_| CacheError::Redirect)?;
+        if !redirect_permitted_with_guard(public_origin, &previous, &next, guard)
+            || (policy.reject_html && !policy.permits(&next, guard))
         {
             return Err(CacheError::Redirect);
         }
-        response =
-            send(client, &next, etag, modified).await.map_err(
-                |error| match classify_connect_error(error) {
-                    CacheError::BlockedAddress => CacheError::Redirect,
-                    other => other,
-                },
-            )?;
+        if next.origin() != current.origin() {
+            let _ = next.set_username("");
+            let _ = next.set_password(None);
+            strip_cross_origin_sensitive_headers(&mut request_headers);
+        }
+        if public_origin {
+            reject_resolved_private_host(&next, guard)
+                .await
+                .map_err(|_| CacheError::Redirect)?;
+        }
+        response = send_with_headers(client, &next, &request_headers)
+            .await
+            .map_err(|error| match classify_connect_error(error) {
+                CacheError::BlockedAddress => CacheError::Redirect,
+                other => other,
+            })?;
         previous.push(next);
     }
     Ok(response)
@@ -1563,7 +1819,24 @@ pub(crate) async fn fetch(
     data_dir: &Path,
     previous: ResourceState,
     force: bool,
-    mixed_port: impl Future<Output = Option<u16>>,
+    mixed_proxy: impl Future<Output = Option<RemoteFetchProxy>>,
+) -> StagedResource {
+    fetch_with_guard(
+        data_dir,
+        previous,
+        force,
+        mixed_proxy,
+        &RemoteFetchGuard::default(),
+    )
+    .await
+}
+
+pub(crate) async fn fetch_with_guard(
+    data_dir: &Path,
+    previous: ResourceState,
+    force: bool,
+    mixed_proxy: impl Future<Output = Option<RemoteFetchProxy>>,
+    guard: &RemoteFetchGuard,
 ) -> StagedResource {
     let valid = previous.validated_disk_cache(data_dir);
     let conditional = !force && valid;
@@ -1579,7 +1852,7 @@ pub(crate) async fn fetch(
         .last_modified
         .as_deref()
         .filter(|value| conditional && DateTime::parse_from_rfc2822(value).is_ok());
-    let response = download(&previous.spec, etag, modified, mixed_port).await;
+    let response = download(&previous.spec, etag, modified, mixed_proxy, guard).await;
     let sent_validator = etag.is_some() || modified.is_some();
     let mut staged = StagedResource {
         next: previous.clone(),
@@ -1954,6 +2227,7 @@ pub(crate) mod tests {
                 validator.as_deref(),
                 None,
                 async { None },
+                &RemoteFetchGuard::default(),
             )
             .await;
             let mut staged = StagedResource {
@@ -1989,9 +2263,13 @@ pub(crate) mod tests {
 
         let mut blocked = spec;
         blocked.url = format!("http://{address}/must-not-connect");
-        let response = download(&blocked, None, None, async {
-            panic!("script fell back to a mixed proxy")
-        })
+        let response = download(
+            &blocked,
+            None,
+            None,
+            async { panic!("script fell back to a mixed proxy") },
+            &RemoteFetchGuard::default(),
+        )
         .await;
         assert!(matches!(response, Err(CacheError::Redirect)));
     }
@@ -2134,7 +2412,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn dns_policy_error_uses_mixed_for_public_script_and_blocks_private_redirect() {
+    async fn blocked_address_never_falls_back_to_mixed_proxy() {
+        for addr in [
+            "127.0.0.1:0",
+            "169.254.169.254:0",
+            "100.100.100.200:0",
+            "192.88.99.1:0",
+            "10.0.0.1:0",
+            "[::1]:0",
+        ] {
+            let url = Url::parse("https://rebind.example/profile.conf").unwrap();
+            let client = Client::builder()
+                .no_proxy()
+                .dns_resolver(Arc::new(FixtureDns(Some(addr.parse().unwrap()))))
+                .build()
+                .unwrap();
+            let result = download_with_client(
+                DownloadPolicy::profile(),
+                url,
+                &client,
+                None,
+                None,
+                async { panic!("BlockedAddress must never fall back to mixed proxy ({addr})") },
+                &RemoteFetchGuard::default(),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(CacheError::BlockedAddress)),
+                "expected BlockedAddress for {addr}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_failure_uses_mixed_for_public_script_and_blocks_private_redirect() {
         let (mixed, _) = listener().await;
         let port = mixed.local_addr().unwrap().port();
         let url = Url::parse("http://fixture.example/first.js").unwrap();
@@ -2144,7 +2455,7 @@ pub(crate) mod tests {
         let spec = collect_specs(&profile).into_values().next().unwrap();
         let client = Client::builder()
             .no_proxy()
-            .dns_resolver(Arc::new(FixtureDns(Some("127.0.0.1:0".parse().unwrap()))))
+            .dns_resolver(Arc::new(FixtureDns(None)))
             .build()
             .unwrap();
         let server = tokio::spawn(async move {
@@ -2173,11 +2484,110 @@ pub(crate) mod tests {
             &client,
             None,
             None,
-            async { Some(port) },
+            async { Some(RemoteFetchProxy::unauthenticated(port)) },
+            &RemoteFetchGuard::default(),
         )
         .await;
         assert!(matches!(result, Err(CacheError::Redirect)));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_strips_sensitive_headers_and_rechecks_resolved_address() {
+        let (origin_a, _) = listener().await;
+        let (origin_b, _) = listener().await;
+        let addr_a = origin_a.local_addr().unwrap();
+        let addr_b = origin_b.local_addr().unwrap();
+        let initial = Url::parse(&format!(
+            "http://user:secret@origin-a.example:{}/start",
+            addr_a.port()
+        ))
+        .unwrap();
+        let target = format!("http://origin-b.example:{}/end", addr_b.port());
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("origin-a.example", addr_a)
+            .resolve("origin-b.example", addr_b)
+            .build()
+            .unwrap();
+        let server_a = tokio::spawn(async move {
+            let (stream, headers) = request(&origin_a).await;
+            assert!(headers.contains("authorization: bearer initial-token"));
+            assert!(headers.contains("cookie: sid=secret-cookie"));
+            assert!(headers.contains("if-none-match: \"v1\""));
+            reply(stream, "302 Found", &format!("Location: {target}\r\n"), "").await;
+        });
+        let server_b = tokio::spawn(async move {
+            let (stream, headers) = request(&origin_b).await;
+            assert!(!headers.contains("authorization:"));
+            assert!(!headers.contains("cookie:"));
+            assert!(!headers.contains("if-none-match:"));
+            assert!(!headers.contains("initial-token"));
+            assert!(!headers.contains("secret-cookie"));
+            reply(stream, "200 OK", "", "[Rule]\nFINAL,DIRECT").await;
+        });
+        let mut headers = initial_request_headers(Some("\"v1\""), None);
+        headers.insert(AUTHORIZATION, "Bearer initial-token".parse().unwrap());
+        headers.insert(COOKIE, "sid=secret-cookie".parse().unwrap());
+        let first = send_with_headers(&client, &initial, &headers)
+            .await
+            .unwrap();
+        let final_response = follow_redirects_with_headers(
+            &client,
+            initial,
+            first,
+            headers,
+            false,
+            DownloadPolicy::profile(),
+            &RemoteFetchGuard::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(final_response.status(), StatusCode::OK);
+        server_a.await.unwrap();
+        server_b.await.unwrap();
+
+        // Redirect whose resolved DNS hits a private/metadata address must be rejected.
+        let (redir_origin, _) = listener().await;
+        let redir_addr = redir_origin.local_addr().unwrap();
+        let redir_url = Url::parse(&format!(
+            "http://safe-start.example:{}/start",
+            redir_addr.port()
+        ))
+        .unwrap();
+        let rebind_client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("safe-start.example", redir_addr)
+            .dns_resolver(Arc::new(FixtureDns(Some(
+                "169.254.169.254:0".parse().unwrap(),
+            ))))
+            .build()
+            .unwrap();
+        let redir_server = tokio::spawn(async move {
+            let (stream, _) = request(&redir_origin).await;
+            reply(
+                stream,
+                "302 Found",
+                "Location: http://metadata-rebind.example/latest/meta-data\r\n",
+                "",
+            )
+            .await;
+        });
+        let first = send(&rebind_client, &redir_url, None, None).await.unwrap();
+        let res = follow_redirects(
+            &rebind_client,
+            redir_url,
+            first,
+            None,
+            None,
+            false,
+            DownloadPolicy::profile(),
+        )
+        .await;
+        assert!(matches!(res, Err(CacheError::Redirect)));
+        redir_server.await.unwrap();
     }
 
     #[tokio::test]
@@ -2190,9 +2600,13 @@ pub(crate) mod tests {
             let config =
                 surge_conf::parse_surge_conf_raw(&format!("[Rule]\nRULE-SET,{url},DIRECT"));
             let spec = collect_specs(&config).into_values().next().unwrap();
-            let result = download(&spec, None, None, async {
-                panic!("private origin used mixed")
-            })
+            let result = download(
+                &spec,
+                None,
+                None,
+                async { panic!("private origin used mixed") },
+                &RemoteFetchGuard::default(),
+            )
             .await;
             assert!(matches!(result, Err(CacheError::Redirect)), "{url}");
         }
@@ -2272,12 +2686,17 @@ pub(crate) mod tests {
             assert!(headers.starts_with("get http://fixture.example/profile.conf "));
             reply(stream, "200 OK", "", "[Rule]\nFINAL,DIRECT").await;
         });
-        let response =
-            download_with_client(DownloadPolicy::profile(), url, &client, None, None, async {
-                Some(port)
-            })
-            .await
-            .unwrap();
+        let response = download_with_client(
+            DownloadPolicy::profile(),
+            url,
+            &client,
+            None,
+            None,
+            async { Some(RemoteFetchProxy::unauthenticated(port)) },
+            &RemoteFetchGuard::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.body.unwrap(), b"[Rule]\nFINAL,DIRECT");
         server.await.unwrap();
     }
@@ -2322,12 +2741,17 @@ pub(crate) mod tests {
             assert!(headers.starts_with("get http://redirect.example/second "));
             reply(stream, "200 OK", "", "[Rule]\nFINAL,DIRECT").await;
         });
-        let response =
-            download_with_client(DownloadPolicy::profile(), url, &client, None, None, async {
-                Some(port)
-            })
-            .await
-            .unwrap();
+        let response = download_with_client(
+            DownloadPolicy::profile(),
+            url,
+            &client,
+            None,
+            None,
+            async { Some(RemoteFetchProxy::unauthenticated(port)) },
+            &RemoteFetchGuard::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.body.unwrap(), b"[Rule]\nFINAL,DIRECT");
         direct.await.unwrap();
         proxy.await.unwrap();
@@ -2357,7 +2781,8 @@ pub(crate) mod tests {
             &client,
             None,
             None,
-            async { Some(mixed_port) },
+            async { Some(RemoteFetchProxy::unauthenticated(mixed_port)) },
+            &RemoteFetchGuard::default(),
         )
         .await
         .unwrap();
@@ -2511,5 +2936,113 @@ pub(crate) mod tests {
             resource.next_check_at(),
             Some(now + TimeDelta::seconds(30 * 86_400))
         );
+    }
+
+    #[tokio::test]
+    async fn remote_fetch_guard_blocks_host_public_ip_and_internal_ports_across_redirects() {
+        // Use real routable public IPv4 addresses (not RFC 5737 documentation ranges which are
+        // already rejected by `is_public_ip`) so we genuinely prove `RemoteFetchGuard` blocks them.
+        // Only strictly internal anti-loop daemon ports (`19090`, `6154`, `1053`) belong in
+        // `blocked_ports`; client-facing WebUI/proxy ports (`443`, `8443`, `8080`) MUST stay
+        // allowed for public IPs while blocked on every host/loopback IP.
+        let host_public_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        let guard = RemoteFetchGuard::new(
+            Arc::new(parking_lot::RwLock::new(vec![host_public_ip])),
+            Arc::new(parking_lot::RwLock::new(vec![19090, 6154, 1053])),
+        );
+
+        // Literal host public IP (and IPv4-mapped form) is rejected on ALL ports, including :443 / :8443.
+        for blocked_host in [
+            "https://93.184.216.34/admin.conf",
+            "https://93.184.216.34:443/admin.conf",
+            "https://93.184.216.34:8443/admin.conf",
+            "https://[::ffff:93.184.216.34]:443/admin.conf",
+        ] {
+            let host_url = Url::parse(blocked_host).unwrap();
+            assert!(
+                !is_public_origin_with_guard(&host_url, &guard),
+                "{blocked_host}"
+            );
+        }
+        let host_url = Url::parse("https://93.184.216.34/admin.conf").unwrap();
+        let source = Url::parse("https://safe.example/sub.conf").unwrap();
+        assert!(!redirect_permitted_with_guard(
+            true,
+            std::slice::from_ref(&source),
+            &host_url,
+            &guard
+        ));
+        assert!(public_addresses_with_guard(
+            std::iter::once(SocketAddr::new(host_public_ip, 443)),
+            &guard
+        )
+        .is_err());
+
+        // Strictly internal daemon port is rejected even on a non-host public IP.
+        let internal_port_url = Url::parse("http://1.1.1.1:19090/version").unwrap();
+        assert!(!is_public_origin_with_guard(&internal_port_url, &guard));
+        assert!(!redirect_permitted_with_guard(
+            true,
+            std::slice::from_ref(&source),
+            &internal_port_url,
+            &guard
+        ));
+
+        // Common public client/WebUI/proxy ports (:443, :8443, :8080) remain allowed on public IPs.
+        for allowed in [
+            "https://1.1.1.1:443/sub.conf",
+            "https://1.1.1.1:8443/sub.conf",
+            "https://1.1.1.1:8080/sub.conf",
+        ] {
+            let ok_url = Url::parse(allowed).unwrap();
+            assert!(is_public_origin_with_guard(&ok_url, &guard), "{allowed}");
+            assert!(
+                redirect_permitted_with_guard(true, std::slice::from_ref(&source), &ok_url, &guard),
+                "{allowed}"
+            );
+        }
+        let http_8080 = Url::parse("http://1.1.1.1:8080/sub.conf").unwrap();
+        assert!(is_public_origin_with_guard(&http_8080, &guard));
+
+        // Redirect hop to host public IP is rejected inside follow_redirects_with_headers.
+        let (origin, _) = listener().await;
+        let origin_addr = origin.local_addr().unwrap();
+        let initial = Url::parse(&format!(
+            "http://fixture.example:{}/start",
+            origin_addr.port()
+        ))
+        .unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("fixture.example", origin_addr)
+            .build()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = request(&origin).await;
+            reply(
+                stream,
+                "302 Found",
+                "Location: http://93.184.216.34/internal-admin\r\n",
+                "",
+            )
+            .await;
+        });
+        let first = send(&client, &initial, None, None).await.unwrap();
+        let res = follow_redirects_with_headers(
+            &client,
+            initial,
+            first,
+            HeaderMap::new(),
+            false,
+            DownloadPolicy::profile(),
+            &guard,
+        )
+        .await;
+        assert!(
+            matches!(res, Err(CacheError::Redirect)),
+            "302 to host public IP must be blocked, got {res:?}"
+        );
+        server.await.unwrap();
     }
 }

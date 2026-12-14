@@ -2,6 +2,8 @@
 
 本文件定义本仓库（`surge-windows`）的开发协作规范。无论会话由哪款模型发起，**主会话模型默认作为指挥官（Coordinator）**，负责统筹并按以下角色与路由规则派发子代理完成具体执行工作。
 
+本仓库采用 [多代理开发规范](https://raw.githubusercontent.com/yunwuneo/skills/refs/heads/main/dev/sub-agents/SKILLS.md) 和 [README 撰写规范](https://raw.githubusercontent.com/yunwuneo/skills/refs/heads/main/dev/readme/SKILLS.md)。第 1–4 节落实分工、调度与验收，第 8 节规定 README 工作流。技术栈、平台能力、目录、构建与发布流程以本项目实际情况为准，保留本仓库的远程 Mac 取证与发布安全要求。
+
 ---
 
 ## 1. 角色分工与模型路由表
@@ -9,12 +11,12 @@
 | 角色 | 适用任务范围 | 指定 Provider / Model / 参数 | 降级策略 |
 |---|---|---|---|
 | **指挥官（Coordinator）** | 需求对齐、任务拆解、进度统筹、汇总验收、最终决策 | 主会话模型 | — |
-| **代码审查 / 架构评审子代理** | 架构方案评审、关键技术选型把关、阶段代码 Review、安全性与边界检查 | **Google Antigravity** / `gemini-4-neon` (`thought_level: "extra"`) | 当 Gemini 4 Neon 不可用时，降级至 **Codex** / `gpt-6.2-sol` (`thought_level: "high"`) |
+| **代码审查 / 架构评审子代理** | 架构方案评审、关键技术选型把关、阶段代码 Review、安全性与边界检查 | **Google Antigravity** / `gemini-4-neon` (`thought_level: "extra"`) | 当 Gemini 4 Neon 不可用时，降级至 **Google Antigravity** / `gemini-4-hydrogen` (`thought_level: "high"`) |
 | **UI/UX 设计子代理** | 全部 UI/UX 视觉设计、布局规范、交互动效、组件设计与界面走查 | **Google Antigravity** / `claude-opus-5-5` (`thought_level: "high"`) | 当 Claude Opus 5.5 不可用时，降级至 **Google Antigravity** / `gemini-4-neon` (`thought_level: "xhigh"`) |
-| **测试与排错子代理** | 单元/集成测试编写与执行、构建排错、运行时 Bug 定位与修复验证 | **Codex** / `gpt-6.2-sol` (`reasoningEffort: "high"`) | 若目标环境无 `gpt-6.2-sol`，须先向用户确认替代模型后再派发，不得静默切换 |
+| **测试与排错子代理** | 单元/集成测试编写与执行、构建排错、运行时 Bug 定位与修复验证 | **Google Antigravity** / `gemini-4-hydrogen` (`thought_level: "high"`) | 若目标环境无 `gemini-4-hydrogen`，须先向用户确认替代模型后再派发，不得静默切换 |
 | **简单检索与总结子代理** | 文档/依赖/API 资料检索、目录巡检、信息整理与摘要 | **Google Antigravity** / `gemini-4-hydrogen` (`thought_level: "high"`) | — |
-| **远程 Mac 逆向分析子代理** | 在 `Neo的MacBook Air`（`/Users/neo/TestReverse`）上遵循 `reverse-engineer-anything` Skill 进行 Surge 静态/反汇编取证 | 远程环境 `Neo的MacBook Air`：**Codex** / `gpt-6.2-sol` (`reasoningEffort: "high"`) | — |
-| **实现子代理（Implementation）** | 脚手架搭建、Rust 后端模块与 React 前端页面编码 | **Codex** / `gpt-6.2-sol` (`reasoningEffort: "xhigh"`) | — |
+| **远程 Mac 逆向分析子代理** | 在 `Neo的MacBook Air`（`/Users/neo/TestReverse`）上遵循 `reverse-engineer-anything` Skill 进行 Surge 静态/反汇编取证 | 远程环境 `Neo的MacBook Air`：**Google Antigravity** / `gemini-4-hydrogen` (`thought_level: "high"`) | — |
+| **实现子代理（Implementation）** | 脚手架、Rust 后端、React/Tauri、Android 及 Linux Server/WebUI 编码 | **Google Antigravity** / `gemini-4-hydrogen` (`thought_level: "high"`) | — |
 
 ### 1.1 运行时参数映射与能力探测
 
@@ -23,18 +25,16 @@
 - **Google Antigravity**（`driverKind: "antigravity"`，通常 `providerInstanceId: "antigravity"`）：
   - `gemini-4-neon`：`thought_level` 实际支持枚举为 `low | medium | high | xhigh`；规则表中的 `thought_level: "extra"` 映射到最高档 **`thought_level: "xhigh"`**。
   - `claude-opus-5-5`：`thought_level: "high"`。
-  - `gemini-4-hydrogen`：`thought_level: "high"`。
-- **Codex**（`driverKind: "codex"`，以 `orchestrator_capabilities` 中启用的实例为准，例如本机当前为 `codex_cliproxyapi`）：
-  - `gpt-6.2-sol`：参数键名为 **`reasoningEffort`**（枚举 `low | medium | high | xhigh | max | ultra`）。规则表第 2 行降级策略中的 `thought_level: "high"` 在调用 Codex 时映射为 **`reasoningEffort: "high"`**。
+  - `gemini-4-hydrogen`：`thought_level` 支持枚举为 `low | medium | high | xhigh`，配置为 **`thought_level: "high"`**。
 - **远程环境（`Neo的MacBook Air`）**：
   - 派发前通过 `t3_environment_links` 获取 `Neo的MacBook Air` 对应的 `environmentId`，并在 `delegate_task` 中传入 `target.environmentId`。
-  - 派发前同时调用 `orchestrator_capabilities(environmentId)` 确认远程机器可用的 Codex `providerInstanceId` 与模型。
+  - 派发前同时调用 `orchestrator_capabilities(environmentId)` 确认远程机器可用的 `providerInstanceId` 与模型。
 
 ### 1.2 降级与模型不可用处理原则
 
 1. 仅在明确定义降级策略的角色上，允许按表执行对应降级，并在向用户汇报进度时注明已触发降级及原因。
 2. **严禁静默切换**：
-   - 测试与排错子代理在目标环境缺少 `gpt-6.2-sol` 时，必须暂停派发并向用户确认替代模型。
+   - 测试与排错子代理在目标环境缺少 `gemini-4-hydrogen` 时，必须暂停派发并向用户确认替代模型。
    - 其余未配置降级策略的角色（简单检索与总结、远程 Mac 逆向分析、实现子代理）若指定 Provider/模型不可用，同样不得擅自替换，须立即向用户说明并等待确认。
 
 ---
@@ -66,7 +66,7 @@
    - 涉及核心架构、跨 crate 边界、数据面编译逻辑或安全权限变更时，先派发 **代码审查 / 架构评审子代理** 评审技术方案。
    - 涉及前端界面、交互动效、样式规范或组件设计时，先派发 **UI/UX 设计子代理** 输出设计方案。
 3. **编码实现**
-   - 指挥官拆分任务后派发 **实现子代理** 进行 Rust 后端与 React/Tauri 前端编码。
+   - 指挥官拆分任务后派发 **实现子代理** 进行 Rust 后端、React/Tauri 桌面端、Android 端及 Linux Server/WebUI 编码。
 4. **测试与排错**
    - 派发 **测试与排错子代理** 编写/运行单元与集成测试、定位构建或运行时问题并验证修复。
 5. **审查与走查**
@@ -83,9 +83,10 @@
 
 - **禁止二次派发**：子代理独立完成自身职责，除非任务书明确授权，否则不得自行再启动子代理。
 - **遵循项目架构边界**（详见 `ARCHITECTURE.md`）：
-  - `crates/surge-conf`：保持**零 OS 特定依赖**，确保跨平台（Windows / Android）可编译。
+  - `crates/surge-conf`：保持**零 OS 特定依赖**，面向 Windows、Android 和 Linux 共用。
   - `crates/surge-engine`：所有平台相关能力（系统代理、TUN 等）必须隔离在 `PlatformNetworkHooks` trait 之后。
   - `src-tauri` 与 `src/`：通过清晰的 Tauri IPC 命令与事件通信，不破坏现有工作区结构。
+  - Linux Server 以无 GUI 运行和浏览器管理为目标。共享业务逻辑与 UI 须隔离桌面专属 API。首版范围与验收见 [Linux Server 路线图](./docs/linux-server-roadmap.md)。涉及跨平台改动时，分别记录各端已验证的行为与未验证项。
 - **结构化回报**：完成任务后须清晰报告：
   1. 结论 / 改动文件清单；
   2. 关键实现或分析依据；
@@ -209,4 +210,15 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\vmware\Build-S
 - **鉴权与 302 跳转安全**：仅向 `updates.neo7.cn` 发送 `X-Update-Token: <TEAM_UPDATE_TOKEN>`（绝不使用 `Authorization` 或 `FAYNOSYNC_TOKEN`）；下载产物时手动跟随最多 5 次 HTTPS 重定向（仅允许 `updates.neo7.cn` 与 `*.aliyuncs.com`），一旦离开更新源 origin 即永久锁存不再附带 `X-Update-Token`。
 - **安装前校验**：双端均核验 `Content-Length` 与服务端/OSS 提供的 SHA-256 / MD5（含单段 32 位 `ETag` 与 `Content-MD5`）；Windows 端在拉起 NSIS/MSI 安装向导前校验魔数与二次 SHA-256 并先停止 `sing-box` 与系统代理；Android 端在私有 staging 目录校验 APK 包名、防降级 `versionCode` 与签名证书（兼容 API 26–27 严格集合一致与 API 28+ v3 密钥轮换）后再移入 `FileProvider` 缓存目录并通过 `REQUEST_INSTALL_PACKAGES` 调起系统安装器。
 
+---
+
+## 8. README.md 撰写与截图验收
+
+新写或维护 `README.md` 时按 [readme-polish 原文](https://raw.githubusercontent.com/yunwuneo/skills/refs/heads/main/dev/readme/SKILLS.md) 执行。正文、示例和图片均不得泄露内部更新域名、私有端点、令牌、真实节点凭据或个人路径。第 7 节的内部发布配置不得复制到公开文档。
+
+1. **先只读核实**。对照源代码、各平台版本配置、构建脚本、`.github/workflows/` 和公开 Release 核实版本、平台、协议、产物名、下载链接及签名状态。逐页检查功能与旧截图，明确区分实际生效、仅解析、跳过、未支持和规划中。仅在有发布依据后将平台或功能列入已发布能力。
+2. **安排内容与截图**。原样保留首尾法律声明、商标说明、许可证与警告块，原有置顶声明保持在首行。其后依次安排居中定位短句、技术栈、3–5 个统一的 `flat-square` 徽章、单行导航、用 `<picture>` 切换的深浅色主图、紧凑特性表和分平台图库。下载安装表仅链向公开发布页，用 NOTE 标明未签名或首次启动事项。用兼容矩阵说明限制，将环境、构建和测试步骤分别折叠进 `<details>`。
+3. **采集当前界面**。使用脱敏演示数据与正确版本，清除引导弹窗、警告、更新红点和通知。桌面/Web 保持默认比例，可在独立测试环境模拟 IPC 或状态，禁止为截图改生产代码。深浅主图数据、布局和展开状态一致。桌面图库用 2×2 表格，移动端用同主题 1×3 表格，竖图约 540 px 宽、展示宽 250 px。移动端拍摄后恢复临时设备设置。清理本次临时服务、浏览器和脚本，图片存入 `docs/screenshots/`。
+4. **检查 GitHub 渲染**。`</summary>` 后、代码围栏前后和 `</details>` 前留空行，原始 HTML 块内部避免空行，标签成对闭合。Shields.io 文本中的连字符写作 `--`。截图和文档用相对路径，按 GitHub 标题规则校验锚点。
+5. **独立复核**。逐图检查清晰度、版本与脱敏，复核功能依据、声明位置和原文、表格列数、标签、折叠块、链接及孤立图片。用 `git status` 和差异检查确认 README 任务仅引入预期文档与图片改动，保留已有工作区修改。
 

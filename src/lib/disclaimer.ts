@@ -19,7 +19,9 @@ export const UNOFFICIAL_BADGE_SHORT = "非官方";
 export const UNOFFICIAL_BADGE_FULL = "非官方 · 社区开源";
 export const SIDEBAR_UNOFFICIAL_SUBTITLE = "非官方·开源";
 export const WELCOME_TITLE = "欢迎使用 Surge for Windows";
+export const WELCOME_TITLE_LINUX = "欢迎使用 Surge for Linux Server";
 export const WELCOME_SUBTITLE = "独立第三方 Surge 配置语法兼容客户端 · 基于 sing-box 开源内核";
+export const WELCOME_SUBTITLE_LINUX = "独立第三方 Surge 配置语法兼容服务端 · 基于 sing-box 开源内核";
 export const DISCLAIMER_HEADING = "重要声明：本软件与正版 Surge 无任何关系";
 export const DISCLAIMER_SUMMARY = "本软件为独立开发的第三方开源社区项目，与正版 Surge / NSSurge 及其开发者 Yachen Liu 没有任何隶属、授权、赞助或合作关系。";
 
@@ -61,9 +63,11 @@ export const DISCLAIMER_POINTS = [
 ] as const satisfies readonly DisclaimerPoint[];
 
 export const WELCOME_REVIEW_HINT = "后续可随时在「设置 → 内核与关于」中重新查看本声明。";
+export const WELCOME_REVIEW_HINT_LINUX = "后续可随时在「设置 → 诊断、备份与外观」中重新查看本声明。";
 export const WELCOME_CHECKBOX_LABEL = "我已阅读并知晓：本软件为非官方开源项目，与正版 Surge 无任何关系";
 export const WELCOME_UNCHECKED_HINT = "请先勾选上方确认框后继续";
 export const WELCOME_CHECKED_HINT = "确认状态将保存在本机";
 export const WELCOME_ACCEPT_BUTTON = "我已知晓，开始使用";
 export const WELCOME_ACCEPT_REMINDER = `请点击「${WELCOME_ACCEPT_BUTTON}」完成确认`;
 export const WELCOME_REVIEW_FOOTER = "您已确认此声明 · 可随时在「设置 → 内核与关于」回看";
+export const WELCOME_REVIEW_FOOTER_LINUX = "您已确认此声明 · 可随时在「设置 → 诊断、备份与外观」回看";

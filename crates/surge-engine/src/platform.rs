@@ -172,6 +172,7 @@ impl TunDescriptor {
     pub fn from_general(general: &GeneralConfig, target: &CompileTarget, mixed_port: u16) -> Self {
         let (mtu, http_proxy_port) = match target {
             CompileTarget::Desktop => (9000, None),
+            CompileTarget::LinuxServer => (1500, None),
             CompileTarget::AndroidLibbox {
                 tun_mtu,
                 enable_http_proxy,
@@ -247,6 +248,15 @@ pub trait PlatformNetworkHooks: Send + Sync {
         Ok(())
     }
     fn prepare_tun(&self, descriptor: &TunDescriptor) -> Result<TunPreparation>;
+    fn preflight_local_tun(&self, _state_dir: &Path) -> Result<()> {
+        anyhow::bail!("Local IPv4 TUN routing is unsupported on this platform")
+    }
+    fn activate_local_tun(&self, _state_dir: &Path) -> Result<()> {
+        anyhow::bail!("Local IPv4 TUN routing is unsupported on this platform")
+    }
+    fn cleanup_local_tun(&self, _state_dir: &Path) -> Result<()> {
+        Ok(())
+    }
     fn resolve_package_by_uid(&self, _uid: u32) -> Option<String> {
         None
     }
@@ -276,6 +286,10 @@ pub trait PlatformNetworkHooks: Send + Sync {
         None
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "platform/linux.rs"]
+mod linux;
 
 /// Reserved Android `VpnService` callback contract for Phase 3 JNI / UniFFI integration.
 pub trait AndroidVpnBridge: Send + Sync {
@@ -850,7 +864,11 @@ pub fn default_platform_hooks() -> Arc<dyn PlatformNetworkHooks> {
     {
         Arc::new(WindowsPlatformHooks::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(linux::LinuxPlatformHooks::new())
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
     {
         Arc::new(AndroidPlatformHooks::new(None))
     }

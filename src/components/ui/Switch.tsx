@@ -17,7 +17,7 @@ export function Switch({ checked, onChange, disabled, label }: SwitchProps) {
       disabled={disabled}
       onClick={onChange}
       className={cn(
-        "relative h-4 w-7 shrink-0 rounded-full transition-colors duration-[160ms] after:absolute after:-inset-1.5 after:content-['']",
+        "relative h-4 w-7 shrink-0 rounded-full transition-colors duration-[160ms] after:absolute after:-inset-1.5 max-md:after:-inset-x-2.5 max-md:after:-inset-y-3.5 after:content-['']",
         checked ? "bg-accent" : "bg-switch-off"
       )}
     >

@@ -1,23 +1,218 @@
-use crate::compiler::CompileTarget;
+use crate::compiler::{CompileTarget, MitmCompileBridge, OutboundMode};
 use crate::installer::{
     geoip_cn_srs_path, locate_singbox_binary, probe_kernel_status, KernelStatus,
 };
 use crate::platform::PlatformNetworkHooks;
-use crate::remote_cache::CacheError;
-use anyhow::{Context, Result};
+use crate::remote_cache::{sanitize_url_label, CacheError, RemoteFetchProxy};
+use crate::ruleset;
+use anyhow::{ensure, Context, Result};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+use surge_conf::{parse_proxy_list_text, parse_surge_conf_raw, resolve_surge_config, SurgeConfig};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::task::{spawn_blocking, JoinHandle};
 
 pub type DriverFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub const MAX_LINUX_PROFILE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_LINUX_RULESETS_COUNT: usize = 64;
+pub const MAX_LINUX_RULESETS_TOTAL_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InlineModule {
+    pub name: String,
+    pub text: String,
+    #[serde(default)]
+    pub args: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InlineRuleSet {
+    pub url: String,
+    pub content_json: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinuxMitmSpec {
+    pub mitm_listen_port: u16,
+    pub mitm_out_user: String,
+    pub mitm_out_pass: String,
+    pub mitm_reinject_port: u16,
+    pub mitm_in_user: String,
+    pub mitm_in_pass: String,
+}
+
+impl std::fmt::Debug for LinuxMitmSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinuxMitmSpec")
+            .field("mitm_listen_port", &self.mitm_listen_port)
+            .field("mitm_reinject_port", &self.mitm_reinject_port)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<&MitmCompileBridge> for LinuxMitmSpec {
+    fn from(bridge: &MitmCompileBridge) -> Self {
+        Self {
+            mitm_listen_port: bridge.mitm_listen_port,
+            mitm_out_user: bridge.mitm_out_user.clone(),
+            mitm_out_pass: bridge.mitm_out_pass.clone(),
+            mitm_reinject_port: bridge.mitm_reinject_port,
+            mitm_in_user: bridge.mitm_in_user.clone(),
+            mitm_in_pass: bridge.mitm_in_pass.clone(),
+        }
+    }
+}
+
+impl LinuxMitmSpec {
+    pub fn to_compile_bridge(&self, redact_secrets_for_preview: bool) -> MitmCompileBridge {
+        MitmCompileBridge {
+            mitm_listen_port: self.mitm_listen_port,
+            mitm_out_user: self.mitm_out_user.clone(),
+            mitm_out_pass: self.mitm_out_pass.clone(),
+            mitm_reinject_port: self.mitm_reinject_port,
+            mitm_in_user: self.mitm_in_user.clone(),
+            mitm_in_pass: self.mitm_in_pass.clone(),
+            redact_secrets_for_preview,
+        }
+    }
+}
+
+/// Strongly typed data-plane payload sent from `surge-webd` to `surge-netd`.
+/// Never carries arbitrary host paths, executable paths, or raw `sing-box` JSON.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinuxDataPlaneSpec {
+    pub profile_text: String,
+    #[serde(default)]
+    pub applied_modules: Vec<InlineModule>,
+    #[serde(default)]
+    pub policy_path_lists: BTreeMap<String, String>,
+    #[serde(default)]
+    pub inline_rule_sets: Vec<InlineRuleSet>,
+    #[serde(default)]
+    pub use_geoip_cn: bool,
+    pub outbound_mode: OutboundMode,
+    #[serde(default)]
+    pub selected_policies: BTreeMap<String, String>,
+    pub local_tun_enabled: bool,
+    pub mixed_port: u16,
+    #[serde(default)]
+    pub socks_port: Option<u16>,
+    pub controller_addr: String,
+    pub controller_secret: String,
+    #[serde(default)]
+    pub mitm: Option<LinuxMitmSpec>,
+    #[serde(default)]
+    pub mandatory_mitm_exclusions: Vec<String>,
+    #[serde(default)]
+    pub profile_revision: u64,
+    #[serde(default)]
+    pub config_generation: u64,
+}
+
+impl std::fmt::Debug for LinuxDataPlaneSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinuxDataPlaneSpec")
+            .field("profile_bytes", &self.profile_text.len())
+            .field("applied_modules", &self.applied_modules.len())
+            .field("policy_path_lists", &self.policy_path_lists.len())
+            .field("inline_rule_sets", &self.inline_rule_sets.len())
+            .field("use_geoip_cn", &self.use_geoip_cn)
+            .field("outbound_mode", &self.outbound_mode)
+            .field("local_tun_enabled", &self.local_tun_enabled)
+            .field("mixed_port", &self.mixed_port)
+            .field("socks_port", &self.socks_port)
+            .field("controller_addr", &self.controller_addr)
+            .field("mitm_enabled", &self.mitm.is_some())
+            .field("profile_revision", &self.profile_revision)
+            .field("config_generation", &self.config_generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LinuxDataPlaneSpec {
+    pub fn validate_limits(&self) -> Result<()> {
+        ensure!(
+            self.profile_text.len() <= MAX_LINUX_PROFILE_BYTES && !self.profile_text.contains('\0'),
+            "Linux data-plane profile exceeds 4 MiB or contains NUL bytes"
+        );
+        ensure!(
+            self.inline_rule_sets.len() <= MAX_LINUX_RULESETS_COUNT,
+            "Linux data-plane inline rule-sets exceed maximum count ({MAX_LINUX_RULESETS_COUNT})"
+        );
+        let mut total_ruleset_bytes = 0usize;
+        for rs in &self.inline_rule_sets {
+            ensure!(
+                !rs.url.trim().is_empty(),
+                "Inline rule-set URL must not be empty"
+            );
+            total_ruleset_bytes = total_ruleset_bytes.saturating_add(rs.content_json.len());
+            ensure!(
+                total_ruleset_bytes <= MAX_LINUX_RULESETS_TOTAL_BYTES,
+                "Inline rule-sets total size exceeds 10 MiB"
+            );
+            let expected_hash: String = Sha256::digest(rs.content_json.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            ensure!(
+                rs.sha256 == expected_hash,
+                "Inline rule-set SHA-256 checksum mismatch"
+            );
+            ensure!(
+                ruleset::read_ruleset_json(rs.content_json.as_bytes()).is_some(),
+                "Inline rule-set JSON does not conform to sing-box source schema"
+            );
+        }
+        let controller: SocketAddr = self
+            .controller_addr
+            .parse()
+            .context("Invalid controller_addr in LinuxDataPlaneSpec")?;
+        ensure!(
+            controller.ip().is_loopback() && controller.port() != 0,
+            "Linux controller_addr must be loopback with non-zero port"
+        );
+        ensure!(
+            !self.controller_secret.trim().is_empty()
+                && !self.controller_secret.chars().any(char::is_control),
+            "Linux controller_secret must be non-empty and printable"
+        );
+        ensure!(self.mixed_port != 0, "mixed_port must be non-zero");
+        Ok(())
+    }
+
+    pub fn build_surge_config(&self) -> Result<SurgeConfig> {
+        self.validate_limits()?;
+        let mut base = parse_surge_conf_raw(&self.profile_text);
+        for module in &self.applied_modules {
+            base.apply_sgmodule_raw(&module.text, &module.args);
+        }
+        let mut external_proxies = BTreeMap::new();
+        for (url, raw_list) in &self.policy_path_lists {
+            let parsed = parse_proxy_list_text(raw_list, &sanitize_url_label(url));
+            if !parsed.proxies.is_empty() {
+                external_proxies.insert(url.clone(), parsed.proxies);
+            }
+        }
+        Ok(resolve_surge_config(&base, &external_proxies))
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct KernelStartRequest<'a> {
@@ -26,6 +221,7 @@ pub struct KernelStartRequest<'a> {
     pub controller_secret: &'a str,
     pub suppress_kernel_output: bool,
     pub restoring: bool,
+    pub linux_spec: Option<&'a LinuxDataPlaneSpec>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,6 +242,7 @@ pub trait KernelDriver: Send + Sync {
         config_json: &'a str,
         generation: u64,
         revision: u64,
+        linux_spec: Option<&'a LinuxDataPlaneSpec>,
     ) -> DriverFuture<'a, Result<()>>;
     fn start<'a>(&'a self, request: KernelStartRequest<'a>) -> DriverFuture<'a, Result<()>>;
     fn stop(&self) -> DriverFuture<'_, Result<()>>;
@@ -53,6 +250,10 @@ pub trait KernelDriver: Send + Sync {
     fn supports_kernel_install(&self) -> bool;
     fn is_stopped_at_initialization(&self) -> bool {
         false
+    }
+    /// Optional authenticated loopback proxy (`internal-fetch-in`) for SSRF-guarded remote fetches.
+    fn internal_fetch_proxy(&self) -> Option<RemoteFetchProxy> {
+        None
     }
     fn reset_network(&self) -> DriverFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
@@ -280,6 +481,17 @@ fn config_redactions(config_json: &str, controller_secret: &str) -> Vec<String> 
     redactions
 }
 
+/// Redacts credentials, private keys, Clash API secrets, and inbound/outbound user secrets
+/// from raw `sing-box` stderr output before returning diagnostics to clients.
+pub fn redact_singbox_stderr(stderr: &[u8], config_json: &serde_json::Value) -> String {
+    let serialized = serde_json::to_string(config_json).unwrap_or_default();
+    let secret = config_json["experimental"]["clash_api"]["secret"]
+        .as_str()
+        .unwrap_or("");
+    let secrets = config_redactions(&serialized, secret);
+    redact_kernel_message(stderr, &secrets)
+}
+
 fn redact_stderr(bytes: &[u8], secrets: &[String]) -> String {
     let diagnostic = redact_kernel_message(bytes, secrets);
     if diagnostic.is_empty() {
@@ -441,6 +653,7 @@ impl KernelDriver for ProcessKernelDriver {
         config_json: &'a str,
         generation: u64,
         revision: u64,
+        _linux_spec: Option<&'a LinuxDataPlaneSpec>,
     ) -> DriverFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut check = singbox_command(&self.binary()?);
@@ -705,6 +918,7 @@ impl KernelDriver for ExternalKernelDriver {
         config_json: &'a str,
         _generation: u64,
         _revision: u64,
+        _linux_spec: Option<&'a LinuxDataPlaneSpec>,
     ) -> DriverFuture<'a, Result<()>> {
         Box::pin(async {
             let config_json = config_json.to_owned();
@@ -1112,7 +1326,10 @@ mod tests {
             Arc::new(InvalidLibboxConfig),
         );
         let config_json = vless_config_json();
-        let validation = driver.check_config(&config_json, 1, 2).await.unwrap_err();
+        let validation = driver
+            .check_config(&config_json, 1, 2, None)
+            .await
+            .unwrap_err();
         assert_eq!(validation.to_string(), REDACTED_LIBBOX_MESSAGE);
         let start = driver
             .start(KernelStartRequest {
@@ -1121,6 +1338,7 @@ mod tests {
                 controller_secret: "",
                 suppress_kernel_output: false,
                 restoring: false,
+                linux_spec: None,
             })
             .await
             .unwrap_err();
@@ -1149,6 +1367,7 @@ mod tests {
                 controller_secret: "",
                 suppress_kernel_output: false,
                 restoring: false,
+                linux_spec: None,
             })
             .await
             .unwrap_err();
@@ -1170,6 +1389,7 @@ mod tests {
                 controller_secret: "",
                 suppress_kernel_output: false,
                 restoring: false,
+                linux_spec: None,
             })
             .await
             .unwrap_err();

@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 default = ["quickjs"]
 quickjs = ["surge-mitm/quickjs"]
+observability = ["dep:tracing-subscriber", "dep:zeroize"]
 
 [dependencies]
 anyhow.workspace = true
@@ -30,8 +31,13 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 url.workspace = true
+zeroize = { workspace = true, optional = true }
 zip.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

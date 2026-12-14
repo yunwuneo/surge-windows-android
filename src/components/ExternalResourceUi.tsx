@@ -8,6 +8,7 @@ import type { Tone } from "./ui/Tag";
 export interface ExternalResourceActions {
   nowMs: number;
   isAnySyncing: boolean;
+  writeDisabled?: boolean;
   isResourceSyncing: (id: string) => boolean;
   refreshAll: () => void;
   refreshByKind: (kinds: ExternalResourceKind[]) => void;
@@ -121,19 +122,69 @@ export function ExternalResourceTable({ items, actions, label }: {
   label: string;
 }) {
   return (
-    <Card className="overflow-x-auto">
-      <div role="table" aria-label={label} className="min-w-[576px] divide-y divide-separator">
-        <div role="row" className={cn(COLUMNS, "thead h-6 text-caption font-medium text-secondary")}>
-          <span role="columnheader">类型</span>
-          <span role="columnheader">来源</span>
-          <span role="columnheader" className={NUM}>条目</span>
-          <span role="columnheader" className={NUM}>周期</span>
-          <span role="columnheader">最近检查</span>
-          <span role="columnheader">状态</span>
-          <span role="columnheader" aria-label="刷新" />
+    <>
+      <Card className="hidden overflow-x-auto md:block">
+        <div role="table" aria-label={label} className="min-w-[576px] divide-y divide-separator">
+          <div role="row" className={cn(COLUMNS, "thead h-6 text-caption font-medium text-secondary")}>
+            <span role="columnheader">类型</span>
+            <span role="columnheader">来源</span>
+            <span role="columnheader" className={NUM}>条目</span>
+            <span role="columnheader" className={NUM}>周期</span>
+            <span role="columnheader">最近检查</span>
+            <span role="columnheader">状态</span>
+            <span role="columnheader" aria-label="刷新" />
+          </div>
+          {items.map((item) => <ExternalResourceRow key={item.id} item={item} actions={actions} />)}
         </div>
-        {items.map((item) => <ExternalResourceRow key={item.id} item={item} actions={actions} />)}
+      </Card>
+      <div className="space-y-2 md:hidden" aria-label={label}>
+        {items.map((item) => <ExternalResourceMobileCard key={item.id} item={item} actions={actions} />)}
       </div>
+    </>
+  );
+}
+
+function ExternalResourceMobileCard({ item, actions }: { item: ExternalResourceItem; actions: ExternalResourceActions }) {
+  const label = sanitizeRemoteUrl(item.displayLabel);
+  const kind = RESOURCE_KIND[item.kind];
+  const references = (item.kind === "policy-path" ? item.associatedGroups : item.associatedPolicies)
+    .map(sanitizeRemoteText)
+    .join("、");
+  const syncing = actions.isResourceSyncing(item.id);
+  const failed = item.status === "error" || item.status === "stale-fallback";
+  const error = item.lastError ? sanitizeRemoteText(item.lastError) : RESOURCE_STATUS[item.status].label;
+
+  return (
+    <Card className={cn("space-y-2 p-3 text-xs", item.status === "stale-fallback" && "border-orange/35", item.status === "error" && "border-red/35")}>
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Tag tone={kind.tone} mono>{kind.label}</Tag>
+            <ResourceStatusTag status={syncing ? "syncing" : item.status} />
+          </div>
+          <div className="font-mono text-xs break-all text-label">{label}</div>
+        </div>
+        <ResourceRefreshButton
+          variant="plain"
+          square
+          aria-label={`${syncing ? "正在刷新" : "刷新"} ${label}`}
+          disabled={actions.isAnySyncing || actions.writeDisabled}
+          syncing={syncing}
+          onClick={() => actions.refreshResource(item.id)}
+          className="min-h-11 min-w-11 shrink-0"
+        />
+      </div>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-secondary tabular-nums">
+        <span>{item.referenceCount} 处引用{references ? ` · ${references}` : ""}</span>
+        <span>条目 {item.entryCount ?? "—"}</span>
+        <span>周期 {formatInterval(item.updateIntervalSecs)}</span>
+        <ResourceCheckTime item={item} nowMs={actions.nowMs} />
+      </div>
+      {failed && (
+        <div className={cn("text-caption break-words", item.status === "error" ? "text-red-fg" : "text-orange-fg")}>
+          {error}{item.status === "stale-fallback" && " · 正在使用本地缓存"}
+        </div>
+      )}
     </Card>
   );
 }
@@ -166,7 +217,7 @@ function ExternalResourceRow({ item, actions }: { item: ExternalResourceItem; ac
             square
             aria-label={`${syncing ? "正在刷新" : "刷新"} ${label}`}
             title={syncing ? "正在刷新" : "刷新此资源"}
-            disabled={actions.isAnySyncing}
+            disabled={actions.isAnySyncing || actions.writeDisabled}
             syncing={syncing}
             onClick={() => actions.refreshResource(item.id)}
           />

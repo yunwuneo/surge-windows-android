@@ -1,0 +1,7 @@
+# Install as /usr/lib/sysusers.d/surge-server.conf.
+u surge-server - "Surge Linux Server" /var/lib/surge-server /usr/sbin/nologin
+u surge-net - "Surge Network Daemon" /var/lib/surge-net /usr/sbin/nologin
+u surge-web - "Surge Web Management" /var/lib/surge-web /usr/sbin/nologin
+g surge-net-ipc -
+m surge-net surge-net-ipc
+m surge-web surge-net-ipc

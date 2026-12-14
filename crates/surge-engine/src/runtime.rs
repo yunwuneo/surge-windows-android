@@ -1,9 +1,10 @@
 use crate::compiler::{
-    compile_to_singbox, is_reject_policy, parse_listen_port, CompileOptions, CompileTarget,
-    CompiledSingBoxPlan, OutboundMode,
+    compile_linux_server, compile_to_singbox, is_reject_policy, parse_listen_port, CompileOptions,
+    CompileTarget, CompiledSingBoxPlan, LinuxServerCompileOptions, OutboundMode,
 };
 use crate::driver::{
-    clash_authorization, local_clash_client, KernelDriver, KernelStartRequest, ProcessKernelDriver,
+    clash_authorization, local_clash_client, InlineModule, KernelDriver, KernelStartRequest,
+    LinuxDataPlaneSpec, LinuxMitmSpec, ProcessKernelDriver,
 };
 use crate::installer::{
     download_official_singbox, ensure_geoip_cn_srs, geoip_cn_srs_path, KernelStatus,
@@ -14,8 +15,8 @@ use crate::platform::{
 };
 use crate::remote_cache::{
     self, CacheError, ExternalResourceRefreshResult, ExternalResourceRefreshTrigger,
-    ExternalResourceSyncStatus, ExternalResourcesSnapshot, RefreshFilter, ResolvedResources,
-    Resources, StagedResource,
+    ExternalResourceSyncStatus, ExternalResourcesSnapshot, RefreshFilter, RemoteFetchProxy,
+    ResolvedResources, Resources, StagedResource,
 };
 use crate::telemetry::{
     CapturedBodyPayload, ClashConnectionsFrame, TelemetrySnapshot, TelemetryStore,
@@ -29,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -95,6 +96,16 @@ fn redact_compiled_private_keys(config: &mut Value) {
             }
         }
     }
+    if let Some(inbounds) = config.get_mut("inbounds").and_then(Value::as_array_mut) {
+        for inbound in inbounds {
+            if let Some(users) = inbound.get_mut("users").and_then(Value::as_array_mut) {
+                for user in users {
+                    redact(user, "username");
+                    redact(user, "password");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -102,7 +113,7 @@ mod android_tests;
 mod mitm;
 mod profiles;
 
-use mitm::{ActiveMitm, EngineTraceContext};
+use mitm::{ActiveMitm, ActiveMitmControl, EngineTraceContext};
 pub use mitm::{CaExportPayload, MitmCaInfo, MitmRuntimeStatus};
 pub use profiles::AppliedModuleRecord;
 use profiles::{ModuleManifest, RuntimePrefs};
@@ -180,6 +191,7 @@ struct StateData {
     base_conf: SurgeConfig,
     parsed_conf: SurgeConfig,
     applied_modules: Vec<AppliedModuleRecord>,
+    enabled_modules: Vec<InlineModule>,
     module_warnings: Vec<String>,
     remote_ruleset_paths: BTreeMap<String, PathBuf>,
     cached_rulesets: Arc<BTreeMap<String, CachedRuleSet>>,
@@ -235,6 +247,7 @@ struct EngineSupervisor {
     controller_addr: Option<String>,
     trace: Option<Arc<EngineTraceContext>>,
     config_json: Option<String>,
+    linux_spec: Option<LinuxDataPlaneSpec>,
 }
 
 struct EngineActivation {
@@ -251,6 +264,7 @@ impl EngineSupervisor {
         self.controller_addr = None;
         self.trace = None;
         self.config_json = None;
+        self.linux_spec = None;
         std::mem::take(&mut self.ws_tasks)
     }
 }
@@ -312,6 +326,10 @@ pub struct SurgeRuntime {
     ca_op_lock: Arc<parking_lot::Mutex<()>>,
     persistent_store: Arc<PersistentStore>,
     script_logs: Arc<ScriptLogStore>,
+    extra_blocked_ports: Arc<RwLock<Vec<u16>>>,
+    extra_blocked_ips: Arc<RwLock<Vec<IpAddr>>>,
+    mandatory_mitm_exclusions: RwLock<Vec<String>>,
+    active_mitm_control: RwLock<Option<ActiveMitmControl>>,
 }
 
 impl SurgeRuntime {
@@ -337,7 +355,10 @@ impl SurgeRuntime {
         platform: Arc<dyn PlatformNetworkHooks>,
         driver: Arc<dyn KernelDriver>,
     ) -> Result<Arc<Self>> {
-        let persist_runtime_prefs = matches!(driver.compile_target(), CompileTarget::Desktop);
+        let persist_runtime_prefs = matches!(
+            driver.compile_target(),
+            CompileTarget::Desktop | CompileTarget::LinuxServer
+        );
         Self::initialize(
             data_dir,
             default_conf_text,
@@ -451,11 +472,23 @@ impl SurgeRuntime {
         let mut last_error = persistent_store.recovery_warning().map(str::to_owned);
         if driver.is_stopped_at_initialization() {
             if let Err(error) = SystemProxyGuard::restore(&data_dir, platform.as_ref()) {
-                append_runtime_error(&mut last_error, format!("恢复系统代理失败: {error:#}"));
+                let reason = format!("恢复系统代理失败: {error:#}");
+                let redacted = if controller_secret.is_empty() {
+                    reason.clone()
+                } else {
+                    reason.replace(&controller_secret, "<redacted>")
+                };
+                tracing::error!(
+                    log_type = "exception",
+                    error = %redacted,
+                    "Failed to restore system proxy during initialization"
+                );
+                append_runtime_error(&mut last_error, redacted);
             }
         }
 
         let applied_modules = modules.records(&data_dir);
+        let enabled_modules = modules.inline_modules(&data_dir);
         Ok(Arc::new(Self {
             data_dir,
             profiles_dir,
@@ -469,6 +502,7 @@ impl SurgeRuntime {
                 base_conf,
                 parsed_conf,
                 applied_modules,
+                enabled_modules,
                 module_warnings,
                 remote_ruleset_paths,
                 cached_rulesets: Arc::new(cached_rulesets),
@@ -505,11 +539,133 @@ impl SurgeRuntime {
             ca_op_lock: Arc::new(parking_lot::Mutex::new(())),
             persistent_store,
             script_logs: Arc::new(ScriptLogStore::default()),
+            extra_blocked_ports: Arc::new(RwLock::new(Vec::new())),
+            extra_blocked_ips: Arc::new(RwLock::new(Vec::new())),
+            mandatory_mitm_exclusions: RwLock::new(Vec::new()),
+            active_mitm_control: RwLock::new(None),
         }))
+    }
+
+    pub(crate) fn remote_fetch_guard(&self) -> remote_cache::RemoteFetchGuard {
+        remote_cache::RemoteFetchGuard::new(
+            Arc::clone(&self.extra_blocked_ips),
+            Arc::clone(&self.extra_blocked_ports),
+        )
+    }
+
+    pub(crate) fn effective_mitm_exclusions(&self) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        out.insert("-localhost:0".to_owned());
+        out.insert("-*.localhost:0".to_owned());
+        out.insert("-127.0.0.1:0".to_owned());
+        out.insert("-[::1]:0".to_owned());
+        out.insert("-0.0.0.0:0".to_owned());
+        out.insert("-[::]:0".to_owned());
+        for ip in self.extra_blocked_ips.read().iter() {
+            let canon = ip.to_canonical();
+            if !canon.is_unspecified() {
+                match canon {
+                    IpAddr::V4(v4) => {
+                        out.insert(format!("-{v4}:0"));
+                    }
+                    IpAddr::V6(v6) => {
+                        out.insert(format!("-[{v6}]:0"));
+                    }
+                }
+            }
+        }
+        for raw in self.mandatory_mitm_exclusions.read().iter() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let body = trimmed.strip_prefix('-').unwrap_or(trimmed).trim();
+            if body.is_empty() || body == "*" {
+                continue;
+            }
+            if body.contains(':') && !body.starts_with('[') && body.parse::<IpAddr>().is_ok() {
+                out.insert(format!("-[{body}]:0"));
+            } else if body.ends_with(":0") {
+                out.insert(format!("-{body}"));
+            } else {
+                out.insert(format!("-{body}:0"));
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    pub(crate) fn apply_mandatory_mitm_exclusions(&self, config: &SurgeConfig) -> SurgeConfig {
+        let mut effective = config.clone();
+        for entry in self.effective_mitm_exclusions() {
+            if !effective.mitm.hostnames.contains(&entry) {
+                effective.mitm.hostnames.push(entry);
+            }
+        }
+        effective
+    }
+
+    fn refresh_running_mitm_guards(&self) {
+        let Some(control) = self.active_mitm_control.read().clone() else {
+            return;
+        };
+        let extra_ports = self.extra_blocked_ports.read().clone();
+        let extra_ips = self.extra_blocked_ips.read().clone();
+        control
+            .handle
+            .set_extra_blocked_endpoints(extra_ports.clone(), extra_ips.clone());
+        let mut merged_ports = control.base_blocked_ports.clone();
+        for port in extra_ports {
+            if !merged_ports.contains(&port) {
+                merged_ports.push(port);
+            }
+        }
+        control.executor.set_blocked_ports(merged_ports);
+        control.executor.set_blocked_ips(extra_ips);
+        if control.enforce_mandatory_exclusions {
+            let effective = self.apply_mandatory_mitm_exclusions(&control.base_config);
+            if let Ok(plan) = surge_mitm::CompiledMitmPlan::new(&effective) {
+                control.handle.update_plan(Arc::new(plan));
+            }
+        }
+    }
+
+    /// Dynamically configure additional internal/management ports and host LAN IPs blocked
+    /// from MITM loopback forwarding, remote resource fetches, and QuickJS `$httpClient`.
+    /// Immediately hot-updates any running MITM bridge and script executor.
+    pub fn set_extra_blocked_endpoints(&self, ports: Vec<u16>, ips: Vec<IpAddr>) {
+        *self.extra_blocked_ports.write() = ports;
+        *self.extra_blocked_ips.write() = ips.into_iter().map(|ip| ip.to_canonical()).collect();
+        self.refresh_running_mitm_guards();
+    }
+
+    /// Dynamically configure mandatory, port-independent MITM management-plane exclusions
+    /// and hot-update any running MITM plan.
+    pub fn set_mandatory_mitm_exclusions(&self, exclusions: Vec<String>) {
+        *self.mandatory_mitm_exclusions.write() = exclusions;
+        self.refresh_running_mitm_guards();
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn profile_revision(&self) -> u64 {
+        self.state.read().profile_revision
+    }
+
+    pub fn active_profile_name(&self) -> String {
+        self.state.read().active_profile_name.clone()
+    }
+
+    pub fn export_profile_redacted(&self, profile_name: &str) -> Result<String> {
+        validate_profile_name(profile_name)?;
+        anyhow::ensure!(has_conf_suffix(profile_name), "配置文件必须以 .conf 结尾");
+        let name = profiles::profile_name_on_disk(&self.profiles_dir, profile_name)?;
+        let path = self.profiles_dir.join(&name);
+        anyhow::ensure!(profile_file_exists(&path)?, "配置文件不存在");
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("读取配置文件 {} 失败", path.display()))?;
+        Ok(redact_mitm_ca_values(&raw))
     }
 
     pub async fn set_http_capture_enabled(&self, enabled: bool) -> RuntimeStatus {
@@ -729,6 +885,7 @@ impl SurgeRuntime {
             return runtime.refresh_result(trigger, &[], false, None);
         }
         let data_dir = runtime.data_dir.clone();
+        let fetch_guard = runtime.remote_fetch_guard();
         let progress = RefreshProgress {
             runtime: owner.clone(),
             generation,
@@ -743,10 +900,24 @@ impl SurgeRuntime {
                 return cancelled_refresh(&owner, trigger);
             }
             staged = futures_util::stream::iter(resources)
-                .map(|resource| remote_cache::fetch(&data_dir, resource, force, async {
-                    let runtime = owner.upgrade()?;
-                    runtime.mixed_port_for_remote_fetch().await
-                }))
+                .map(|resource| {
+                    let guard = fetch_guard.clone();
+                    let data_dir = data_dir.clone();
+                    let owner = owner.clone();
+                    async move {
+                        remote_cache::fetch_with_guard(
+                            &data_dir,
+                            resource,
+                            force,
+                            async {
+                                let runtime = owner.upgrade()?;
+                                runtime.remote_fetch_proxy().await
+                            },
+                            &guard,
+                        )
+                        .await
+                    }
+                })
                 .buffer_unordered(8)
                 .collect() => staged,
         };
@@ -799,7 +970,7 @@ impl SurgeRuntime {
         if staged.iter().any(StagedResource::needs_resolution) {
             let running = self.engine_is_running().await;
             let tun_fd = self.supervisor.lock().await.tun_fd;
-            let (resolved, opts, activation, enabled) = {
+            let (resolved, opts, activation, enabled, raw_conf, enabled_modules, merged_resources) = {
                 let state = self.state.read();
                 let mut resources = state.in_memory_resource_meta.clone();
                 for update in &staged {
@@ -819,7 +990,15 @@ impl SurgeRuntime {
                     revision: state.profile_revision + 1,
                     generation: state.config_generation,
                 };
-                (resolved, opts, Arc::new(activation), state.mitm_enabled)
+                (
+                    resolved,
+                    opts,
+                    Arc::new(activation),
+                    state.mitm_enabled,
+                    state.raw_conf.clone(),
+                    state.enabled_modules.clone(),
+                    resources,
+                )
             };
             let requires_restart = staged.iter().any(|update| {
                 update.content_changed
@@ -837,11 +1016,25 @@ impl SurgeRuntime {
                         )
                         .await?;
                     opts.mitm = mitm.as_ref().map(|active| active.bridge.clone());
-                    let plan = compile_to_singbox(&resolved.config, &opts);
+                    let linux_spec = self.build_linux_data_plane_spec(
+                        &raw_conf,
+                        &enabled_modules,
+                        &merged_resources,
+                        &resolved.config,
+                        &opts,
+                        activation.revision,
+                        initial.config_generation,
+                    );
+                    let plan = compile_for_runtime(&resolved.config, &opts);
                     let config_json = serde_json::to_string_pretty(&plan.config_json)?;
                     if let Err(error) = self
                         .driver
-                        .check_config(&config_json, initial.config_generation, activation.revision)
+                        .check_config(
+                            &config_json,
+                            initial.config_generation,
+                            activation.revision,
+                            linux_spec.as_ref(),
+                        )
                         .await
                     {
                         if let Some(mitm) = mitm {
@@ -853,6 +1046,7 @@ impl SurgeRuntime {
                         plan,
                         config_json,
                         tun_fd,
+                        linux_spec,
                         EngineActivation {
                             trace: activation,
                             mitm,
@@ -868,8 +1062,13 @@ impl SurgeRuntime {
                     result = check => match result {
                         Ok(validated) => replacement = Some(validated),
                         Err(error) => {
-                            self.state.write().last_error =
-                                Some(self.redact_controller_secret(format!("{error:#}")));
+                            let reason = self.redact_controller_secret(format!("{error:#}"));
+                            tracing::warn!(
+                                log_type = "runtime",
+                                error = %reason,
+                                "External resource candidate config check failed"
+                            );
+                            self.state.write().last_error = Some(reason);
                             reload_error = Some(CacheError::CheckFailed.message().to_string());
                             for update in staged.iter_mut().filter(|update| update.content_changed) {
                                 update.reject(CacheError::CheckFailed);
@@ -908,10 +1107,10 @@ impl SurgeRuntime {
             reload_error = Some(CacheError::CacheWrite.message().to_string());
         }
         let mut reloaded_controller = None;
-        if let Some((plan, config_json, tun_fd, activation)) = replacement {
+        if let Some((plan, config_json, tun_fd, linux_spec, activation)) = replacement {
             if self.engine_is_running().await {
                 match self
-                    .run_checked(&plan, &config_json, tun_fd, Some(activation))
+                    .run_checked(&plan, &config_json, tun_fd, linux_spec, Some(activation))
                     .await
                 {
                     Ok(()) => reloaded_controller = Some(plan.controller_addr),
@@ -1083,8 +1282,9 @@ impl SurgeRuntime {
     }
 
     pub fn record_last_error(&self, reason: String) {
-        let reason = self.redact_controller_secret(reason);
-        append_runtime_error(&mut self.state.write().last_error, reason);
+        let redacted = self.redact_controller_secret(reason);
+        tracing::error!(log_type = "exception", error = %redacted, "Runtime error recorded");
+        append_runtime_error(&mut self.state.write().last_error, redacted);
     }
 
     pub fn list_profiles(&self) -> Vec<String> {
@@ -1096,7 +1296,7 @@ impl SurgeRuntime {
         let mut opts = self.build_compile_opts(&guard, None);
         opts.redact_controller_secret_for_preview = !self.controller_secret.is_empty();
         opts.mitm = guard.mitm_preview.clone();
-        let mut plan = compile_to_singbox(&guard.parsed_conf, &opts);
+        let mut plan = compile_for_runtime(&guard.parsed_conf, &opts);
         redact_compiled_private_keys(&mut plan.config_json);
         let pretty_json = serde_json::to_string_pretty(&plan.config_json).unwrap_or_default();
 
@@ -1115,6 +1315,52 @@ impl SurgeRuntime {
             compiler_warnings,
             profile_revision: guard.profile_revision,
         }
+    }
+
+    /// Atomically returns the redacted `ProfileSummary` alongside a `LinuxValidationReport`
+    /// evaluated against the unredacted in-memory `SurgeConfig` so valid credentialed nodes
+    /// are never falsely flagged as skipped or invalid.
+    pub fn current_linux_profile_summary_and_validation(
+        &self,
+        linux_opts: &crate::compiler::LinuxServerCompileOptions,
+    ) -> (ProfileSummary, crate::compiler::LinuxValidationReport) {
+        let guard = self.state.read();
+        let mut opts = self.build_compile_opts(&guard, None);
+        opts.redact_controller_secret_for_preview = !self.controller_secret.is_empty();
+        opts.mitm = guard.mitm_preview.clone();
+        let mut plan = compile_for_runtime(&guard.parsed_conf, &opts);
+        redact_compiled_private_keys(&mut plan.config_json);
+        let pretty_json = serde_json::to_string_pretty(&plan.config_json).unwrap_or_default();
+
+        let mut val_opts = opts.clone();
+        val_opts.target = CompileTarget::LinuxServer;
+        val_opts.redact_controller_secret_for_preview = false;
+        val_opts.mitm = None;
+        if val_opts.controller_secret.trim().is_empty() {
+            val_opts.controller_secret = "preview-placeholder".to_owned();
+        }
+        let report = crate::compiler::validate_linux_server_profile(
+            &guard.parsed_conf,
+            &val_opts,
+            linux_opts,
+        );
+
+        let mut compiler_warnings = guard.module_warnings.clone();
+        compiler_warnings.extend(plan.warnings);
+        let mut parsed = guard.parsed_conf.clone();
+        for node in &mut parsed.proxies {
+            node.params
+                .retain(|key, _| !ProxyNode::is_sensitive_param(key));
+        }
+        let summary = ProfileSummary {
+            name: guard.active_profile_name.clone(),
+            raw_content: redact_mitm_ca_values(&guard.raw_conf),
+            parsed,
+            compiled_singbox_json: pretty_json,
+            compiler_warnings,
+            profile_revision: guard.profile_revision,
+        };
+        (summary, report)
     }
 
     pub async fn save_and_apply_profile(
@@ -1163,6 +1409,7 @@ impl SurgeRuntime {
         base: SurgeConfig,
         profile: (String, String),
         applied_modules: Vec<AppliedModuleRecord>,
+        enabled_modules: Vec<InlineModule>,
         module_warnings: Vec<String>,
         reason: &str,
     ) -> Result<ProfileSummary> {
@@ -1177,6 +1424,7 @@ impl SurgeRuntime {
             let mut state = self.state.write();
             (state.active_profile_name, state.raw_conf) = profile;
             state.applied_modules = applied_modules;
+            state.enabled_modules = enabled_modules;
             state.module_warnings = module_warnings;
             state.mixed_port = parse_listen_port(&base.general.http_listen, 6152);
             state.socks_port = Some(parse_listen_port(&base.general.socks5_listen, 6153));
@@ -1229,13 +1477,23 @@ impl SurgeRuntime {
                     self.scheduler.send_modify(|_| {});
                     if let Err(rollback) = self.load_engine_locked().await {
                         let _ = self.stop_engine_internal(true).await;
-                        let reason = format!(
+                        let reason = self.redact_controller_secret(format!(
                             "同步系统代理失败: {error:#}；恢复上一份内核配置失败: {rollback:#}"
+                        ));
+                        tracing::error!(
+                            log_type = "exception",
+                            error = %reason,
+                            "Failed to sync system proxy and roll back kernel config"
                         );
                         self.state.write().last_error = Some(reason.clone());
                         anyhow::bail!(reason);
                     }
-                    let reason = format!("同步系统代理失败: {error:#}");
+                    let reason = self.redact_controller_secret(format!("同步系统代理失败: {error:#}"));
+                    tracing::error!(
+                        log_type = "exception",
+                        error = %reason,
+                        "Failed to sync system proxy after profile change"
+                    );
                     self.state.write().last_error = Some(reason.clone());
                     anyhow::bail!(reason);
                 }
@@ -1373,6 +1631,55 @@ impl SurgeRuntime {
             .flatten()
     }
 
+    async fn remote_fetch_proxy(&self) -> Option<RemoteFetchProxy> {
+        let port = self.mixed_port_for_remote_fetch().await?;
+        Some(
+            self.driver
+                .internal_fetch_proxy()
+                .unwrap_or_else(|| RemoteFetchProxy::unauthenticated(port)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_linux_data_plane_spec(
+        &self,
+        raw_conf: &str,
+        enabled_modules: &[InlineModule],
+        resources: &Resources,
+        parsed_conf: &SurgeConfig,
+        opts: &CompileOptions,
+        profile_revision: u64,
+        config_generation: u64,
+    ) -> Option<LinuxDataPlaneSpec> {
+        if self.driver.compile_target() != &CompileTarget::LinuxServer {
+            return None;
+        }
+        let (inline_rule_sets, policy_path_lists) =
+            remote_cache::export_linux_inline_resources(resources);
+        let use_geoip_cn = parsed_conf
+            .rules
+            .iter()
+            .any(|rule| rule.kind == RuleKind::GeoIp && rule.pattern.eq_ignore_ascii_case("CN"));
+        Some(LinuxDataPlaneSpec {
+            profile_text: raw_conf.to_owned(),
+            applied_modules: enabled_modules.to_vec(),
+            policy_path_lists,
+            inline_rule_sets,
+            use_geoip_cn,
+            outbound_mode: opts.outbound_mode,
+            selected_policies: opts.selected_policies.clone(),
+            local_tun_enabled: opts.tun_enabled,
+            mixed_port: opts.mixed_port,
+            socks_port: opts.socks_port,
+            controller_addr: opts.controller_addr.clone(),
+            controller_secret: opts.controller_secret.clone(),
+            mitm: opts.mitm.as_ref().map(LinuxMitmSpec::from),
+            mandatory_mitm_exclusions: self.effective_mitm_exclusions(),
+            profile_revision,
+            config_generation,
+        })
+    }
+
     async fn load_engine_locked(&self) -> Result<()> {
         self.driver.ensure_available()?;
         let tun = {
@@ -1394,7 +1701,16 @@ impl SurgeRuntime {
         } else {
             None
         };
-        let (mut opts, trace, generation, mut sources, enabled) = {
+        let (
+            mut opts,
+            trace,
+            generation,
+            mut sources,
+            enabled,
+            raw_conf,
+            enabled_modules,
+            resources,
+        ) = {
             let state = self.state.read();
             (
                 self.build_compile_opts(&state, tun_fd),
@@ -1402,6 +1718,9 @@ impl SurgeRuntime {
                 state.config_generation,
                 state.resolved_scripts.clone(),
                 state.mitm_enabled,
+                state.raw_conf.clone(),
+                state.enabled_modules.clone(),
+                state.in_memory_resource_meta.clone(),
             )
         };
         sources.retain(|path, _| path.starts_with("http://") || path.starts_with("https://"));
@@ -1411,17 +1730,36 @@ impl SurgeRuntime {
         ));
         let mitm = self.prepare_mitm(enabled, &trace, sources, &opts).await?;
         opts.mitm = mitm.as_ref().map(|active| active.bridge.clone());
-        let plan = compile_to_singbox(&trace.config, &opts);
+        let linux_spec = self.build_linux_data_plane_spec(
+            &raw_conf,
+            &enabled_modules,
+            &resources,
+            &trace.config,
+            &opts,
+            trace.revision,
+            generation,
+        );
+        let plan = compile_for_runtime(&trace.config, &opts);
         let config_json = serde_json::to_string_pretty(&plan.config_json)?;
         if let Err(error) = self
             .driver
-            .check_config(&config_json, generation, trace.revision)
+            .check_config(
+                &config_json,
+                generation,
+                trace.revision,
+                linux_spec.as_ref(),
+            )
             .await
         {
             if let Some(mitm) = mitm {
                 mitm.handle.shutdown().await;
             }
             let reason = self.redact_controller_secret(format!("{error:#}"));
+            tracing::warn!(
+                log_type = "runtime",
+                error = %reason,
+                "sing-box config check failed"
+            );
             self.state.write().last_error = Some(reason.clone());
             anyhow::bail!(reason);
         }
@@ -1429,6 +1767,7 @@ impl SurgeRuntime {
             &plan,
             &config_json,
             tun_fd,
+            linux_spec,
             Some(EngineActivation { trace, mitm }),
         )
         .await?;
@@ -1441,6 +1780,7 @@ impl SurgeRuntime {
         plan: &CompiledSingBoxPlan,
         config_json: &str,
         tun_fd: Option<i32>,
+        linux_spec: Option<LinuxDataPlaneSpec>,
         activation: Option<EngineActivation>,
     ) -> Result<()> {
         let (mixed_port, outbound_mode, controller_addr) = {
@@ -1464,6 +1804,7 @@ impl SurgeRuntime {
                         sup.active_outbound_tags.clone(),
                         sup.controller_addr.clone(),
                         sup.trace.clone(),
+                        sup.linux_spec.clone(),
                     )
                 })
             } else {
@@ -1491,6 +1832,7 @@ impl SurgeRuntime {
                     .as_ref()
                     .is_some_and(|activation| activation.mitm.is_some()),
                 restoring: false,
+                linux_spec: linux_spec.as_ref(),
             })
             .await;
         match start {
@@ -1508,9 +1850,12 @@ impl SurgeRuntime {
                     sup.active_outbound_tags
                         .clone_from(&plan.active_outbound_tags);
                     sup.config_json = Some(config_json.to_owned());
+                    sup.linux_spec = linux_spec;
                     sup.controller_addr = Some(plan.controller_addr.clone());
                     sup.trace = Some(activation.trace);
                     let old = std::mem::replace(&mut sup.mitm, activation.mitm);
+                    *self.active_mitm_control.write() =
+                        sup.mitm.as_ref().map(|active| active.control.clone());
                     (old, sup.mitm.as_ref().map(ActiveMitm::preview))
                 };
                 let should_emit = old_mitm.is_some() || preview.is_some();
@@ -1540,6 +1885,7 @@ impl SurgeRuntime {
                     tags,
                     previous_controller,
                     trace,
+                    previous_linux_spec,
                 )) = previous
                 {
                     let baseline = self
@@ -1558,6 +1904,7 @@ impl SurgeRuntime {
                             controller_secret: &self.controller_secret,
                             suppress_kernel_output: baseline.is_some(),
                             restoring: true,
+                            linux_spec: previous_linux_spec.as_ref(),
                         })
                         .await;
                     if restore.is_ok() {
@@ -1570,6 +1917,7 @@ impl SurgeRuntime {
                         sup.controller_addr = Some(controller.clone());
                         sup.trace = trace;
                         sup.config_json = Some(config);
+                        sup.linux_spec = previous_linux_spec;
                         if let (Some(mitm), Some(baseline)) = (sup.mitm.as_mut(), baseline) {
                             mitm.traffic_baseline = baseline;
                         }
@@ -1584,6 +1932,11 @@ impl SurgeRuntime {
                 };
                 let reason = self.redact_controller_secret(format!("{context}: {error:#}"));
                 if restored {
+                    tracing::error!(
+                        log_type = "exception",
+                        error = %reason,
+                        "sing-box start or reload failed; restored previous config"
+                    );
                     self.state.write().last_error = Some(reason.clone());
                 } else {
                     self.clean_up_stopped_engine(true, Some(reason.clone()))
@@ -1611,7 +1964,9 @@ impl SurgeRuntime {
         self.cancel_delay_tests();
         let (tasks, mitm) = {
             let mut sup = self.supervisor.lock().await;
-            (sup.clear_engine(), sup.mitm.take())
+            let cleared = (sup.clear_engine(), sup.mitm.take());
+            *self.active_mitm_control.write() = None;
+            cleared
         };
         stop_subscribers(tasks).await;
         if let Some(active) = mitm {
@@ -1620,6 +1975,12 @@ impl SurgeRuntime {
             self.emit_mitm_status();
         }
         if let Some(reason) = reason {
+            let reason = self.redact_controller_secret(reason);
+            tracing::error!(
+                log_type = "exception",
+                error = %reason,
+                "Proxy engine stopped with error"
+            );
             self.state.write().last_error = Some(reason);
         }
         if disable_sys_proxy {
@@ -1634,10 +1995,13 @@ impl SurgeRuntime {
 
     fn restore_system_proxy(&self) {
         if let Err(error) = SystemProxyGuard::restore(&self.data_dir, self.platform.as_ref()) {
-            append_runtime_error(
-                &mut self.state.write().last_error,
-                format!("恢复系统代理失败: {error:#}"),
+            let reason = self.redact_controller_secret(format!("恢复系统代理失败: {error:#}"));
+            tracing::error!(
+                log_type = "exception",
+                error = %reason,
+                "Failed to restore system proxy"
             );
+            append_runtime_error(&mut self.state.write().last_error, reason);
         }
     }
 
@@ -1751,8 +2115,20 @@ impl SurgeRuntime {
             } else {
                 policy_name
             };
+            let is_linux_server = self.driver.compile_target() == &CompileTarget::LinuxServer;
+            let compiled_plan = if group_name == "GLOBAL" || is_linux_server {
+                Some(compile_to_singbox(
+                    config,
+                    &self.build_compile_opts(&state, None),
+                ))
+            } else {
+                None
+            };
+            let compiled_tags: Option<std::collections::BTreeSet<String>> = compiled_plan
+                .as_ref()
+                .map(|plan| plan.active_outbound_tags.iter().cloned().collect());
             let global_default = if group_name == "GLOBAL" {
-                let plan = compile_to_singbox(config, &self.build_compile_opts(&state, None));
+                let plan = compiled_plan.as_ref().expect("GLOBAL compiled plan");
                 anyhow::ensure!(
                     plan.active_outbound_tags.iter().any(|tag| tag == target) && target != "GLOBAL",
                     "GLOBAL 策略不存在"
@@ -1772,7 +2148,24 @@ impl SurgeRuntime {
                         .any(|group| group.name == group_name),
                     "策略组不存在"
                 );
-                None
+                if is_linux_server && !is_reject_policy(target) {
+                    anyhow::ensure!(
+                        target.eq_ignore_ascii_case("DIRECT")
+                            || compiled_tags
+                                .as_ref()
+                                .is_some_and(|tags| tags.contains(target)),
+                        "所选策略节点未编译或当前不可用"
+                    );
+                }
+                compiled_plan.as_ref().and_then(|plan| {
+                    plan.config_json["outbounds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|outbound| outbound["tag"] == "GLOBAL")
+                        .and_then(|outbound| outbound["default"].as_str())
+                        .map(str::to_owned)
+                })
             };
             let mut preferences = previous.0.clone();
             preferences.insert(group_name.to_owned(), policy_name.to_owned());
@@ -1791,7 +2184,30 @@ impl SurgeRuntime {
                     .last()
                     .is_some_and(|leaf| is_reject_policy(leaf))
             };
-            let reload = reject_leaf(&previous.1) || reject_leaf(&selected);
+            let direct_leaf = |selections: &BTreeMap<String, String>| {
+                let root = if group_name == "GLOBAL" {
+                    selections
+                        .get(group_name)
+                        .map(String::as_str)
+                        .or(global_default.as_deref())
+                        .unwrap_or("DIRECT")
+                } else {
+                    group_name
+                };
+                surge_conf::resolve_policy_chain(config, root, selections)
+                    .last()
+                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case("DIRECT"))
+                    || crate::compiler::policy_can_auto_direct(
+                        config,
+                        root,
+                        selections,
+                        global_default.as_deref(),
+                        compiled_tags.as_ref(),
+                    )
+            };
+            let reload = reject_leaf(&previous.1)
+                || reject_leaf(&selected)
+                || (is_linux_server && (direct_leaf(&previous.1) || direct_leaf(&selected)));
             (
                 previous,
                 selected,
@@ -2101,6 +2517,20 @@ impl Drop for SurgeRuntime {
         }
         self.driver.shutdown_sync();
         self.restore_system_proxy();
+    }
+}
+
+fn compile_for_runtime(config: &SurgeConfig, opts: &CompileOptions) -> CompiledSingBoxPlan {
+    if opts.target == CompileTarget::LinuxServer {
+        let linux_opts = LinuxServerCompileOptions {
+            allow_mitm: true,
+            redact_secrets_for_preview: opts.redact_controller_secret_for_preview,
+            ..Default::default()
+        };
+        compile_linux_server(config, opts, &linux_opts)
+            .unwrap_or_else(|_| compile_to_singbox(config, opts))
+    } else {
+        compile_to_singbox(config, opts)
     }
 }
 
@@ -3029,7 +3459,7 @@ mod tests {
                 singbox_command(&path.with_extension("missing-executable"))
             }
         });
-        let result = runtime.run_checked(&plan, "{}", None, None).await;
+        let result = runtime.run_checked(&plan, "{}", None, None, None).await;
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(config_path).unwrap(), previous);
         assert!(runtime.engine_is_running().await);
@@ -3052,7 +3482,10 @@ mod tests {
             &CompileOptions::default(),
         );
         driver.set_run_command(|path| singbox_command(&path.with_extension("missing-executable")));
-        assert!(runtime.run_checked(&plan, "{}", None, None).await.is_err());
+        assert!(runtime
+            .run_checked(&plan, "{}", None, None, None)
+            .await
+            .is_err());
         assert!(!runtime.platform.get_system_proxy().unwrap().enabled);
 
         let previous = r#"{"previous":true}"#;
@@ -3061,7 +3494,10 @@ mod tests {
         runtime.supervisor.lock().await.config_json = Some(previous.to_owned());
         own_test_proxy(&runtime);
         runtime.telemetry.record_traffic_rate(100, 100);
-        assert!(runtime.run_checked(&plan, "{}", None, None).await.is_err());
+        assert!(runtime
+            .run_checked(&plan, "{}", None, None, None)
+            .await
+            .is_err());
         assert!(!runtime.platform.get_system_proxy().unwrap().enabled);
         assert!(!runtime.engine_is_running().await);
         assert_eq!(runtime.telemetry_snapshot().upload_bps, 0);
@@ -4166,5 +4602,311 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    struct MockLinuxNetdDriver {
+        running: parking_lot::Mutex<bool>,
+        checked_specs: parking_lot::Mutex<Vec<LinuxDataPlaneSpec>>,
+        started_specs: parking_lot::Mutex<Vec<LinuxDataPlaneSpec>>,
+        fail_next_start: AtomicBool,
+    }
+
+    impl MockLinuxNetdDriver {
+        fn new() -> Self {
+            Self {
+                running: parking_lot::Mutex::new(false),
+                checked_specs: parking_lot::Mutex::new(Vec::new()),
+                started_specs: parking_lot::Mutex::new(Vec::new()),
+                fail_next_start: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl KernelDriver for MockLinuxNetdDriver {
+        fn compile_target(&self) -> &CompileTarget {
+            &CompileTarget::LinuxServer
+        }
+
+        fn probe_status(&self) -> crate::DriverFuture<'_, KernelStatus> {
+            Box::pin(async {
+                KernelStatus {
+                    installed: true,
+                    binary_path: None,
+                    version: Some("1.14.7".into()),
+                    geoip_srs_installed: false,
+                }
+            })
+        }
+
+        fn check_config<'a>(
+            &'a self,
+            _config_json: &'a str,
+            _generation: u64,
+            _revision: u64,
+            linux_spec: Option<&'a LinuxDataPlaneSpec>,
+        ) -> crate::DriverFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let spec = linux_spec.context("LinuxServer driver requires LinuxDataPlaneSpec")?;
+                spec.validate_limits()?;
+                self.checked_specs.lock().push(spec.clone());
+                Ok(())
+            })
+        }
+
+        fn start<'a>(
+            &'a self,
+            request: KernelStartRequest<'a>,
+        ) -> crate::DriverFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let spec = request
+                    .linux_spec
+                    .context("LinuxServer start requires LinuxDataPlaneSpec")?;
+                if self.fail_next_start.swap(false, Ordering::SeqCst) {
+                    anyhow::bail!("simulated netd apply failure");
+                }
+                self.started_specs.lock().push(spec.clone());
+                *self.running.lock() = true;
+                Ok(())
+            })
+        }
+
+        fn stop(&self) -> crate::DriverFuture<'_, Result<()>> {
+            Box::pin(async {
+                *self.running.lock() = false;
+                Ok(())
+            })
+        }
+
+        fn running_state(&self) -> crate::DriverFuture<'_, crate::KernelRunningState> {
+            Box::pin(async {
+                crate::KernelRunningState {
+                    running: *self.running.lock(),
+                    last_exit_error: None,
+                }
+            })
+        }
+
+        fn supports_kernel_install(&self) -> bool {
+            false
+        }
+
+        fn internal_fetch_proxy(&self) -> Option<RemoteFetchProxy> {
+            Some(RemoteFetchProxy::authenticated(
+                6154,
+                "internal-u".into(),
+                "internal-p".into(),
+            ))
+        }
+
+        fn shutdown_sync(&self) {
+            *self.running.lock() = false;
+        }
+    }
+
+    #[tokio::test]
+    async fn linux_server_runtime_persists_prefs_passes_typed_spec_and_rolls_back() {
+        let data = tempfile::tempdir().unwrap();
+        let driver = Arc::new(MockLinuxNetdDriver::new());
+        let runtime = SurgeRuntime::with_platform_and_driver(
+            data.path().to_path_buf(),
+            "[Proxy]\nRelay = socks5, 198.51.100.1, 1080\n[Proxy Group]\nMain = select, Relay, DIRECT\n[Rule]\nFINAL,Main\n",
+            SurgeRuntimeOptions {
+                controller_addr: Some("127.0.0.1:0".into()),
+                ..Default::default()
+            },
+            Arc::new(TestProxy::default()),
+            driver.clone(),
+        )
+        .unwrap();
+        runtime.set_extra_blocked_endpoints(vec![8443], Vec::new());
+
+        assert!(runtime.start_engine().await.unwrap().engine_running);
+        assert_eq!(driver.checked_specs.lock().len(), 1);
+        assert_eq!(driver.started_specs.lock().len(), 1);
+        let first_spec = driver.started_specs.lock()[0].clone();
+        assert_eq!(first_spec.outbound_mode, OutboundMode::Rule);
+        assert!(first_spec.build_surge_config().is_ok());
+
+        // Remote fetch proxy should use driver's authenticated internal-fetch-in
+        let fetch_proxy = runtime.remote_fetch_proxy().await.unwrap();
+        assert_eq!(fetch_proxy.port, 6154);
+        assert_eq!(
+            fetch_proxy.credentials,
+            Some(("internal-u".into(), "internal-p".into()))
+        );
+
+        // Save a new profile + switch outbound mode, then verify persistence across restart
+        runtime
+            .save_and_apply_profile("server.conf", "[Rule]\nFINAL,DIRECT\n")
+            .await
+            .unwrap();
+        runtime
+            .set_outbound_mode(OutboundMode::Global)
+            .await
+            .unwrap();
+
+        // Simulate a failed reload and ensure rollback passes the previous typed LinuxDataPlaneSpec
+        driver.fail_next_start.store(true, Ordering::SeqCst);
+        assert!(runtime.set_outbound_mode(OutboundMode::Rule).await.is_err());
+        assert_eq!(runtime.status().await.outbound_mode, OutboundMode::Global);
+        let last_restored = driver.started_specs.lock().last().unwrap().clone();
+        assert_eq!(last_restored.outbound_mode, OutboundMode::Global);
+
+        runtime.stop_engine().await.unwrap();
+        drop(runtime);
+
+        // Reopen with LinuxServer target and confirm runtime-prefs.json restored active profile & mode
+        let reopened = SurgeRuntime::with_platform_and_driver(
+            data.path().to_path_buf(),
+            "[Rule]\nFINAL,REJECT\n",
+            SurgeRuntimeOptions {
+                controller_addr: Some("127.0.0.1:0".into()),
+                ..Default::default()
+            },
+            Arc::new(TestProxy::default()),
+            Arc::new(MockLinuxNetdDriver::new()),
+        )
+        .unwrap();
+        assert_eq!(reopened.active_profile_name(), "server.conf");
+        assert_eq!(reopened.status().await.outbound_mode, OutboundMode::Global);
+    }
+
+    #[tokio::test]
+    async fn linux_server_select_policy_reloads_on_direct_and_auto_direct_transitions() {
+        let data = tempfile::tempdir().unwrap();
+        let driver = Arc::new(MockLinuxNetdDriver::new());
+        let profile = "\
+[Proxy]
+Relay = socks5, 198.51.100.1, 1080
+[Proxy Group]
+Proxy = select, Relay, DIRECT
+Auto = fallback, Relay, DIRECT
+Outer = select, Relay, Auto
+[Rule]
+DOMAIN-SUFFIX,outer.example,Outer
+FINAL,Proxy
+";
+        let runtime = SurgeRuntime::with_platform_and_driver(
+            data.path().to_path_buf(),
+            profile,
+            SurgeRuntimeOptions {
+                controller_addr: Some("127.0.0.1:0".into()),
+                ..Default::default()
+            },
+            Arc::new(TestProxy::default()),
+            driver.clone(),
+        )
+        .unwrap();
+
+        assert!(runtime.start_engine().await.unwrap().engine_running);
+        assert_eq!(driver.started_specs.lock().len(), 1);
+
+        // 1. Switching `Proxy` from `Relay` -> `DIRECT` on LinuxServer MUST reload the kernel
+        //    so sing-box recompiles with `dns-local` resolve + `post_resolve_guard_rules()`.
+        runtime.select_policy("Proxy", "DIRECT").await.unwrap();
+        assert_eq!(driver.started_specs.lock().len(), 2);
+        assert_eq!(
+            driver
+                .started_specs
+                .lock()
+                .last()
+                .unwrap()
+                .selected_policies
+                .get("Proxy")
+                .map(String::as_str),
+            Some("DIRECT")
+        );
+
+        // 2. Switching `Proxy` back `DIRECT` -> `Relay` also reloads to remove unnecessary local DNS resolve.
+        runtime.select_policy("Proxy", "Relay").await.unwrap();
+        assert_eq!(driver.started_specs.lock().len(), 3);
+
+        // 3. Switching `GLOBAL` -> `DIRECT` MUST reload the kernel.
+        runtime.select_policy("GLOBAL", "DIRECT").await.unwrap();
+        assert_eq!(driver.started_specs.lock().len(), 4);
+        assert_eq!(
+            driver
+                .started_specs
+                .lock()
+                .last()
+                .unwrap()
+                .selected_policies
+                .get("GLOBAL")
+                .map(String::as_str),
+            Some("DIRECT")
+        );
+
+        // 4. Switching `Outer` from `Relay` -> `Auto` (where `Auto = fallback, Relay, DIRECT`)
+        //    MUST reload because `Auto` can automatically fail over to `DIRECT`.
+        runtime.select_policy("Outer", "Auto").await.unwrap();
+        assert_eq!(driver.started_specs.lock().len(), 5);
+
+        runtime.stop_engine().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn linux_server_uncompiled_member_before_direct_keeps_guard_and_rejects_selection() {
+        let data = tempfile::tempdir().unwrap();
+        let profile = "\
+[General]
+[Proxy]
+Legacy-Snell = snell, snell.example.com, 9000, psk=abc, version=4
+Relay = socks5, 198.51.100.10, 1080
+[Proxy Group]
+Proxy = select, Legacy-Snell, DIRECT, Relay
+[Rule]
+FINAL, Proxy
+";
+
+        let parsed = parse_surge_conf(profile);
+        let plan = crate::compiler::compile_linux_server(
+            &parsed,
+            &crate::compiler::CompileOptions {
+                target: CompileTarget::LinuxServer,
+                tun_enabled: true,
+                controller_secret: "test-secret".into(),
+                ..Default::default()
+            },
+            &crate::compiler::LinuxServerCompileOptions::default(),
+        )
+        .unwrap();
+        let rules = plan.config_json["route"]["rules"].as_array().unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["action"] == "resolve" && r["server"] == "dns-local"),
+            "Proxy falling back to DIRECT after skipping uncompiled Legacy-Snell must emit dns-local resolve"
+        );
+        assert!(
+            rules.iter().any(|r| {
+                r["action"] == "reject"
+                    && r["ip_cidr"]
+                        .as_array()
+                        .is_some_and(|cidrs| cidrs.iter().any(|c| c == "169.254.0.0/16"))
+            }),
+            "Proxy falling back to DIRECT must emit post_resolve_guard_rules"
+        );
+
+        let driver = Arc::new(MockLinuxNetdDriver::new());
+        let runtime = SurgeRuntime::with_platform_and_driver(
+            data.path().to_path_buf(),
+            profile,
+            SurgeRuntimeOptions {
+                controller_addr: Some("127.0.0.1:0".into()),
+                ..Default::default()
+            },
+            Arc::new(TestProxy::default()),
+            driver,
+        )
+        .unwrap();
+        assert!(runtime.start_engine().await.unwrap().engine_running);
+
+        let err = runtime
+            .select_policy("Proxy", "Legacy-Snell")
+            .await
+            .expect_err("selecting uncompiled member on LinuxServer must be rejected");
+        assert!(err.to_string().contains("未编译"));
+
+        runtime.stop_engine().await.unwrap();
     }
 }

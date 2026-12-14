@@ -17,6 +17,7 @@ use url::Url;
 
 mod common;
 mod hysteria2;
+mod linux;
 #[cfg(test)]
 mod protocol_tests;
 mod shadowtls;
@@ -25,6 +26,13 @@ mod vless;
 #[cfg(test)]
 mod vless_tests;
 mod wireguard;
+
+pub use linux::{
+    compile_linux_profile, compile_linux_server, is_valid_dns_probe_domain,
+    validate_linux_server_profile, LanListenEndpoint, LinuxCompatibilityIssue,
+    LinuxServerCompileOptions, LinuxValidationReport, LoopbackAuthInbound,
+    DEFAULT_WATCHDOG_DNS_PROBE_DOMAIN,
+};
 
 use common::{
     check_grpc_mode, compile_grpc, compile_tls, compile_ws, is_standard_uuid, node_error,
@@ -50,6 +58,7 @@ impl Default for OutboundMode {
 pub enum CompileTarget {
     #[default]
     Desktop,
+    LinuxServer,
     AndroidLibbox {
         tun_stack: String,
         tun_mtu: u16,
@@ -190,11 +199,29 @@ fn has_ip_doh(server: &str) -> bool {
 
 /// Compile a parsed `SurgeConfig` into a modern `sing-box 1.12+` configuration JSON.
 pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> CompiledSingBoxPlan {
-    let mitm = opts.mitm.as_ref().and_then(|bridge| {
-        let plan = surge_mitm::CompiledMitmPlan::new(config).ok()?;
-        (!plan.matcher().compiled_rules().0.is_empty() || plan.has_http_handlers())
-            .then_some((bridge, plan))
-    });
+    compile(config, opts, None, None)
+}
+
+fn compile(
+    config: &SurgeConfig,
+    opts: &CompileOptions,
+    mut issues: Option<&mut linux::Diagnostics>,
+    linux_opts: Option<&linux::LinuxServerCompileOptions>,
+) -> CompiledSingBoxPlan {
+    let linux_server = opts.target == CompileTarget::LinuxServer;
+    let strict_linux_m1 = linux_server && linux_opts.is_none();
+    let allow_mitm = !linux_server || linux_opts.is_some_and(|o| o.allow_mitm);
+    let mitm = opts
+        .mitm
+        .as_ref()
+        .filter(|_| allow_mitm)
+        .and_then(|bridge| {
+            let effective_cfg = linux_opts.map(|lopts| linux::effective_mitm_config(config, lopts));
+            let plan =
+                surge_mitm::CompiledMitmPlan::new(effective_cfg.as_ref().unwrap_or(config)).ok()?;
+            (!plan.matcher().compiled_rules().0.is_empty() || plan.has_http_handlers())
+                .then_some((bridge, plan))
+        });
     let mut warnings = Vec::new();
     for (key, spec, fallback) in [
         ("http-listen", &config.general.http_listen, 6152),
@@ -282,6 +309,17 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
                     CompiledPrimary::Endpoint(value) => endpoints.push(value),
                 }
                 outbounds.extend(compiled.companion_outbounds);
+                if let Some(issues) = issues.as_deref_mut() {
+                    let prefix = node_message(node, "");
+                    for warning in &compiled.warnings {
+                        issues.warn(
+                            node.line_number,
+                            warning
+                                .strip_prefix(&prefix)
+                                .unwrap_or("代理参数受共享编译器限制"),
+                        );
+                    }
+                }
                 warnings.extend(compiled.warnings);
             }
             Ok(None) => {}
@@ -429,6 +467,24 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
     }
     let mut dns_servers = vec![local_dns, remote_dns];
     let mut dns_rules = Vec::new();
+    if let Some(lopts) = linux_opts {
+        let probe_domain = lopts
+            .dns_probe_domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_WATCHDOG_DNS_PROBE_DOMAIN);
+        let normalized = probe_domain.trim_end_matches('.').to_ascii_lowercase();
+        if !normalized.is_empty() {
+            // Pin watchdog DNS probe domain strictly to `dns-local` at index 0 so upstream
+            // proxy node outages can never cause false watchdog degradation or direct leaks.
+            dns_rules.push(json!({
+                "domain": [normalized],
+                "action": "route",
+                "server": "dns-local"
+            }));
+        }
+    }
     let mut static_domains = Vec::new();
     let mut static_suffixes = Vec::new();
     let mut host_aliases = Vec::new();
@@ -489,9 +545,22 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
     if let Err(error) = &target_validation {
         warnings.push(error.to_string());
     }
-    if opts.tun_enabled && target_validation.is_ok() {
+    let linux_tun_active =
+        linux_server && (opts.tun_enabled || linux_opts.is_some_and(|o| o.gateway_tun_enabled));
+    if (opts.tun_enabled || linux_tun_active) && target_validation.is_ok() {
         if matches!(opts.target, CompileTarget::AndroidLibbox { .. }) {
             inbounds.push(compile_android_tun(&config.general, opts));
+        } else if linux_server {
+            inbounds.push(json!({
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": "surgetun0",
+                "address": ["172.19.0.1/30"],
+                "mtu": 1500,
+                "stack": "system",
+                "auto_route": false,
+                "auto_redirect": false
+            }));
         } else if let Some(fd) = opts.tun_file_descriptor {
             // Legacy platform-provided TUN.
             inbounds.push(json!({
@@ -527,20 +596,38 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         }
     }
 
+    if let Some(lopts) = linux_opts {
+        linux::append_server_inbounds(lopts, &mut inbounds);
+    }
+
     // 5. Route Rules & Final Policy
-    let mut route_rules: Vec<Value> = vec![
-        json!({
-            "action": "sniff"
-        }),
-        json!({
-            "protocol": "dns",
-            "action": "hijack-dns"
-        }),
-        json!({
+    let mut route_rules: Vec<Value> = Vec::new();
+    let server_guard = if let Some(lopts) = linux_opts {
+        let (prefix_rules, guard) = linux::build_server_prefix_rules_and_guard(
+            config,
+            opts,
+            lopts,
+            linux_tun_active,
+            mitm.as_ref().map(|(bridge, _)| *bridge),
+        );
+        route_rules.extend(prefix_rules);
+        Some(guard)
+    } else {
+        None
+    };
+    route_rules.push(json!({
+        "action": "sniff"
+    }));
+    route_rules.push(json!({
+        "protocol": "dns",
+        "action": "hijack-dns"
+    }));
+    if !linux_server {
+        route_rules.push(json!({
             "ip_is_private": true,
             "outbound": "DIRECT"
-        }),
-    ];
+        }));
+    }
     if let Some((bridge, plan)) = &mitm {
         let secret = |value: &String| {
             if bridge.redact_secrets_for_preview {
@@ -559,13 +646,36 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
             "server": "127.0.0.1", "server_port": bridge.mitm_listen_port,
             "username": secret(&bridge.mitm_out_user), "password": secret(&bridge.mitm_out_pass),
         }));
-        route_rules.extend(compile_mitm_rules(plan));
+        let mut excluded_inbounds = vec!["mitm-in"];
+        if let Some(lopts) = linux_opts {
+            if lopts.internal_fetch_listen.is_some() {
+                excluded_inbounds.push("internal-fetch-in");
+            }
+            if lopts.gateway_dns_listen.is_some() {
+                excluded_inbounds.push("gateway-dns-in");
+            }
+        }
+        route_rules.extend(compile_mitm_rules(plan, &excluded_inbounds));
     }
 
+    let has_internal_fetch = linux_opts.is_some_and(|o| o.internal_fetch_listen.is_some());
     if !static_domains.is_empty() {
-        let mut exact = json!({
-            "domain": &static_domains, "action": "resolve", "server": "dns-hosts"
-        });
+        let mut exact = if has_internal_fetch {
+            json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    { "inbound": ["internal-fetch-in"], "invert": true },
+                    { "domain": &static_domains }
+                ],
+                "action": "resolve",
+                "server": "dns-hosts"
+            })
+        } else {
+            json!({
+                "domain": &static_domains, "action": "resolve", "server": "dns-hosts"
+            })
+        };
         if !config.general.ipv6 {
             exact["strategy"] = json!("ipv4_only");
         }
@@ -576,11 +686,33 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         let excluded: Vec<_> = static_domains.iter().chain(&host_aliases).collect();
         let suffixes: Vec<_> = static_suffixes.iter().collect();
         let mut wildcard = wildcard_host_match(&suffixes, &excluded);
+        if has_internal_fetch {
+            if wildcard["type"] == "logical" && wildcard["mode"] == "and" {
+                if let Some(arr) = wildcard["rules"].as_array_mut() {
+                    arr.insert(
+                        0,
+                        json!({ "inbound": ["internal-fetch-in"], "invert": true }),
+                    );
+                }
+            } else {
+                wildcard = json!({
+                    "type": "logical",
+                    "mode": "and",
+                    "rules": [
+                        { "inbound": ["internal-fetch-in"], "invert": true },
+                        wildcard
+                    ]
+                });
+            }
+        }
         wildcard["action"] = json!("resolve");
         if !config.general.ipv6 {
             wildcard["strategy"] = json!("ipv4_only");
         }
         route_rules.push(wildcard);
+    }
+    if (!static_domains.is_empty() || !static_suffixes.is_empty()) && server_guard.is_some() {
+        route_rules.extend(server_guard.as_ref().unwrap().post_resolve_guard_rules());
     }
 
     let mut rule_sets: Vec<Value> = Vec::new();
@@ -598,7 +730,12 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
                 .last()
                 .is_some_and(|leaf| is_reject_policy(leaf))
             {
-                route_rules.push(json!({"network": ["tcp", "udp"], "action": "reject"}));
+                let network = if linux_server {
+                    json!(["tcp", "udp", "icmp"])
+                } else {
+                    json!(["tcp", "udp"])
+                };
+                route_rules.push(json!({"network": network, "action": "reject"}));
             }
         }
         OutboundMode::Rule => {
@@ -608,7 +745,12 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
                         .last()
                         .is_some_and(|leaf| is_reject_policy(leaf))
                     {
-                        route_rules.push(json!({"network": ["tcp", "udp"], "action": "reject"}));
+                        let network = if linux_server {
+                            json!(["tcp", "udp", "icmp"])
+                        } else {
+                            json!(["tcp", "udp"])
+                        };
+                        route_rules.push(json!({"network": network, "action": "reject"}));
                         break;
                     }
                     final_outbound = resolve_outbound_or_direct(
@@ -644,6 +786,7 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
                     should_reject,
                     target_outbound.as_deref(),
                     opts,
+                    strict_linux_m1,
                     &mut registered_rule_sets,
                     &mut rule_sets,
                     &mut warnings,
@@ -653,54 +796,92 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
                         // an explicit `action: "resolve"` rule runs. Inserting it right before
                         // the first GEOIP / resolving IP-CIDR preserves Surge's domain-first
                         // evaluation with zero DNS pollution for domain rules above.
-                        let alias_exclusions: Vec<_> = host_aliases
-                            .iter()
-                            .filter(|name| {
-                                static_suffixes.iter().any(|suffix| name.ends_with(suffix))
-                            })
-                            .collect();
-                        let mut resolve =
-                            if !static_suffixes.is_empty() && !alias_exclusions.is_empty() {
-                                let suffixes: Vec<_> = static_suffixes.iter().collect();
-                                let wildcard = wildcard_host_match(&suffixes, &alias_exclusions);
-                                if static_domains.is_empty() {
-                                    let mut rule = wildcard;
-                                    rule["invert"] = json!(true);
-                                    rule
-                                } else {
-                                    json!({
-                                        "type": "logical",
-                                        "mode": "or",
-                                        "invert": true,
-                                        "rules": [
-                                            { "domain": static_domains },
-                                            wildcard
-                                        ]
-                                    })
-                                }
-                            } else {
-                                let mut rule = json!({});
-                                if !static_domains.is_empty() {
-                                    rule["domain"] = json!(static_domains);
-                                }
-                                if !static_suffixes.is_empty() {
-                                    rule["domain_suffix"] = json!(static_suffixes);
-                                }
-                                if !static_domains.is_empty() || !static_suffixes.is_empty() {
-                                    rule["invert"] = json!(true);
-                                }
-                                rule
-                            };
-                        resolve["action"] = json!("resolve");
-                        resolve["server"] = json!("dns-local");
-                        if !config.general.ipv6 {
-                            resolve["strategy"] = json!("ipv4_only");
+                        route_rules.push(build_dns_local_resolve_rule(
+                            &static_domains,
+                            &static_suffixes,
+                            &host_aliases,
+                            config.general.ipv6,
+                            None,
+                            has_internal_fetch,
+                        ));
+                        if let Some(ref guard) = server_guard {
+                            route_rules.extend(guard.post_resolve_guard_rules());
                         }
-                        route_rules.push(resolve);
                         dns_resolve_inserted = true;
+                    } else if !dns_resolve_inserted
+                        && server_guard.is_some()
+                        && !should_reject
+                        && (target_outbound.as_deref() == Some("DIRECT")
+                            || leaf.eq_ignore_ascii_case("DIRECT")
+                            || policy_can_auto_direct(
+                                config,
+                                &rule.policy,
+                                &opts.selected_policies,
+                                Some(&global_default),
+                                Some(&valid_tags),
+                            ))
+                        && rule_can_match_unresolved_domain(rule)
+                    {
+                        let mut matcher = compiled_rule.clone();
+                        if let Some(obj) = matcher.as_object_mut() {
+                            obj.remove("outbound");
+                        }
+                        if !matcher.as_object().is_none_or(Map::is_empty) {
+                            route_rules.push(build_dns_local_resolve_rule(
+                                &static_domains,
+                                &static_suffixes,
+                                &host_aliases,
+                                config.general.ipv6,
+                                Some(matcher),
+                                has_internal_fetch,
+                            ));
+                            route_rules
+                                .extend(server_guard.as_ref().unwrap().post_resolve_guard_rules());
+                        }
                     }
                     route_rules.push(compiled_rule);
+                } else if let Some(issues) = issues.as_deref_mut() {
+                    issues.error(rule.line_number, "规则或子规则无法编译");
                 }
+            }
+        }
+    }
+
+    if !dns_resolve_inserted {
+        if let Some(ref guard) = server_guard {
+            let final_is_direct = final_outbound == "DIRECT"
+                || (opts.outbound_mode == OutboundMode::Global
+                    && (resolve_policy_chain(config, &global_default, &opts.selected_policies)
+                        .last()
+                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case("DIRECT"))
+                        || policy_can_auto_direct(
+                            config,
+                            &global_default,
+                            &opts.selected_policies,
+                            Some(&global_default),
+                            Some(&valid_tags),
+                        )))
+                || (opts.outbound_mode == OutboundMode::Rule
+                    && (resolve_policy_chain(config, &final_outbound, &opts.selected_policies)
+                        .last()
+                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case("DIRECT"))
+                        || policy_can_auto_direct(
+                            config,
+                            &final_outbound,
+                            &opts.selected_policies,
+                            Some(&global_default),
+                            Some(&valid_tags),
+                        )));
+            if final_is_direct {
+                route_rules.push(build_dns_local_resolve_rule(
+                    &static_domains,
+                    &static_suffixes,
+                    &host_aliases,
+                    config.general.ipv6,
+                    None,
+                    has_internal_fetch,
+                ));
+                route_rules.extend(guard.post_resolve_guard_rules());
             }
         }
     }
@@ -727,6 +908,7 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
             if let Some(mut matcher) = compile_rule_matcher(
                 rule,
                 opts,
+                strict_linux_m1,
                 &mut registered_rule_sets,
                 &mut rule_sets,
                 &mut Vec::new(),
@@ -745,6 +927,7 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
     let mut route_obj = Map::new();
     let (auto_detect_interface, find_process) = match &opts.target {
         CompileTarget::Desktop => (true, true),
+        CompileTarget::LinuxServer => (false, false),
         CompileTarget::AndroidLibbox { find_process, .. } => (false, *find_process),
     };
     route_obj.insert(
@@ -752,6 +935,9 @@ pub fn compile_to_singbox(config: &SurgeConfig, opts: &CompileOptions) -> Compil
         json!(auto_detect_interface),
     );
     route_obj.insert("find_process".to_string(), json!(find_process));
+    if linux_tun_active {
+        route_obj.insert("default_mark".to_string(), json!(0x5355));
+    }
     route_obj.insert("default_domain_resolver".to_string(), domain_resolver);
     route_obj.insert("rules".to_string(), Value::Array(route_rules));
     if !rule_sets.is_empty() {
@@ -952,6 +1138,162 @@ fn wildcard_host_match(suffixes: &[&String], excluded: &[&String]) -> Value {
             ]
         })
     }
+}
+
+/// Returns `true` when `tag` resolves directly to `DIRECT` or can automatically fail over to
+/// `DIRECT` at runtime via a `url-test` / `fallback` / `smart` proxy group (including nested
+/// references and currently active selector choices). Guards against policy cycles via `visited`.
+pub(crate) fn policy_can_auto_direct(
+    config: &SurgeConfig,
+    tag: &str,
+    selected_policies: &BTreeMap<String, String>,
+    global_default: Option<&str>,
+    compiled_tags: Option<&BTreeSet<String>>,
+) -> bool {
+    let is_compiled = |candidate: &str| {
+        compiled_tags
+            .is_none_or(|tags| candidate.eq_ignore_ascii_case("DIRECT") || tags.contains(candidate))
+    };
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![canonical_policy_tag(tag).to_owned()];
+    while let Some(current) = pending.pop() {
+        if current.eq_ignore_ascii_case("DIRECT") {
+            return true;
+        }
+        if is_reject_policy(&current) || !visited.insert(current.clone()) {
+            continue;
+        }
+        if current == "GLOBAL" {
+            let choice = selected_policies
+                .get("GLOBAL")
+                .map(|value| canonical_policy_tag(value))
+                .filter(|candidate| is_compiled(candidate))
+                .or(global_default)
+                .unwrap_or("DIRECT");
+            pending.push(choice.to_owned());
+            continue;
+        }
+        let Some(group) = config.proxy_groups.iter().find(|g| g.name == current) else {
+            if !is_compiled(&current) {
+                return true;
+            }
+            continue;
+        };
+        let compiled_members: Vec<&str> = group
+            .proxies
+            .iter()
+            .map(|member| canonical_policy_tag(member))
+            .filter(|member| is_compiled(member))
+            .collect();
+        if compiled_members.is_empty() {
+            return true;
+        }
+        if matches!(
+            group.kind,
+            ProxyGroupKind::UrlTest | ProxyGroupKind::Fallback | ProxyGroupKind::Smart
+        ) {
+            for member in compiled_members {
+                pending.push(member.to_owned());
+            }
+        } else {
+            let active = selected_policies
+                .get(&group.name)
+                .map(|choice| canonical_policy_tag(choice))
+                .filter(|choice| compiled_members.contains(choice))
+                .or_else(|| compiled_members.first().copied())
+                .unwrap_or("DIRECT");
+            pending.push(active.to_owned());
+        }
+    }
+    false
+}
+
+fn rule_can_match_unresolved_domain(rule: &SurgeRule) -> bool {
+    !matches!(
+        rule.kind,
+        RuleKind::IpCidr | RuleKind::IpCidr6 | RuleKind::GeoIp
+    ) || !rule.no_resolve
+}
+
+fn build_dns_local_resolve_rule(
+    static_domains: &[String],
+    static_suffixes: &[String],
+    host_aliases: &[String],
+    ipv6: bool,
+    extra_matcher: Option<Value>,
+    exclude_internal_fetch: bool,
+) -> Value {
+    let has_static_hosts = !static_domains.is_empty() || !static_suffixes.is_empty();
+    let host_exclusion = if has_static_hosts {
+        let alias_exclusions: Vec<_> = host_aliases
+            .iter()
+            .filter(|name| static_suffixes.iter().any(|suffix| name.ends_with(suffix)))
+            .collect();
+        let excl = if !static_suffixes.is_empty() && !alias_exclusions.is_empty() {
+            let suffixes: Vec<_> = static_suffixes.iter().collect();
+            let wildcard = wildcard_host_match(&suffixes, &alias_exclusions);
+            if static_domains.is_empty() {
+                let mut rule = wildcard;
+                rule["invert"] = json!(true);
+                rule
+            } else {
+                json!({
+                    "type": "logical",
+                    "mode": "or",
+                    "invert": true,
+                    "rules": [
+                        { "domain": static_domains },
+                        wildcard
+                    ]
+                })
+            }
+        } else {
+            let mut rule = json!({});
+            if !static_domains.is_empty() {
+                rule["domain"] = json!(static_domains);
+            }
+            if !static_suffixes.is_empty() {
+                rule["domain_suffix"] = json!(static_suffixes);
+            }
+            rule["invert"] = json!(true);
+            rule
+        };
+        Some(excl)
+    } else {
+        None
+    };
+
+    let mut resolve = if exclude_internal_fetch {
+        let mut rules = vec![json!({ "inbound": ["internal-fetch-in"], "invert": true })];
+        if let Some(excl) = host_exclusion {
+            rules.push(excl);
+        }
+        if let Some(matcher) = extra_matcher {
+            rules.push(matcher);
+        }
+        json!({
+            "type": "logical",
+            "mode": "and",
+            "rules": rules
+        })
+    } else {
+        match (host_exclusion, extra_matcher) {
+            (Some(excl), Some(matcher)) => json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [excl, matcher]
+            }),
+            (Some(excl), None) => excl,
+            (None, Some(matcher)) => matcher,
+            (None, None) => json!({}),
+        }
+    };
+    resolve["action"] = json!("resolve");
+    resolve["server"] = json!("dns-local");
+    if !ipv6 {
+        resolve["strategy"] = json!("ipv4_only");
+    }
+    resolve
 }
 
 enum HostValue {
@@ -1316,7 +1658,10 @@ mod android_tests {
     }
 }
 
-fn compile_mitm_rules(plan: &surge_mitm::CompiledMitmPlan) -> Vec<Value> {
+fn compile_mitm_rules(
+    plan: &surge_mitm::CompiledMitmPlan,
+    excluded_inbounds: &[&str],
+) -> Vec<Value> {
     let (include, exclude) = plan.matcher().compiled_rules();
     let tcp_connection = plan.mitm().tcp_connection;
     let has_custom_port = include
@@ -1345,7 +1690,7 @@ fn compile_mitm_rules(plan: &surge_mitm::CompiledMitmPlan) -> Vec<Value> {
             traffic["port"] = json!([443]);
         }
         let mut rules = vec![
-            json!({ "inbound": ["mitm-in"], "invert": true }),
+            json!({ "inbound": excluded_inbounds, "invert": true }),
             json!({ "domain": ["localhost"], "domain_suffix": [".localhost"], "invert": true }),
             traffic,
         ];
@@ -2077,12 +2422,21 @@ fn compile_single_rule(
     should_reject: bool,
     target_outbound: Option<&str>,
     opts: &CompileOptions,
+    strict_linux_m1: bool,
     registered_rule_sets: &mut BTreeSet<String>,
     rule_sets: &mut Vec<Value>,
     warnings: &mut Vec<String>,
 ) -> Option<Value> {
     let checkpoint = rule_sets.len();
-    let matcher = compile_rule_matcher(rule, opts, registered_rule_sets, rule_sets, warnings, 0);
+    let matcher = compile_rule_matcher(
+        rule,
+        opts,
+        strict_linux_m1,
+        registered_rule_sets,
+        rule_sets,
+        warnings,
+        0,
+    );
     let Some(mut matcher) = matcher else {
         for discarded in rule_sets.drain(checkpoint..) {
             if let Some(tag) = discarded["tag"].as_str() {
@@ -2102,6 +2456,7 @@ fn compile_single_rule(
 fn compile_rule_matcher(
     rule: &SurgeRule,
     opts: &CompileOptions,
+    strict_linux_m1: bool,
     registered_rule_sets: &mut BTreeSet<String>,
     rule_sets: &mut Vec<Value>,
     warnings: &mut Vec<String>,
@@ -2171,6 +2526,7 @@ fn compile_rule_matcher(
                 let Some(matcher) = compile_rule_matcher(
                     &clause,
                     opts,
+                    strict_linux_m1,
                     registered_rule_sets,
                     rule_sets,
                     warnings,
@@ -2193,13 +2549,43 @@ fn compile_rule_matcher(
             }
         }
         RuleKind::ProcessName => {
+            if strict_linux_m1 {
+                return unsupported(warnings);
+            }
+            if opts.target == CompileTarget::LinuxServer {
+                warnings.push(format!(
+                    "L{}: Linux Server 转发流量无法识别远端进程，已跳过 PROCESS-NAME 规则。",
+                    rule.line_number
+                ));
+                return None;
+            }
             obj.insert("process_name".to_string(), json!([rule.pattern]));
         }
         RuleKind::ProcessPath => {
+            if strict_linux_m1 {
+                return unsupported(warnings);
+            }
+            if opts.target == CompileTarget::LinuxServer {
+                warnings.push(format!(
+                    "L{}: Linux Server 转发流量无法识别远端进程，已跳过 PROCESS-PATH 规则。",
+                    rule.line_number
+                ));
+                return None;
+            }
             obj.insert("process_path".to_string(), json!([rule.pattern]));
         }
         RuleKind::PackageName => {
             let package = rule.pattern.trim();
+            if strict_linux_m1 {
+                return unsupported(warnings);
+            }
+            if opts.target == CompileTarget::LinuxServer {
+                warnings.push(format!(
+                    "L{}: PACKAGE-NAME 仅适用于 Android，Linux Server 已跳过。",
+                    rule.line_number
+                ));
+                return None;
+            }
             if opts.target == CompileTarget::Desktop {
                 warnings.push(format!(
                     "L{}: PACKAGE-NAME 仅适用于 Android，桌面端已跳过。",
@@ -2228,6 +2614,8 @@ fn compile_rule_matcher(
             let pattern = rule.pattern.trim();
             if rule.kind == RuleKind::RuleSet && pattern.eq_ignore_ascii_case("LAN") {
                 obj.insert("ip_is_private".to_string(), json!(true));
+            } else if strict_linux_m1 {
+                return unsupported(warnings);
             } else if let Some(json_path) =
                 opts.remote_rule_sets.get(pattern).filter(|p| p.is_file())
             {
@@ -2256,6 +2644,9 @@ fn compile_rule_matcher(
             }
         }
         RuleKind::GeoIp if rule.pattern.eq_ignore_ascii_case("CN") => {
+            if strict_linux_m1 {
+                return unsupported(warnings);
+            }
             let Some(srs_path) = opts.local_geoip_cn_srs.as_ref().filter(|p| p.is_file()) else {
                 warnings.push(format!(
                     "L{}: 缺少 geoip-cn.srs，已跳过 GEOIP,CN 规则。",

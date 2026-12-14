@@ -209,6 +209,8 @@ impl Fixture {
             upstream_socks5_addr: upstream_addr,
             upstream_credentials: upstream,
             blocked_loop_ports: vec![9999],
+            blocked_ips: Vec::new(),
+            enforce_ssrf_guard: false,
             script_executor,
             event_sink: Arc::new(Sink(sink)),
         })
@@ -398,7 +400,11 @@ async fn start_upstream(
     https: SocketAddr,
     http: SocketAddr,
 ) -> (SocketAddr, Arc<Mutex<Vec<(String, u16)>>>, JoinHandle<()>) {
-    let server = Arc::new(Socks5Server::bind(credentials, []).await.unwrap());
+    let server = Arc::new(
+        Socks5Server::bind(credentials, [], [], false)
+            .await
+            .unwrap(),
+    );
     let address = server.listen_addr();
     let connections = Arc::new(Mutex::new(Vec::new()));
     let sources = Arc::clone(&connections);
@@ -1283,4 +1289,289 @@ async fn enforces_socks5_policy_tls_trust_sni_exclusions_and_http2_hop_headers()
     assert_eq!(test.get("/origin").await.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(test.get("/local").await.status(), StatusCode::ACCEPTED);
     test.shut_down().await;
+}
+
+#[tokio::test]
+async fn mitm_ssrf_guard_blocks_header_rewrite_and_hot_updates_blocked_endpoints() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let proxy_root = Arc::new(CaManager::new(root_dir.path().join("proxy")));
+    let origin_root = Arc::new(CaManager::new(root_dir.path().join("origin")));
+    origin_root.ensure_or_load().unwrap();
+    let release_sse = Arc::new(Notify::new());
+    let upstream_sni = Arc::new(Mutex::new(Vec::new()));
+    let (https, https_task) = start_origin(
+        Some(Arc::clone(&origin_root)),
+        Arc::clone(&release_sse),
+        Arc::clone(&upstream_sni),
+    )
+    .await;
+    let (http, http_task) =
+        start_origin(None, Arc::clone(&release_sse), Arc::clone(&upstream_sni)).await;
+    let credentials = MitmCredentials::generate().unwrap();
+    let (upstream, _, upstream_task) = start_upstream(credentials.clone(), https, http).await;
+    let inwards = MitmCredentials::generate().unwrap();
+
+    let ssrf_profile = r#"
+[MITM]
+enable = true
+hostname = inspect.test
+skip-server-cert-verify = true
+
+[URL Rewrite]
+^https://inspect\.test/ssrf-loopback$ http://127.0.0.1:8443/api/v1/status header
+^https://inspect\.test/ssrf-meta$ http://169.254.169.254/latest/meta-data/ header
+^https://inspect\.test/ssrf-hostip$ http://203.0.113.55:443/panel header
+"#;
+
+    let (sink, mut rx) = mpsc::unbounded_channel();
+    let engine = MitmEngineHandle::start(MitmEngineOptions {
+        plan: plan(ssrf_profile),
+        ca: Arc::clone(&proxy_root),
+        listen_credentials: inwards.clone(),
+        upstream_socks5_addr: upstream,
+        upstream_credentials: credentials,
+        blocked_loop_ports: vec![9999],
+        blocked_ips: vec!["203.0.113.55".parse().unwrap()],
+        enforce_ssrf_guard: true,
+        script_executor: Arc::new(Scripts),
+        event_sink: Arc::new(Sink(sink)),
+    })
+    .await
+    .unwrap();
+    let dialer = Socks5UpstreamDialer::new(engine.listen_addr(), inwards).unwrap();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(proxy_root.cert_der().unwrap()).unwrap();
+    let mut tls_cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tls_cfg = Arc::new(tls_cfg);
+
+    // Header URL rewrites targeting loopback, cloud metadata, or host blocked IP must return 403!
+    for path in ["/ssrf-loopback", "/ssrf-meta", "/ssrf-hostip"] {
+        let (stream, _) = dialer.connect("inspect.test", 443).await.unwrap();
+        let tls = TlsConnector::from(Arc::clone(&tls_cfg))
+            .connect(ServerName::try_from("inspect.test").unwrap(), stream)
+            .await
+            .unwrap();
+        let resp = send_h1(
+            tls,
+            Request::builder()
+                .uri(path)
+                .header(header::HOST, "inspect.test")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "SSRF header rewrite {path} must return 403"
+        );
+        let ev = rx.recv().await.unwrap();
+        assert!(
+            ev.policy_rejected,
+            "event for {path} must set policy_rejected"
+        );
+    }
+
+    // Dynamic hot-update of extra blocked internal ports and host IPs takes effect immediately.
+    // Public :443 stays allowed on non-host domains while host IP :443 is rejected.
+    assert!(matches!(dialer.connect("inspect.test", 18443).await, Ok(_)));
+    let control = engine.control_handle();
+    control.set_extra_blocked_endpoints(vec![18443], vec!["198.51.100.77".parse().unwrap()]);
+    assert!(matches!(
+        dialer.connect("inspect.test", 18443).await,
+        Err(UpstreamDialError::PolicyRejected)
+    ));
+    assert!(matches!(
+        dialer.connect("198.51.100.77", 443).await,
+        Err(UpstreamDialError::PolicyRejected)
+    ));
+    assert!(matches!(dialer.connect("inspect.test", 443).await, Ok(_)));
+
+    engine.shutdown().await;
+    https_task.abort();
+    http_task.abort();
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn linux_server_mitm_normal_traffic_avoids_host_dns_and_allows_public_443() {
+    struct RemoteRewriteScripts;
+
+    impl ScriptExecutor for RemoteRewriteScripts {
+        fn execute_http_request<'a>(
+            &'a self,
+            script: &'a ScriptEntry,
+            _request: ScriptRequest,
+        ) -> ScriptFuture<'a, ScriptRequestResult> {
+            Box::pin(async move {
+                match script.name.as_str() {
+                    "remote-nx" => Ok(ScriptRequestResult {
+                        url: Some("https://nonexistent.invalid/secret".into()),
+                        ..ScriptRequestResult::default()
+                    }),
+                    "remote-rfc1918" => Ok(ScriptRequestResult {
+                        url: Some("http://10.0.0.5/internal".into()),
+                        ..ScriptRequestResult::default()
+                    }),
+                    other => panic!("unexpected script {other}"),
+                }
+            })
+        }
+
+        fn execute_http_response<'a>(
+            &'a self,
+            _script: &'a ScriptEntry,
+            _request: ScriptRequest,
+            _response: ScriptResponse,
+        ) -> ScriptFuture<'a, ScriptResponseResult> {
+            Box::pin(async { Ok(ScriptResponseResult::default()) })
+        }
+    }
+
+    let root_dir = tempfile::tempdir().unwrap();
+    let proxy_root = Arc::new(CaManager::new(root_dir.path().join("proxy")));
+    let origin_root = Arc::new(CaManager::new(root_dir.path().join("origin")));
+    origin_root.ensure_or_load().unwrap();
+    let release_sse = Arc::new(Notify::new());
+    let upstream_sni = Arc::new(Mutex::new(Vec::new()));
+    let (https, https_task) = start_origin(
+        Some(Arc::clone(&origin_root)),
+        Arc::clone(&release_sse),
+        Arc::clone(&upstream_sni),
+    )
+    .await;
+    let (http, http_task) =
+        start_origin(None, Arc::clone(&release_sse), Arc::clone(&upstream_sni)).await;
+    let credentials = MitmCredentials::generate().unwrap();
+    let (upstream, _, upstream_task) = start_upstream(credentials.clone(), https, http).await;
+    let inwards = MitmCredentials::generate().unwrap();
+
+    let profile = r#"
+[MITM]
+enable = true
+hostname = inspect.test
+skip-server-cert-verify = true
+
+[Script]
+remote-nx = type=http-request, pattern=^https://inspect\.test/remote-nx$, script-path=https://cdn.example.com/nx.js
+remote-rfc1918 = type=http-request, pattern=^https://inspect\.test/remote-rfc1918$, script-path=https://cdn.example.com/rfc1918.js
+"#;
+
+    let (sink, mut rx) = mpsc::unbounded_channel();
+    // Simulate Linux Server where WebUI binds `:443` on host IP `93.184.216.34`:
+    // ONLY internal anti-loop ports (`19090`, `6154`, `1053`) are in blocked_loop_ports,
+    // while `93.184.216.34` is in `blocked_ips` (blocking host :443 without breaking public :443).
+    let engine = MitmEngineHandle::start(MitmEngineOptions {
+        plan: plan(profile),
+        ca: Arc::clone(&proxy_root),
+        listen_credentials: inwards.clone(),
+        upstream_socks5_addr: upstream,
+        upstream_credentials: credentials,
+        blocked_loop_ports: vec![19090, 6154, 1053],
+        blocked_ips: vec!["93.184.216.34".parse().unwrap()],
+        enforce_ssrf_guard: true,
+        script_executor: Arc::new(RemoteRewriteScripts),
+        event_sink: Arc::new(Sink(sink)),
+    })
+    .await
+    .unwrap();
+    let dialer = Socks5UpstreamDialer::new(engine.listen_addr(), inwards).unwrap();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(proxy_root.cert_der().unwrap()).unwrap();
+    let mut tls_cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tls_cfg = Arc::new(tls_cfg);
+
+    // 1. Normal unrewritten HTTPS MITM on :443 succeeds with ZERO host OS DNS lookups!
+    let (stream, _) = dialer.connect("inspect.test", 443).await.unwrap();
+    let tls = TlsConnector::from(Arc::clone(&tls_cfg))
+        .connect(ServerName::try_from("inspect.test").unwrap(), stream)
+        .await
+        .unwrap();
+    let ok_resp = send_h1(
+        tls,
+        Request::builder()
+            .uri("/origin")
+            .header(header::HOST, "inspect.test")
+            .body(Bytes::new())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let _ = rx.recv().await.unwrap();
+    assert_eq!(
+        engine.dns_lookup_count(),
+        0,
+        "normal unrewritten MITM on Linux Server must perform ZERO host DNS lookups"
+    );
+
+    // 2. Host IP on :443 (and IPv4-mapped form) is still blocked by `blocked_ips`.
+    for host in ["93.184.216.34", "::ffff:93.184.216.34", "0.0.0.0", "::"] {
+        assert!(
+            matches!(
+                dialer.connect(host, 443).await,
+                Err(UpstreamDialError::PolicyRejected)
+            ),
+            "{host}:443 must be rejected"
+        );
+    }
+
+    // 3. Remote script cross-origin rewrite to unresolvable domain fails closed with 403!
+    let (stream, _) = dialer.connect("inspect.test", 443).await.unwrap();
+    let tls = TlsConnector::from(Arc::clone(&tls_cfg))
+        .connect(ServerName::try_from("inspect.test").unwrap(), stream)
+        .await
+        .unwrap();
+    let nx_resp = send_h1(
+        tls,
+        Request::builder()
+            .uri("/remote-nx")
+            .header(header::HOST, "inspect.test")
+            .body(Bytes::new())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(nx_resp.status(), StatusCode::FORBIDDEN);
+    let ev = rx.recv().await.unwrap();
+    assert!(ev.policy_rejected);
+    assert!(
+        engine.dns_lookup_count() >= 1,
+        "cross-origin remote script rewrite must resolve & fail-closed"
+    );
+
+    // 4. Remote script cross-origin rewrite to RFC1918 literal is rejected in pipeline (never hits 10.0.0.5).
+    let (stream, _) = dialer.connect("inspect.test", 443).await.unwrap();
+    let tls = TlsConnector::from(Arc::clone(&tls_cfg))
+        .connect(ServerName::try_from("inspect.test").unwrap(), stream)
+        .await
+        .unwrap();
+    let rfc_resp = send_h1(
+        tls,
+        Request::builder()
+            .uri("/remote-rfc1918")
+            .header(header::HOST, "inspect.test")
+            .body(Bytes::new())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rfc_resp.status(), StatusCode::OK);
+    let ev = rx.recv().await.unwrap();
+    assert!(ev.http.rewritten_url.is_none());
+    assert!(ev
+        .http
+        .pipeline
+        .iter()
+        .any(|step| step.summary.contains("Invalid or blocked script URL")));
+
+    engine.shutdown().await;
+    https_task.abort();
+    http_task.abort();
+    upstream_task.abort();
 }

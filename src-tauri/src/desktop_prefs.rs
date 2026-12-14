@@ -17,6 +17,7 @@ pub(crate) struct DesktopPreferences {
     pub auto_sync_on_startup: bool,
     launch_at_login: bool,
     auto_check_updates: bool,
+    pub telemetry_enabled: bool,
 }
 
 impl Default for DesktopPreferences {
@@ -29,6 +30,7 @@ impl Default for DesktopPreferences {
             auto_sync_on_startup: false,
             launch_at_login: false,
             auto_check_updates: true,
+            telemetry_enabled: false,
         }
     }
 }
@@ -282,6 +284,7 @@ mod tests {
             auto_sync_on_startup: true,
             launch_at_login: true,
             auto_check_updates: false,
+            telemetry_enabled: true,
         };
         assert_eq!(store.update_with(&startup, prefs).unwrap(), prefs);
         assert!(startup.enabled.get());
@@ -291,7 +294,8 @@ mod tests {
             serde_json::json!({
                 "closeToTray": false, "startMinimized": true, "autoStartEngine": true,
                 "launchAtLogin": true, "autoCheckUpdates": false,
-                "autoEnableSystemProxy": true, "autoSyncOnStartup": true
+                "autoEnableSystemProxy": true, "autoSyncOnStartup": true,
+                "telemetryEnabled": true
             })
         );
         let reopened = PreferencesStore::open(directory.path());
@@ -346,5 +350,23 @@ mod tests {
         assert!(store.should_hide_on_close(false));
         assert!(!store.should_hide_on_close(true));
         assert!(!startup.enabled.get());
+    }
+
+    #[test]
+    fn telemetry_defaults_false_and_legacy_json_deserializes_with_false() {
+        assert!(!DesktopPreferences::default().telemetry_enabled);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("desktop-prefs.json");
+        fs::write(
+            &path,
+            br#"{ "closeToTray": false, "autoCheckUpdates": false }"#,
+        )
+        .unwrap();
+        let store = PreferencesStore::open(directory.path());
+        let loaded = store.stored();
+        assert!(!loaded.close_to_tray);
+        assert!(!loaded.auto_check_updates);
+        assert!(!loaded.telemetry_enabled);
     }
 }

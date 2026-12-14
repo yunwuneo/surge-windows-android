@@ -3,6 +3,7 @@ use super::{
     SurgeRuntime,
 };
 use crate::{
+    driver::InlineModule,
     remote_cache::{self, sha256},
     write_atomic, OutboundMode,
 };
@@ -104,6 +105,21 @@ impl ProfileModules {
             }
         }
         (config, warnings)
+    }
+
+    pub fn inline_modules(&self, data_dir: &Path) -> Vec<InlineModule> {
+        self.0
+            .iter()
+            .filter(|entry| entry.record.enabled)
+            .filter_map(|entry| {
+                let text = entry.read_text(data_dir).ok()?;
+                Some(InlineModule {
+                    name: entry.record.name.clone(),
+                    text,
+                    args: entry.record.args.clone(),
+                })
+            })
+            .collect()
     }
 }
 
@@ -606,10 +622,12 @@ impl SurgeRuntime {
         reason: &str,
     ) -> Result<ProfileSummary> {
         let (config, warnings) = modules.compose(parse_surge_conf_raw(&content), &self.data_dir);
+        let inline_modules = modules.inline_modules(&self.data_dir);
         self.apply_base_change(
             config,
             (name, content),
             modules.records(&self.data_dir),
+            inline_modules,
             warnings,
             reason,
         )
@@ -744,10 +762,15 @@ impl SurgeRuntime {
     }
 
     async fn fetch_profile(&self, url: Url) -> Result<String> {
-        let text = remote_cache::download_profile(url, async {
-            let _op = self.engine_op_lock.lock().await;
-            self.mixed_port_for_remote_fetch().await
-        })
+        let guard = self.remote_fetch_guard();
+        let text = remote_cache::download_profile_with_guard(
+            url,
+            async {
+                let _op = self.engine_op_lock.lock().await;
+                self.remote_fetch_proxy().await
+            },
+            &guard,
+        )
         .await
         .map_err(|error| anyhow!(error.message()))?;
         validate_config_text(&text)?;

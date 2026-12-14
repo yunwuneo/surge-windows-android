@@ -9,8 +9,8 @@ pub use mitm::{
 };
 pub use parser::{
     parse_proxy_list_text, parse_sgmodule_meta, parse_surge_conf, parse_surge_conf_raw,
-    redact_mitm_ca_values, resolve_surge_config, restore_mitm_ca_values, split_surge_csv,
-    wireguard_section_name,
+    redact_mitm_ca_values, redact_profile_for_export, resolve_surge_config, restore_mitm_ca_values,
+    split_surge_csv, wireguard_section_name,
 };
 pub use rule_engine::{
     evaluate_rules, evaluate_rules_with_rulesets, normalize_eval_target, resolve_policy_chain,
@@ -727,5 +727,146 @@ N3 = trojan, edge.example, 443, {{{kv}}}
                 applied
             );
         }
+    }
+
+    #[test]
+    fn export_redaction_strips_all_credential_vectors_including_commented_headers() {
+        let raw = "\
+#!MANAGED-CONFIG https://subuser:subpass@sub.example.com/profile.conf?token=SUPERTOK&auth=AUTHVAL&keep=1#secret=FRAGSEC
+[General]
+loglevel = info
+
+[Proxy] # prod
+SS1 = custom, 1.2.3.4, 8388, aes-256-gcm, SS_POS_SECRET, http://dl.example.com/ss.module
+HTTP1 = http, 1.2.3.5, 8080, HTTP_USER_SEC, HTTP_PASS_SEC, tls=true
+SOCKS1 = socks5-tls, 1.2.3.6, 1080, SOCKS_USER_SEC, SOCKS_PASS_SEC
+Trojan1 = trojan, 1.2.3.7, 443, password=TROJAN_PW_SEC, sni=edge.example.com
+
+[Proxy Group] # groups
+Sub = select, policy-path=https://u1:p1@sub.example.com/nodes?api_key=POLICY_KEY_SEC&flag=ok
+
+[WireGuard Office] # wg
+private-key = WG_PRIV_KEY_SEC=
+self-ip = 10.0.0.2
+peer = (public-key = PUBKEY_KEEP, allowed-ips = \"0.0.0.0/0\", endpoint = 203.0.113.1:51820, preshared-key = WG_PSK_SEC=)
+
+[Keystore] # k
+client-cert = type=pkcs12, base64=PKCS12_B64_SEC, private-key-passphrase=P12_PASSPHRASE_SEC, passphrase=ALT_PASS_SEC
+
+[Rule] # rules
+RULE-SET,https://ruser:rpass@rules.example.com/list?token=RULE_TOK_SEC,DIRECT
+DOMAIN-SET,https://rules.example.com/dom?sig=DOM_SIG_SEC,DIRECT
+AND,((DOMAIN-SET,https://rules.example.com/nested?secret=NEST_SEC),(DEST-PORT,443)),DIRECT
+FINAL,DIRECT
+
+[Header Rewrite] # headers
+http-request ^https://api\\.example\\.com header-replace Authorization \"Bearer HEADER_AUTH_SEC\"
+http-request ^https://api\\.example\\.com header-add Cookie \"sid=COOKIE_SEC\"
+http-request ^https://api\\.example\\.com header-replace X-Api-Key API_KEY_HDR_SEC
+http-request ^https://api\\.example\\.com header-add X-Trace-Id keep-trace-123
+
+[Script] # scripts
+s1 = type=http-request, pattern=.*, script-path=https://suser:spass@js.example.com/a.js?access_token=SCRIPT_TOK_SEC
+";
+        let redacted = redact_profile_for_export(raw);
+        for leaked in [
+            "subuser",
+            "subpass",
+            "SUPERTOK",
+            "AUTHVAL",
+            "FRAGSEC",
+            "SS_POS_SECRET",
+            "HTTP_USER_SEC",
+            "HTTP_PASS_SEC",
+            "SOCKS_USER_SEC",
+            "SOCKS_PASS_SEC",
+            "TROJAN_PW_SEC",
+            "u1:p1",
+            "POLICY_KEY_SEC",
+            "WG_PRIV_KEY_SEC",
+            "WG_PSK_SEC",
+            "PKCS12_B64_SEC",
+            "P12_PASSPHRASE_SEC",
+            "ALT_PASS_SEC",
+            "ruser",
+            "rpass",
+            "RULE_TOK_SEC",
+            "DOM_SIG_SEC",
+            "NEST_SEC",
+            "HEADER_AUTH_SEC",
+            "COOKIE_SEC",
+            "API_KEY_HDR_SEC",
+            "suser",
+            "spass",
+            "SCRIPT_TOK_SEC",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "export redaction leaked `{leaked}`:\n{redacted}"
+            );
+        }
+        // Non-sensitive values must remain intact for usability.
+        assert!(redacted.contains("PUBKEY_KEEP"), "{redacted}");
+        assert!(redacted.contains("keep=1"), "{redacted}");
+        assert!(redacted.contains("keep-trace-123"), "{redacted}");
+        assert!(redacted.contains("sni=edge.example.com"), "{redacted}");
+        assert!(redacted.contains("<redacted>"), "{redacted}");
+    }
+
+    #[test]
+    fn redact_profile_export_redacts_uppercase_and_mixed_case_embedded_urls() {
+        let raw = r#"
+[Rule]
+AND,((RULE-SET,HTTPS://upperu:upperp@sub.example.com/list?token=UP_TOK_1&keep=yes),(DOMAIN-SUFFIX,example.com)),DIRECT
+OR,((DOMAIN-SET,HtTp://mixu:mixp@sub.example.com/dom?sig=MIX_SIG_2),(PROTOCOL,TCP)),DIRECT
+FINAL,DIRECT
+"#;
+        let redacted = redact_profile_for_export(raw);
+        for secret in ["upperu", "upperp", "UP_TOK_1", "mixu", "mixp", "MIX_SIG_2"] {
+            assert!(
+                !redacted.contains(secret),
+                "case-insensitive URL redaction leaked `{secret}`:\n{redacted}"
+            );
+        }
+        assert!(redacted.contains("keep=yes"), "{redacted}");
+        assert!(redacted.contains("<redacted>"), "{redacted}");
+    }
+
+    #[test]
+    fn mitm_hostname_matcher_canonicalizes_ipv4_mapped_and_rejects_unspecified() {
+        let matcher = MitmHostnameMatcher::new(
+            &[
+                "*".to_owned(),
+                "-192.168.1.2:0".to_owned(),
+                "-[::ffff:10.20.30.40]:0".to_owned(),
+            ],
+            true,
+        );
+        for blocked in [
+            "0.0.0.0",
+            "::",
+            "[::]",
+            "::ffff:0.0.0.0",
+            "[::ffff:0.0.0.0]",
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "192.168.1.2",
+            "::ffff:192.168.1.2",
+            "[::ffff:192.168.1.2]",
+            "10.20.30.40",
+            "::ffff:10.20.30.40",
+        ] {
+            assert!(
+                !matcher.matches(blocked, 443),
+                "{blocked} must be excluded from MITM"
+            );
+            assert!(
+                !matcher.allows_plaintext(blocked, 8443),
+                "{blocked} must be excluded from plaintext MITM"
+            );
+        }
+        assert!(matcher.matches("93.184.216.34", 443));
+        assert!(matcher.matches("api.example.com", 443));
     }
 }

@@ -16,8 +16,11 @@ interface SegmentedControlProps<T extends string> {
   onChange: (value: T) => void;
   /** Stretch to the container and share width equally. */
   fill?: boolean;
+  /** Allow smooth horizontal scrolling when options exceed container width on mobile. */
+  scrollable?: boolean;
   size?: "sm" | "md";
   disabled?: boolean;
+  className?: string;
   "aria-label"?: string;
 }
 
@@ -26,15 +29,22 @@ export function SegmentedControl<T extends string>({
   value,
   onChange,
   fill,
+  scrollable,
   size = "md",
   disabled,
+  className,
   "aria-label": ariaLabel,
 }: SegmentedControlProps<T>) {
   return (
     <div
       role="radiogroup"
       aria-label={ariaLabel}
-      className={cn("gap-0.5 rounded-md bg-seg-track p-0.5", fill ? "flex w-full" : "inline-flex")}
+      className={cn(
+        "gap-0.5 rounded-md bg-seg-track p-0.5",
+        scrollable ? "flex max-w-full overflow-x-auto scrollbar-none" : fill ? "flex w-full" : "inline-flex",
+        fill && scrollable && "w-full",
+        className
+      )}
       onKeyDown={(event) => {
         const step = ["ArrowRight", "ArrowDown"].includes(event.key) ? 1
           : ["ArrowLeft", "ArrowUp"].includes(event.key) ? -1 : 0;
@@ -62,7 +72,10 @@ export function SegmentedControl<T extends string>({
             onClick={() => onChange(opt.value)}
             className={cn(
               "flex items-center justify-center gap-1.5 rounded-[5px] text-xs font-medium whitespace-nowrap transition-[background-color,color,box-shadow] duration-[160ms]",
-              size === "sm" ? "h-[22px] px-2" : "h-6 px-2.5",
+              size === "sm"
+                ? "h-[22px] max-md:min-h-11 max-md:min-w-11 px-2 max-md:px-2.5"
+                : "h-6 max-md:min-h-11 max-md:min-w-11 px-2.5 max-md:px-3",
+              scrollable ? "shrink-0" : "",
               fill && "flex-1",
               active
                 ? "bg-seg-thumb text-primary shadow-segment"

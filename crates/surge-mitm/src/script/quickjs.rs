@@ -1,6 +1,6 @@
 use super::{
     http_client::{self, HttpCall, HttpReply, MAX_HTTP_BODY},
-    ScriptNotificationSink, ScriptRunFailure,
+    QuickJsLimits, ScriptNotificationSink, ScriptRunFailure,
 };
 use crate::{
     events::is_sensitive_header,
@@ -25,6 +25,7 @@ use rquickjs::{
 use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
+    net::IpAddr,
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -36,9 +37,6 @@ use surge_conf::ScriptEntry;
 use tokio::sync::Semaphore;
 
 static NEXT_LOG_ID: AtomicU64 = AtomicU64::new(1);
-const MAX_HTTP_CALLS: usize = 8;
-const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
-const STACK_LIMIT: usize = 1024 * 1024;
 const MAX_SCRIPT_HEADERS: usize = 64 * 1024;
 
 pub struct QuickJsExecutor {
@@ -48,7 +46,13 @@ pub struct QuickJsExecutor {
     notifications: Option<Arc<dyn ScriptNotificationSink>>,
     dialer: Socks5UpstreamDialer,
     tls: UpstreamTlsConnector,
+    blocked_ips: RwLock<Vec<IpAddr>>,
     blocked_ports: RwLock<Vec<u16>>,
+    default_timeout_secs: u64,
+    max_timeout_secs: u64,
+    memory_limit_bytes: usize,
+    max_stack_bytes: usize,
+    max_http_calls: usize,
     slots: Arc<Semaphore>,
 }
 
@@ -61,6 +65,29 @@ impl QuickJsExecutor {
         dialer: Socks5UpstreamDialer,
         blocked_ports: Vec<u16>,
     ) -> Result<Self> {
+        Self::new_with_limits(
+            sources,
+            persistent,
+            logs,
+            notifications,
+            dialer,
+            QuickJsLimits {
+                blocked_ports,
+                ..QuickJsLimits::default()
+            },
+        )
+    }
+
+    pub fn new_with_limits(
+        sources: BTreeMap<String, String>,
+        persistent: Arc<PersistentStore>,
+        logs: Arc<ScriptLogStore>,
+        notifications: Option<Arc<dyn ScriptNotificationSink>>,
+        dialer: Socks5UpstreamDialer,
+        limits: QuickJsLimits,
+    ) -> Result<Self> {
+        let max_timeout_secs = limits.max_timeout_secs.max(1);
+        let default_timeout_secs = limits.default_timeout_secs.clamp(1, max_timeout_secs);
         Ok(Self {
             sources: Arc::new(RwLock::new(sources)),
             persistent,
@@ -68,8 +95,14 @@ impl QuickJsExecutor {
             notifications,
             dialer,
             tls: UpstreamTlsConnector::new(false)?,
-            blocked_ports: RwLock::new(blocked_ports),
-            slots: Arc::new(Semaphore::new(8)),
+            blocked_ips: RwLock::new(limits.blocked_ips),
+            blocked_ports: RwLock::new(limits.blocked_ports),
+            default_timeout_secs,
+            max_timeout_secs,
+            memory_limit_bytes: limits.memory_limit_bytes.max(1024 * 1024),
+            max_stack_bytes: limits.max_stack_bytes.max(128 * 1024),
+            max_http_calls: limits.max_http_calls,
+            slots: Arc::new(Semaphore::new(limits.max_concurrency.max(1))),
         })
     }
 
@@ -78,7 +111,26 @@ impl QuickJsExecutor {
     }
 
     pub fn block_control_port(&self, port: u16) {
-        self.blocked_ports.write().push(port);
+        let mut ports = self.blocked_ports.write();
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+
+    pub fn set_blocked_ports(&self, ports: Vec<u16>) {
+        *self.blocked_ports.write() = ports;
+    }
+
+    pub fn block_ip(&self, ip: IpAddr) {
+        let canonical = ip.to_canonical();
+        let mut ips = self.blocked_ips.write();
+        if !ips.contains(&canonical) {
+            ips.push(canonical);
+        }
+    }
+
+    pub fn set_blocked_ips(&self, ips: Vec<IpAddr>) {
+        *self.blocked_ips.write() = ips.into_iter().map(|ip| ip.to_canonical()).collect();
     }
 
     async fn execute(
@@ -89,7 +141,13 @@ impl QuickJsExecutor {
     ) -> Result<(ScriptOutput, String)> {
         let start = Instant::now();
         let timestamp = Utc::now();
-        let deadline = start + Duration::from_secs(script.timeout_secs.unwrap_or(5).clamp(1, 30));
+        let deadline = start
+            + Duration::from_secs(
+                script
+                    .timeout_secs
+                    .unwrap_or(self.default_timeout_secs)
+                    .clamp(1, self.max_timeout_secs),
+            );
         let id = format!("script-{}", NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed));
         let request_id = request.request_id.clone();
         let sanitized_url = sanitize_url(&request.url);
@@ -125,7 +183,11 @@ impl QuickJsExecutor {
                 persistent: self.persistent.clone(),
                 dialer: self.dialer.clone(),
                 tls: self.tls.clone(),
+                blocked_ips: self.blocked_ips.read().clone(),
                 blocked_ports: self.blocked_ports.read().clone(),
+                memory_limit_bytes: self.memory_limit_bytes,
+                max_stack_bytes: self.max_stack_bytes,
+                max_http_calls: self.max_http_calls,
                 deadline,
                 timestamp,
             };
@@ -357,7 +419,11 @@ struct Sandbox {
     persistent: Arc<PersistentStore>,
     dialer: Socks5UpstreamDialer,
     tls: UpstreamTlsConnector,
+    blocked_ips: Vec<IpAddr>,
     blocked_ports: Vec<u16>,
+    memory_limit_bytes: usize,
+    max_stack_bytes: usize,
+    max_http_calls: usize,
     deadline: Instant,
     timestamp: DateTime<Utc>,
 }
@@ -371,8 +437,8 @@ impl Sandbox {
         source: String,
     ) -> std::result::Result<ScriptOutput, RunError> {
         let runtime = AsyncRuntime::new().map_err(|_| RunError::Engine)?;
-        runtime.set_memory_limit(MEMORY_LIMIT).await;
-        runtime.set_max_stack_size(STACK_LIMIT).await;
+        runtime.set_memory_limit(self.memory_limit_bytes).await;
+        runtime.set_max_stack_size(self.max_stack_bytes).await;
         let done = Arc::new(AtomicBool::new(false));
         let stop = done.clone();
         let deadline = self.deadline;
@@ -446,7 +512,13 @@ impl Sandbox {
             let limit = self.deadline.min(Instant::now() + call.timeout);
             let reply = tokio::time::timeout_at(
                 limit.into(),
-                http_client::fetch(call, &self.dialer, &self.tls, &self.blocked_ports),
+                http_client::fetch(
+                    call,
+                    &self.dialer,
+                    &self.tls,
+                    &self.blocked_ips,
+                    &self.blocked_ports,
+                ),
             )
             .await;
             result = match reply {
@@ -528,6 +600,8 @@ impl Sandbox {
             "system",
             if cfg!(target_os = "android") {
                 "Android"
+            } else if cfg!(target_os = "linux") {
+                "Linux"
             } else {
                 "Windows"
             },
@@ -622,13 +696,17 @@ impl Sandbox {
             )?;
         }
         globals.set("console", console)?;
-        install_http_client(ctx, calls)
+        install_http_client(ctx, calls, self.max_http_calls)
     }
 }
 
 type HttpQueue<'js> = Rc<RefCell<(usize, VecDeque<(HttpCall, Function<'js>)>)>>;
 
-fn install_http_client<'js>(ctx: &Ctx<'js>, calls: HttpQueue<'js>) -> rquickjs::Result<()> {
+fn install_http_client<'js>(
+    ctx: &Ctx<'js>,
+    calls: HttpQueue<'js>,
+    max_http_calls: usize,
+) -> rquickjs::Result<()> {
     let client = Object::new(ctx.clone())?;
     for (name, method) in [
         ("get", Method::GET),
@@ -647,7 +725,7 @@ fn install_http_client<'js>(ctx: &Ctx<'js>, calls: HttpQueue<'js>) -> rquickjs::
                 move |ctx: Ctx<'js>, options: Value<'js>, callback: Function<'js>| {
                     let allowed = {
                         let mut queue = queue.borrow_mut();
-                        let allowed = queue.0 < MAX_HTTP_CALLS;
+                        let allowed = queue.0 < max_http_calls;
                         queue.0 = queue.0.saturating_add(1);
                         allowed
                     };

@@ -2,7 +2,7 @@ import type { ButtonHTMLAttributes, ReactNode } from "react";
 import { cn } from "./cn";
 
 type Variant = "primary" | "secondary" | "plain" | "destructive";
-type Size = "sm" | "md";
+type Size = "sm" | "md" | "lg";
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: Variant;
@@ -27,8 +27,9 @@ const VARIANTS: Record<Variant, string> = {
 };
 
 const SIZES: Record<Size, { base: string; padded: string; square: string }> = {
-  sm: { base: "h-6 text-xs", padded: "px-2.5", square: "w-6" },
-  md: { base: "h-7 text-body", padded: "px-3", square: "w-7" },
+  sm: { base: "h-6 max-md:min-h-9 max-md:touch-target text-xs", padded: "px-2.5 max-md:px-3", square: "w-6 max-md:w-9" },
+  md: { base: "h-7 max-md:min-h-10 max-md:touch-target text-body", padded: "px-3 max-md:px-3.5", square: "w-7 max-md:w-10" },
+  lg: { base: "min-h-11 text-body", padded: "px-4 py-2", square: "h-11 w-11" },
 };
 
 /** macOS-style push button: 24 / 28px tall, 6px radius. */

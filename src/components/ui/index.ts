@@ -1,4 +1,5 @@
 export { Banner } from "./Banner";
+export { BottomSheet } from "./BottomSheet";
 export { Button } from "./Button";
 export { cn } from "./cn";
 export { EmptyState } from "./EmptyState";

@@ -1,15 +1,21 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, Copy, Download, FileCode2, FolderOpen, Monitor, Radio, RotateCw, Save, Shield, TriangleAlert } from "lucide-react";
 import { surgeBridge } from "../lib/bridge";
+import { isLinuxServerCapabilities, useCapabilities } from "../lib/capabilities";
 import { readHostSection, replaceHostSection, updateGeneralKeys, updateMitmKeys } from "../lib/confEditor";
 import { DEFAULT_DASHBOARD_LAYOUT, type DashboardLayoutPrefs } from "../lib/dashboardLayout";
 import { DISCLAIMER_HEADING, DISCLAIMER_SUMMARY, UNOFFICIAL_BADGE_FULL, UNOFFICIAL_BADGE_SHORT } from "../lib/disclaimer";
 import { downloadText } from "../lib/download";
+import { draftStore } from "../lib/draftStore";
 import { formatExactTime, formatInterval, sanitizeRemoteText, sanitizeRemoteUrl } from "../lib/format";
 import { SETTINGS_SECTIONS, type SettingsSection } from "../lib/settingsNavigation";
 import type { ThemePreference } from "../lib/theme";
+import type { RevisionConflictApiError } from "../lib/webBridge";
+import type { GatewayStatus, SessionInfo } from "../types/server";
 import type { DesktopPreferences, ExternalResourcesSnapshot, ProfileSummary, RuntimeStatus } from "../types/surge";
+import type { ConflictFieldDiff } from "./ConflictModal";
 import { DisclaimerPoints } from "./DisclaimerPoints";
+import { LinuxGatewaySettings, type LinuxSettingsSection } from "./LinuxGatewaySettings";
 import { THEME_OPTIONS } from "./Sidebar";
 import {
   DnsSettings, GENERAL_KEYS, MITM_KEYS, MitmProfileSettings, NetworkSettings, ProbeSettings, parseListener,
@@ -21,6 +27,8 @@ interface SettingsViewProps {
   active: boolean;
   section: SettingsSection;
   onChangeSection: (section: SettingsSection) => void;
+  linuxSection?: LinuxSettingsSection;
+  onChangeLinuxSection?: (section: LinuxSettingsSection) => void;
   dashboardFocus: number;
   layout: DashboardLayoutPrefs;
   onChangeLayout: (layout: DashboardLayoutPrefs) => void;
@@ -30,9 +38,21 @@ interface SettingsViewProps {
   onReloadPreferences: () => void;
   onChangePreferences: (preferences: DesktopPreferences) => void;
   status: RuntimeStatus;
+  gatewayStatus?: GatewayStatus | null;
+  sessionInfo?: SessionInfo | null;
   profile: ProfileSummary | null;
   runtimeBusy: boolean;
-  onSaveProfile: (name: string, raw: string) => Promise<ProfileSummary | undefined>;
+  writeDisabled?: boolean;
+  onSaveProfile: (
+    name: string,
+    raw: string,
+    expectedRevision?: number,
+    conflictHooks?: {
+      title?: string;
+      onKeepLocalDraft?: (nextRev: number) => void;
+      onLoadServerLatest?: () => void;
+    }
+  ) => Promise<ProfileSummary | undefined>;
   onUpdateManaged: () => Promise<ProfileSummary | string[] | undefined>;
   onImportManaged: (url: string, name: string | null) => Promise<ProfileSummary | string[] | undefined>;
   externalResources: ExternalResourcesSnapshot;
@@ -43,6 +63,24 @@ interface SettingsViewProps {
   onOpenCa: () => void;
   onToggleMitm: () => void;
   onToggleCapture: () => void;
+  onToggleTun?: () => void;
+  onRestartEngine?: () => void;
+  onGatewayUpdated?: (gw: GatewayStatus) => void;
+  onConfirmTrial?: (trialId: string) => void;
+  onRollbackTrial?: (trialId?: string) => void;
+  onConflictError?: (
+    err: RevisionConflictApiError,
+    context: {
+      title: string;
+      fieldDiffs?: ConflictFieldDiff[];
+      onKeepLocalDraft: (nextRev: number) => void;
+      onLoadServerLatest: () => void;
+    }
+  ) => void;
+  onLogout?: () => void;
+  onLogoutAll?: () => void;
+  onPasswordChanged?: () => void;
+  onAfterRestore?: () => Promise<void>;
   onInstallKernel: () => void;
   onDetectKernel: () => void;
   theme: ThemePreference;
@@ -56,6 +94,7 @@ interface SettingsViewProps {
 type SettingsDraft = {
   name: string;
   rawContent: string;
+  baseRevision: number;
   general: Partial<GeneralDraft>;
   mitm: Partial<MitmDraft>;
   hosts?: HostMapping[];
@@ -121,6 +160,8 @@ function validationMessage(draft: SettingsDraft): string | null {
 export default function SettingsView(props: SettingsViewProps) {
   const { active, section, onChangeSection, dashboardFocus, layout, onChangeLayout, status, profile,
     runtimeBusy, onSaveProfile, onEditConfig, theme, onThemeChange } = props;
+  const capabilities = useCapabilities();
+  const isLinux = isLinuxServerCapabilities(capabilities);
   const showToast = useToast();
   const [draft, setDraft] = useState<SettingsDraft | null>(null);
   const [saving, setSaving] = useState(false);
@@ -129,11 +170,32 @@ export default function SettingsView(props: SettingsViewProps) {
   const dashboard = useRef<HTMLDivElement>(null);
   const lastFocus = useRef(0);
   const originalHosts = useMemo(() => readHostSection(profile?.rawContent ?? ""), [profile?.rawContent]);
-  const changedBase = Boolean(draft && (draft.name !== profile?.name || draft.rawContent !== profile?.rawContent));
+  const changedBase = Boolean(
+    draft &&
+      (draft.name !== profile?.name ||
+        draft.rawContent !== profile?.rawContent ||
+        (profile?.profileRevision !== undefined && draft.baseRevision < profile.profileRevision))
+  );
   const originalGeneral = profile && { ...profile.parsed.general, testTimeoutSecs: String(profile.parsed.general.testTimeoutSecs) };
   const general = originalGeneral && { ...originalGeneral, ...draft?.general };
   const mitm = profile && { ...profile.parsed.mitm, ...draft?.mitm };
   const hosts = draft?.hosts ?? originalHosts;
+
+  // Register SettingsView .conf draft in global draftStore for 401 reauth preservation & logout draft guard
+  useEffect(() => {
+    if (draft) {
+      draftStore.set({
+        key: "settings",
+        label: `设置页配置草稿 (${draft.name})`,
+        filename: draft.name,
+        baseRevision: draft.baseRevision,
+      });
+    } else {
+      draftStore.clear("settings");
+    }
+  }, [draft]);
+
+  useEffect(() => () => draftStore.clear("settings"), []);
 
   useLayoutEffect(() => {
     if (!active) return;
@@ -145,9 +207,17 @@ export default function SettingsView(props: SettingsViewProps) {
   }, [active, dashboardFocus, section]);
 
   const update = (change: (previous: SettingsDraft) => SettingsDraft) => {
-    if (!profile || changedBase || inFlight.current) return;
+    if (!profile || inFlight.current) return;
     setDraft((current) => {
-      const next = change(current ?? { name: profile.name, rawContent: profile.rawContent, general: {}, mitm: {} });
+      const next = change(
+        current ?? {
+          name: profile.name,
+          rawContent: profile.rawContent,
+          baseRevision: profile.profileRevision,
+          general: {},
+          mitm: {},
+        }
+      );
       return Object.keys(next.general).length || Object.keys(next.mitm).length || next.hosts !== undefined ? next : null;
     });
   };
@@ -166,23 +236,35 @@ export default function SettingsView(props: SettingsViewProps) {
   }));
 
   const save = async () => {
-    if (!draft || !profile || changedBase || runtimeBusy || inFlight.current) return;
+    if (!draft || !profile || runtimeBusy || inFlight.current) return;
     const error = validationMessage(draft);
     if (error) {
       showToast({ tone: "warning", message: error });
       return;
     }
-    let raw = updateGeneralKeys(profile.rawContent, configUpdates(draft.general, GENERAL_KEYS));
+    const baseText = draft.rawContent;
+    let raw = updateGeneralKeys(baseText, configUpdates(draft.general, GENERAL_KEYS));
     raw = updateMitmKeys(raw, configUpdates(draft.mitm, MITM_KEYS));
     if (draft.hosts) raw = replaceHostSection(raw, draft.hosts.map(({ pattern, value }) => ({ pattern: pattern.trim(), value: value.trim() })));
-    if (raw === profile.rawContent) {
+    if (raw === profile.rawContent && !changedBase) {
       setDraft(null);
       return;
     }
     inFlight.current = true;
     setSaving(true);
     try {
-      if (await onSaveProfile(profile.name, raw)) setDraft(null);
+      const saved = await onSaveProfile(draft.name, raw, draft.baseRevision, {
+        title: `设置页配置草稿 (${draft.name}) 与服务器最新配置存在版本冲突`,
+        onKeepLocalDraft: (nextRev) => {
+          setDraft((cur) => (cur ? { ...cur, baseRevision: nextRev } : cur));
+          showToast({ tone: "info", message: `已保留设置草稿并同步基准版本 #${nextRev}，复核后可再次保存` });
+        },
+        onLoadServerLatest: () => {
+          setDraft(null);
+          showToast({ tone: "info", message: "已放弃本地设置草稿并加载服务器最新配置" });
+        },
+      });
+      if (saved) setDraft(null);
     } finally {
       inFlight.current = false;
       setSaving(false);
@@ -190,17 +272,68 @@ export default function SettingsView(props: SettingsViewProps) {
   };
   const configWaiting = <EmptyState title="正在读取当前配置档…" />;
 
+  if (isLinux) {
+    return (
+      <LinuxGatewaySettings
+        active={active}
+        section={props.linuxSection ?? "gateway"}
+        onChangeSection={props.onChangeLinuxSection ?? (() => {})}
+        dashboardFocus={dashboardFocus}
+        status={status}
+        gatewayStatus={props.gatewayStatus ?? null}
+        sessionInfo={props.sessionInfo ?? null}
+        profile={profile}
+        runtimeBusy={runtimeBusy}
+        writeDisabled={props.writeDisabled ?? false}
+        layout={layout}
+        onChangeLayout={onChangeLayout}
+        theme={theme}
+        onThemeChange={onThemeChange}
+        appVersion={props.appVersion}
+        general={general ?? undefined}
+        mitm={mitm ?? undefined}
+        hosts={hosts}
+        profileDraftDirty={Boolean(draft)}
+        profileSaving={saving}
+        profileChangedBase={changedBase}
+        profileDraftBaseRev={draft?.baseRevision}
+        onEditGeneral={editGeneral}
+        onEditMitm={editMitm}
+        onEditHosts={editHosts}
+        onSaveProfileDraft={save}
+        onDiscardProfileDraft={() => setDraft(null)}
+        onEditConfig={onEditConfig}
+        onOpenCa={props.onOpenCa}
+        onToggleMitm={props.onToggleMitm}
+        onToggleCapture={props.onToggleCapture}
+        onToggleTun={props.onToggleTun ?? (() => {})}
+        onRestartEngine={props.onRestartEngine ?? (() => {})}
+        onGatewayUpdated={props.onGatewayUpdated ?? (() => {})}
+        onConfirmTrial={props.onConfirmTrial ?? (() => {})}
+        onRollbackTrial={props.onRollbackTrial ?? (() => {})}
+        onConflictError={props.onConflictError ?? (() => {})}
+        onOpenWelcome={props.onOpenWelcome}
+        onLogout={props.onLogout ?? (() => {})}
+        onLogoutAll={props.onLogoutAll ?? (() => {})}
+        onPasswordChanged={props.onPasswordChanged}
+        onAfterRestore={props.onAfterRestore ?? (async () => {})}
+      />
+    );
+  }
+
   return (
     <div className="flex h-full min-w-0 flex-col">
       <PageHeader title="设置" subtitle="管理桌面行为与当前配置档" />
       <div className="shrink-0 overflow-x-auto px-4 pb-3 sm:px-7">
-        <SegmentedControl fill aria-label="设置分类" options={[...SETTINGS_SECTIONS]} value={section} onChange={onChangeSection} />
+        <SegmentedControl fill scrollable aria-label="设置分类" options={[...SETTINGS_SECTIONS]} value={section} onChange={onChangeSection} />
       </div>
       {draft && (
         <div className="flex shrink-0 flex-wrap items-center gap-2 border-y border-separator bg-surface-subtle px-4 py-2 sm:px-7">
           <Tag tone="orange">未保存</Tag>
           <span className="min-w-0 flex-1 text-xs text-secondary" role="status">
-            {changedBase ? draft.name + " 已有新的配置内容，请放弃此草稿后重新编辑。" : draft.name}
+            {changedBase
+              ? `${draft.name} 已在其他视图更新，为避免覆盖最新配置已暂停保存，请先放弃当前草稿再重新编辑。`
+              : draft.name}
           </span>
           <Button disabled={saving} variant="plain" onClick={() => setDraft(null)}>放弃</Button>
           <Button data-settings-save variant="primary" disabled={saving || runtimeBusy || changedBase} onClick={() => void save()} icon={<Save className="size-3.5" />}>
@@ -238,22 +371,35 @@ export default function SettingsView(props: SettingsViewProps) {
                 </GroupedList>
               </Section>
             </div>
+            <Section
+              title="隐私与诊断遥测"
+              footer="仅在部署环境已启用遥测并配置上报地址时才会发送脱敏运行与错误日志；环境未配置时开启不会报错，也不会外发任何数据。不会采集代理节点凭据、流量内容或隐私配置。"
+            >
+              <GroupedList>
+                <PreferenceRow
+                  {...props}
+                  name="telemetryEnabled"
+                  label="上报脱敏诊断日志"
+                  description="默认关闭 · 仅在环境启用上报配置时生效"
+                />
+              </GroupedList>
+            </Section>
           </>
         )}
         {section === "network" && (
           <>
-            {general ? <fieldset className="min-w-0 space-y-4" disabled={runtimeBusy || saving || changedBase}>
+            {general ? <fieldset className="min-w-0 space-y-4" disabled={runtimeBusy || saving}>
               <NetworkSettings values={general} edit={editGeneral} status={status} compiledJson={profile?.compiledSingboxJson} />
             </fieldset> : configWaiting}
             <AdminSettings status={status} busy={runtimeBusy} />
           </>
         )}
-        {section === "dns" && (general ? <fieldset className="min-w-0 space-y-4" disabled={runtimeBusy || saving || changedBase}>
+        {section === "dns" && (general ? <fieldset className="min-w-0 space-y-4" disabled={runtimeBusy || saving}>
           <DnsSettings values={general} edit={editGeneral} hosts={hosts} onHosts={editHosts} onEditConfig={onEditConfig} />
         </fieldset> : configWaiting)}
         {section === "sync" && (
           <>
-            {general ? <fieldset className="min-w-0" disabled={runtimeBusy || saving || changedBase}>
+            {general ? <fieldset className="min-w-0" disabled={runtimeBusy || saving}>
               <ProbeSettings values={general} edit={editGeneral} />
             </fieldset> : configWaiting}
             <SyncSettings {...props} dirty={Boolean(draft)} />
@@ -262,7 +408,7 @@ export default function SettingsView(props: SettingsViewProps) {
         {section === "capture" && (
           <>
             <CaptureSettings {...props} />
-            {mitm ? <fieldset className="min-w-0" disabled={runtimeBusy || saving || changedBase}>
+            {mitm ? <fieldset className="min-w-0" disabled={runtimeBusy || saving}>
               <MitmProfileSettings values={mitm} edit={editMitm} />
             </fieldset> : configWaiting}
           </>

@@ -1,0 +1,46 @@
+[Unit]
+Description=Surge Linux Web Management Service
+After=network.target surge-netd.service
+Wants=surge-netd.service
+
+[Service]
+Type=exec
+User=surge-web
+Group=surge-web
+SupplementaryGroups=surge-net-ipc
+ExecStart=/usr/bin/surge-server webd
+WorkingDirectory=/var/lib/surge-web
+StateDirectory=surge-web
+StateDirectoryMode=0700
+RuntimeDirectory=surge-web
+RuntimeDirectoryMode=0700
+UMask=0077
+
+Restart=on-failure
+RestartSec=3s
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=20s
+
+# Zero capabilities by default (bind :8443; add CAP_NET_BIND_SERVICE via drop-in only if :443 is needed).
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateDevices=yes
+DevicePolicy=closed
+# No AF_NETLINK access: surge-webd communicates with surge-netd only via typed Unix Socket IPC.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+InaccessiblePaths=-/var/lib/surge-net
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

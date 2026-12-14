@@ -103,7 +103,7 @@ export function CommandPalette({ groups, onClose }: { groups: PaletteGroup[]; on
           aria-controls={listId}
           aria-activedescendant={selected ? `${listId}-${selectedIndex}` : undefined}
           aria-autocomplete="list"
-          className="min-w-0 flex-1 rounded-sm bg-transparent px-1.5 py-0.5 text-body placeholder:text-tertiary"
+          className="min-w-0 flex-1 rounded-sm bg-transparent px-1.5 py-0.5 text-body max-md:text-[16px] placeholder:text-tertiary"
           placeholder="搜索页面、配置或命令"
           value={query}
           onChange={(event) => {
@@ -122,7 +122,7 @@ export function CommandPalette({ groups, onClose }: { groups: PaletteGroup[]; on
             }
           }}
         />
-        <kbd className="rounded-sm border border-outline-strong bg-surface px-1.5 py-0.5 font-mono text-caption text-secondary">Esc</kbd>
+        <kbd className="hidden rounded-sm border border-outline-strong bg-surface px-1.5 py-0.5 font-mono text-caption text-secondary md:inline">Esc</kbd>
       </div>
       <div id={listId} role="listbox" aria-label="命令" className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
         {!commands.length && <EmptyState title="没有匹配的命令" />}
@@ -142,20 +142,20 @@ export function CommandPalette({ groups, onClose }: { groups: PaletteGroup[]; on
                   onMouseMove={() => setHighlighted(command.id)}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => execute(command)}
-                  className={cn("flex min-h-8 cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1 text-body",
+                  className={cn("flex min-h-8 max-md:min-h-11 cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1 text-body",
                     groupIndex === 0 && "scroll-mt-6", active && "bg-selected-soft text-accent-fg")}
                 >
                   {command.icon && <span className="shrink-0">{command.icon}</span>}
                   <span className="min-w-0 flex-1 truncate">{command.label}</span>
                   {command.detail && <span className="max-w-40 truncate text-caption text-secondary">{command.detail}</span>}
-                  {command.shortcut && <kbd className="shrink-0 font-mono text-caption text-secondary">{command.shortcut}</kbd>}
+                  {command.shortcut && <kbd className="hidden shrink-0 font-mono text-caption text-secondary md:inline">{command.shortcut}</kbd>}
                 </div>
               );
             })}
           </div>
         ))}
       </div>
-      <footer className="flex shrink-0 items-center gap-3 border-t border-separator px-4 py-2 text-caption text-secondary">
+      <footer className="hidden shrink-0 items-center gap-3 border-t border-separator px-4 py-2 text-caption text-secondary md:flex">
         <span className="flex items-center gap-0.5"><ArrowUp className="size-3" /><ArrowDown className="size-3" />选择</span>
         <span className="flex items-center gap-1"><CornerDownLeft className="size-3" />执行</span>
       </footer>

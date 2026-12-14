@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Radio, TriangleAlert, X } from "lucide-react";
+import { isLinuxServerCapabilities, useCapabilities } from "../lib/capabilities";
 import {
   DISCLAIMER_HEADING, DISCLAIMER_SUMMARY, UNOFFICIAL_BADGE_FULL, WELCOME_ACCEPT_BUTTON, WELCOME_ACCEPT_REMINDER,
-  WELCOME_CHECKBOX_LABEL, WELCOME_CHECKED_HINT, WELCOME_REVIEW_FOOTER, WELCOME_REVIEW_HINT,
-  WELCOME_SUBTITLE, WELCOME_TITLE, WELCOME_UNCHECKED_HINT,
+  WELCOME_CHECKBOX_LABEL, WELCOME_CHECKED_HINT, WELCOME_REVIEW_FOOTER, WELCOME_REVIEW_FOOTER_LINUX,
+  WELCOME_REVIEW_HINT, WELCOME_REVIEW_HINT_LINUX, WELCOME_SUBTITLE, WELCOME_SUBTITLE_LINUX,
+  WELCOME_TITLE, WELCOME_TITLE_LINUX, WELCOME_UNCHECKED_HINT,
 } from "../lib/disclaimer";
 import { DisclaimerPoints } from "./DisclaimerPoints";
 import { Button, cn, GroupedList, Tag } from "./ui";
@@ -17,6 +19,8 @@ interface WelcomeModalProps {
 }
 
 export function WelcomeModal({ open, mode, appVersion, onAccept, onClose }: WelcomeModalProps) {
+  const capabilities = useCapabilities();
+  const isLinux = isLinuxServerCapabilities(capabilities);
   const dialog = useRef<HTMLDialogElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
   const checkbox = useRef<HTMLInputElement>(null);
@@ -121,12 +125,12 @@ export function WelcomeModal({ open, mode, appVersion, onAccept, onClose }: Welc
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <h2 id="welcome-title" ref={title} tabIndex={-1} className="font-display text-metric-md font-semibold tracking-tight text-primary focus:outline-none">
-              {WELCOME_TITLE}
+              {isLinux ? WELCOME_TITLE_LINUX : WELCOME_TITLE}
             </h2>
             <Tag tone="orange">{UNOFFICIAL_BADGE_FULL}</Tag>
             {appVersion && <Tag mono>v{appVersion}</Tag>}
           </div>
-          <p className="mt-1 text-xs text-secondary">{WELCOME_SUBTITLE}</p>
+          <p className="mt-1 text-xs text-secondary">{isLinux ? WELCOME_SUBTITLE_LINUX : WELCOME_SUBTITLE}</p>
         </div>
         {!onboarding && (
           <Button id="welcome-close" variant="plain" square aria-label="关闭欢迎与免责声明" onClick={onClose} className="shrink-0">
@@ -146,7 +150,11 @@ export function WelcomeModal({ open, mode, appVersion, onAccept, onClose }: Welc
         <GroupedList>
           <DisclaimerPoints />
         </GroupedList>
-        {onboarding && <p className="px-1 text-caption text-secondary">{WELCOME_REVIEW_HINT}</p>}
+        {onboarding && (
+          <p className="px-1 text-caption text-secondary">
+            {isLinux ? WELCOME_REVIEW_HINT_LINUX : WELCOME_REVIEW_HINT}
+          </p>
+        )}
       </div>
 
       <footer className="shrink-0 border-t border-separator bg-surface-subtle px-6 py-3.5">
@@ -180,7 +188,9 @@ export function WelcomeModal({ open, mode, appVersion, onAccept, onClose }: Welc
           </>
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-caption text-secondary">{WELCOME_REVIEW_FOOTER}</span>
+            <span className="text-caption text-secondary">
+              {isLinux ? WELCOME_REVIEW_FOOTER_LINUX : WELCOME_REVIEW_FOOTER}
+            </span>
             <Button variant="primary" size="md" onClick={onClose} className="ml-auto">关闭</Button>
           </div>
         )}

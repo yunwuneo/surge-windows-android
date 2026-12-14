@@ -1,0 +1,45 @@
+[Unit]
+Description=Surge Linux Server
+After=network.target
+
+[Service]
+Type=exec
+User=surge-server
+Group=surge-server
+# The packaged sing-box is installed at /usr/lib/surge-server/sing-box.
+ExecStart=/usr/bin/surge-server daemon
+ExecStopPost=/usr/bin/surge-server cleanup-tun
+WorkingDirectory=/var/lib/surge-server
+StateDirectory=surge-server
+StateDirectoryMode=0700
+# The daemon creates control.sock in this directory.
+RuntimeDirectory=surge-server
+RuntimeDirectoryMode=0700
+UMask=0077
+
+Restart=on-failure
+RestartSec=5s
+# Let the daemon stop sing-box before systemd kills remaining processes.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateDevices=yes
+DevicePolicy=closed
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

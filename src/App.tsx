@@ -1,23 +1,50 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { AlertCircle, BookOpen, Shield } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, BookOpen, LogOut } from "lucide-react";
+import { AuthGate } from "./components/AuthGate";
 import { CommandPalette, type PaletteGroup } from "./components/CommandPalette";
+import { ConflictModal, type ConflictFieldDiff, type ConflictModalData } from "./components/ConflictModal";
 import { resourceIssueTone, type ExternalResourceActions } from "./components/ExternalResourceUi";
+import { useGatewayShortBadge } from "./components/GatewayPanel";
+import { GlobalStatusStack } from "./components/GlobalStatusStack";
 import { MitmView, type MitmSubTab } from "./components/MitmView";
+import { MobileMoreSheet, MobileTabBar, MobileTopBar, QuickControlSheet, TabletRail } from "./components/MobileNav";
 import { OverviewView } from "./components/OverviewView";
 import { PoliciesView } from "./components/PoliciesView";
 import { ProfilesView, type ProfilesSubTab } from "./components/ProfilesView";
 import { RequestsView } from "./components/RequestsView";
 import { RulesView } from "./components/RulesView";
-import { MODE_OPTIONS, NAV_ITEMS, Sidebar, THEME_OPTIONS } from "./components/Sidebar";
+import { MODE_OPTIONS, NAV_ITEMS, Sidebar, THEME_OPTIONS, type SidebarProps } from "./components/Sidebar";
 import { UpdateModal } from "./components/UpdateModal";
 import { WelcomeModal } from "./components/WelcomeModal";
-import { Banner, Button, EmptyState, useToast, type ToastTone } from "./components/ui";
+import { Button, EmptyState, useToast, type ToastTone } from "./components/ui";
 import { EMPTY_EXTERNAL_RESOURCES, EMPTY_MITM_STATUS, isTauriRuntime, surgeBridge } from "./lib/bridge";
+import {
+  CapabilitiesProvider,
+  DEFAULT_LINUX_CAPABILITIES,
+  DESKTOP_CAPABILITIES,
+  isLinuxServerCapabilities,
+  LINUX_SETTINGS_SECTIONS,
+  useCapabilities,
+  type LinuxSettingsSection,
+  type PlatformCapabilities,
+} from "./lib/capabilities";
 import { loadDashboardLayout, saveDashboardLayout, type DashboardLayoutPrefs } from "./lib/dashboardLayout";
 import { acceptDisclaimer, hasAcceptedDisclaimer } from "./lib/disclaimer";
-import { SETTINGS_SECTIONS, type SettingsSection } from "./lib/settingsNavigation";
+import { draftStore } from "./lib/draftStore";
 import { buildRefreshFeedback, sanitizeInspectionText, sanitizeRemoteText, type RefreshFeedback } from "./lib/format";
-import { useTheme } from "./lib/theme";
+import { SETTINGS_SECTIONS, type SettingsSection } from "./lib/settingsNavigation";
+import { useTheme, type ThemePreference } from "./lib/theme";
+import { useVisualViewportKeyboard } from "./lib/viewport";
+import {
+  isDevMockEnabled,
+  isRevisionConflictError,
+  subscribeServerSse,
+  webBridge,
+  type RevisionConflictApiError,
+  type SseConnectionState,
+  type SseSubscriptionHandle,
+} from "./lib/webBridge";
+import type { GatewayStatus, ServerSseEvent, SessionInfo } from "./types/server";
 import type {
   AppUpdateCheckResult,
   DesktopPreferences,
@@ -40,7 +67,7 @@ const INITIAL_STATUS: RuntimeStatus = {
   systemProxy: { enabled: false, server: "127.0.0.1:6152", bypass: "" },
   tunEnabled: false,
   isElevated: false,
-  platform: "windows",
+  platform: isTauriRuntime() ? "windows" : "linux-server",
   activeProfileName: "default.conf",
   mixedListen: "127.0.0.1:6152",
   controllerAddr: "127.0.0.1:19090",
@@ -79,29 +106,102 @@ const REFRESH_TOAST_TONES: Record<RefreshFeedback["tone"], ToastTone> = {
 const SettingsView = lazy(() => import("./components/SettingsView"));
 
 export function App() {
-  const showToast = useToast();
   const [theme, setTheme] = useTheme();
-  const [appVersion, setAppVersion] = useState<string | null>(null);
-  const [welcomeMode, setWelcomeMode] = useState<"onboarding" | "review" | null>(() => hasAcceptedDisclaimer() ? null : "onboarding");
+  const [capabilities, setCapabilities] = useState<PlatformCapabilities>(() =>
+    isTauriRuntime() ? DESKTOP_CAPABILITIES : DEFAULT_LINUX_CAPABILITIES
+  );
+  const [sessionInfo, setSessionInfo] = useState<SessionInfo | null>(null);
+  const [logoutSignal, setLogoutSignal] = useState(0);
+  const [reauthNonce, setReauthNonce] = useState(0);
+
+  const handleCapabilitiesReady = useCallback((caps: PlatformCapabilities, session: SessionInfo | null) => {
+    setCapabilities(caps);
+    setSessionInfo(session);
+  }, []);
+
+  const handleReauthenticated = useCallback((session: SessionInfo) => {
+    setSessionInfo(session);
+    setReauthNonce((n) => n + 1);
+  }, []);
+
+  const triggerLoggedOut = useCallback(() => {
+    setSessionInfo(null);
+    setLogoutSignal((n) => n + 1);
+  }, []);
+
+  return (
+    <AuthGate
+      theme={theme}
+      onThemeChange={setTheme}
+      logoutSignal={logoutSignal}
+      onCapabilitiesReady={handleCapabilitiesReady}
+      onReauthenticated={handleReauthenticated}
+    >
+      <CapabilitiesProvider value={capabilities}>
+        <SurgeWorkspace
+          theme={theme}
+          setTheme={setTheme}
+          sessionInfo={sessionInfo}
+          reauthNonce={reauthNonce}
+          onLoggedOut={triggerLoggedOut}
+        />
+      </CapabilitiesProvider>
+    </AuthGate>
+  );
+}
+
+function SurgeWorkspace({
+  theme,
+  setTheme,
+  sessionInfo,
+  reauthNonce,
+  onLoggedOut,
+}: {
+  theme: ThemePreference;
+  setTheme: (theme: ThemePreference) => void;
+  sessionInfo: SessionInfo | null;
+  reauthNonce: number;
+  onLoggedOut: () => void;
+}) {
+  const capabilities = useCapabilities();
+  const isLinux = isLinuxServerCapabilities(capabilities);
+  const isRealWeb = !isTauriRuntime() && !isDevMockEnabled();
+  const { keyboardOpen, viewportHeight, offsetTop } = useVisualViewportKeyboard();
+  const showToast = useToast();
+
+  const [appVersion, setAppVersion] = useState<string | null>(() => capabilities.version || null);
+  const [welcomeMode, setWelcomeMode] = useState<"onboarding" | "review" | null>(() =>
+    isTauriRuntime() && !hasAcceptedDisclaimer() ? "onboarding" : null
+  );
   const welcomeOpen = welcomeMode !== null;
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const [quickControlOpen, setQuickControlOpen] = useState(false);
+
   const [desktopPrefs, setDesktopPrefs] = useState<DesktopPreferences | null>(null);
   const [preferencesBusy, setPreferencesBusy] = useState(false);
   const [preferencesLoadFailed, setPreferencesLoadFailed] = useState(false);
   const preferencesInFlight = useRef(false);
   const automaticUpdateStarted = useRef(false);
   const updateCheckInFlight = useRef<Promise<AppUpdateCheckResult> | null>(null);
+
   const [activeTab, setActiveTab] = useState<NavTab>("overview");
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
+  const [linuxSettingsSection, setLinuxSettingsSection] = useState<LinuxSettingsSection>("gateway");
   const [settingsVisited, setSettingsVisited] = useState(false);
   const [dashboardFocus, setDashboardFocus] = useState(0);
   const [dashboardLayout, setDashboardLayout] = useState(loadDashboardLayout);
   const main = useRef<HTMLElement>(null);
+
   const [initialSearchQuery, setInitialSearchQuery] = useState<string>();
   const [focusedPolicyGroup, setFocusedPolicyGroup] = useState<string | null>(null);
   const [status, setStatus] = useState<RuntimeStatus>(INITIAL_STATUS);
+  const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus | null>(null);
+  const [sseState, setSseState] = useState<SseConnectionState | null>(null);
+  const sseHandleRef = useRef<SseSubscriptionHandle | null>(null);
+
   const statusWriteVersion = useRef(0);
   const runtimeRefreshInFlight = useRef<Promise<void> | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(INITIAL_TELEMETRY);
@@ -118,9 +218,11 @@ export function App() {
   const [scriptLogs, setScriptLogs] = useState({ revision: 0, errorCount: 0 });
   const [caBannerDismissed, setCaBannerDismissed] = useState(false);
   const [caBusy, setCaBusy] = useState(false);
+  const [trialBusy, setTrialBusy] = useState(false);
   const caActionInFlight = useRef(false);
   const caLookup = useRef(0);
   const mitmStatusVersion = useRef(0);
+
   const [externalResources, setExternalResources] = useState(EMPTY_EXTERNAL_RESOURCES);
   const currentResources = useRef<ExternalResourcesSnapshot | null>(null);
   const [syncingScope, setSyncingScope] = useState<SyncScope | null>(null);
@@ -137,7 +239,20 @@ export function App() {
   const [ruleTesterPrefill, setRuleTesterPrefill] = useState<{
     host: string;
     process: string | null;
+    srcIp?: string | null;
   } | null>(null);
+
+  // 409 Conflict & logout draft-guard state
+  const [conflictModal, setConflictModal] = useState<ConflictModalData | null>(null);
+  const [profileConflictHint, setProfileConflictHint] = useState<{ revision: number; nonce: number } | null>(null);
+  const [reloadProfileDraftNonce, setReloadProfileDraftNonce] = useState(0);
+  const [logoutConfirm, setLogoutConfirm] = useState<{ kind: "single" | "all"; draftLabels: string[] } | null>(null);
+
+  const writeDisabled = isRealWeb && Boolean(sseState?.stale);
+
+  useEffect(() => {
+    document.title = isLinux ? "Surge for Linux Server" : "Surge for Windows";
+  }, [isLinux]);
 
   const openExternalResources = useCallback(() => {
     setProfilesSubTab("external");
@@ -149,17 +264,23 @@ export function App() {
     setActiveTab("mitm");
   }, []);
 
-  const openScriptLogs = useCallback((script: string, logId: string | null = null) => {
-    setScriptLogFilter(script);
-    setFocusedLogId(logId);
-    openMitm("logs");
-  }, [openMitm]);
+  const openScriptLogs = useCallback(
+    (script: string, logId: string | null = null) => {
+      setScriptLogFilter(script);
+      setFocusedLogId(logId);
+      openMitm("logs");
+    },
+    [openMitm]
+  );
 
-  const showError = useCallback((error: unknown) => {
-    const message = sanitizeRemoteText(error instanceof Error ? error.message : String(error));
-    showToast({ tone: "error", message });
-    return message;
-  }, [showToast]);
+  const showError = useCallback(
+    (error: unknown) => {
+      const message = sanitizeRemoteText(error instanceof Error ? error.message : String(error));
+      showToast({ tone: "error", message });
+      return message;
+    },
+    [showToast]
+  );
 
   const updateProfile = useCallback((summary: ProfileSummary) => {
     const previous = currentProfile.current;
@@ -174,11 +295,26 @@ export function App() {
   const updateStatus = useCallback((next: RuntimeStatus, version = mitmStatusVersion.current) => {
     statusWriteVersion.current += 1;
     setStatus((previous) =>
-      next.profileRevision < previous.profileRevision ||
-      next.externalResourcesRevision < previous.externalResourcesRevision
+      next.profileRevision < previous.profileRevision || next.externalResourcesRevision < previous.externalResourcesRevision
         ? previous
-        : version === mitmStatusVersion.current ? next : { ...next, mitm: previous.mitm }
+        : version === mitmStatusVersion.current
+          ? next
+          : { ...next, mitm: previous.mitm }
     );
+  }, []);
+
+  const applyGatewayStatus = useCallback((gw: GatewayStatus) => {
+    setGatewayStatus(gw);
+    setStatus((prev) => ({
+      ...prev,
+      dataPlaneState: gw.dataPlaneState,
+      ipv4GatewayState: gw.ipv4GatewayState,
+      ipv6Coverage: gw.ipv6Coverage,
+      takeoverStatus: gw.takeoverStatus,
+      tunEnabled: gw.localTunEnabled,
+      networkRevision: gw.networkRevision,
+      pendingTrial: gw.pendingTrial,
+    }));
   }, []);
 
   const updateCa = useCallback((ca: MitmCaInfo) => {
@@ -207,7 +343,9 @@ export function App() {
     if (viewingCa) void refreshCa();
   }, [viewingCa, refreshCa]);
 
-  const needsCaTrust = status.mitm.enabled && status.mitm.ca.trustStatus !== "trusted";
+  const needsCaTrust = isLinux
+    ? status.mitm.enabled && (status.mitm.ca.trustStatus === "expired" || status.mitm.ca.trustStatus === "missing")
+    : status.mitm.enabled && status.mitm.ca.trustStatus !== "trusted";
   useEffect(() => {
     setCaBannerDismissed(false);
   }, [needsCaTrust, status.mitm.ca.sha256Fingerprint, status.mitm.ca.trustStatus]);
@@ -221,14 +359,11 @@ export function App() {
 
   const refreshProfileData = useCallback(async () => {
     try {
-      const [summary, names] = await Promise.all([
-        surgeBridge.getProfileSummary(),
-        surgeBridge.listProfiles(),
-      ]);
+      const [summary, names] = await Promise.all([surgeBridge.getProfileSummary(), surgeBridge.listProfiles()]);
       updateProfile(summary);
       setProfileList(names);
     } catch {
-      // Ignored in non-Tauri browser preview
+      // Handled gracefully when unavailable
     }
   }, [updateProfile]);
 
@@ -236,27 +371,42 @@ export function App() {
     try {
       updateResources(await surgeBridge.getExternalResourcesStatus());
     } catch {
-      // The next runtime status poll can reconcile a missed update.
+      // Reconciled on next sync
     }
   }, [updateResources]);
+
+  const refreshGatewayData = useCallback(async () => {
+    if (!capabilities.features.lanGateway || isTauriRuntime() || isDevMockEnabled()) return;
+    try {
+      const gw = await surgeBridge.getGatewayOverview();
+      applyGatewayStatus(gw.status);
+    } catch {
+      // Reconciled on next sync
+    }
+  }, [applyGatewayStatus, capabilities.features.lanGateway]);
 
   const refreshRuntimeData = useCallback(() => {
     if (runtimeRefreshInFlight.current) return runtimeRefreshInFlight.current;
     const writeVersion = statusWriteVersion.current;
     const mitmVersion = mitmStatusVersion.current;
-    const refresh = surgeBridge.getRuntimeStatus().then(async (next) => {
-      if (writeVersion !== statusWriteVersion.current) return;
-      updateStatus(next, mitmVersion);
-      await Promise.all([
-        isTauriRuntime() && (!currentProfile.current || next.profileRevision > currentProfile.current.profileRevision)
-          ? refreshProfileData() : null,
-        next.externalResourcesRevision !== currentResources.current?.revision ? refreshResourcesData() : null,
-      ]);
-    }).catch(() => {
-      // A later poll retries transient failures.
-    }).finally(() => {
-      runtimeRefreshInFlight.current = null;
-    });
+    const refresh = surgeBridge
+      .getRuntimeStatus()
+      .then(async (next) => {
+        if (writeVersion !== statusWriteVersion.current) return;
+        updateStatus(next, mitmVersion);
+        await Promise.all([
+          !currentProfile.current || next.profileRevision > currentProfile.current.profileRevision
+            ? refreshProfileData()
+            : null,
+          next.externalResourcesRevision !== currentResources.current?.revision ? refreshResourcesData() : null,
+        ]);
+      })
+      .catch(() => {
+        // Later poll / SSE retries transient failures.
+      })
+      .finally(() => {
+        runtimeRefreshInFlight.current = null;
+      });
     runtimeRefreshInFlight.current = refresh;
     return refresh;
   }, [refreshProfileData, refreshResourcesData, updateStatus]);
@@ -267,42 +417,64 @@ export function App() {
     if (read === telemetryReadVersion.current) setTelemetry(snapshot);
   }, []);
 
+  const syncFullSnapshot = useCallback(async () => {
+    await Promise.all([
+      refreshRuntimeData(),
+      refreshTelemetry().catch(() => {}),
+      refreshProfileData(),
+      refreshResourcesData(),
+      refreshGatewayData(),
+    ]);
+  }, [refreshGatewayData, refreshProfileData, refreshResourcesData, refreshRuntimeData, refreshTelemetry]);
+
   useLayoutEffect(() => {
     viewingExternalResources.current = activeTab === "profiles" && profilesSubTab === "external";
   }, [activeTab, profilesSubTab]);
 
-  const showRefreshFeedback = useCallback((feedback: RefreshFeedback, manual: boolean) => {
-    const viewing = viewingExternalResources.current;
-    if (manual) {
-      setManualFeedback(feedback);
-    }
-    showToast({
-      tone: REFRESH_TOAST_TONES[feedback.tone],
-      message: feedback.message,
-      action: !viewing ? { label: "查看外部资源", onClick: openExternalResources } : undefined,
-    });
-  }, [openExternalResources, showToast]);
+  const showRefreshFeedback = useCallback(
+    (feedback: RefreshFeedback, manual: boolean) => {
+      const viewing = viewingExternalResources.current;
+      if (manual) {
+        setManualFeedback(feedback);
+      }
+      showToast({
+        tone: REFRESH_TOAST_TONES[feedback.tone],
+        message: feedback.message,
+        action: !viewing ? { label: "查看外部资源", onClick: openExternalResources } : undefined,
+      });
+    },
+    [openExternalResources, showToast]
+  );
 
-  const acceptRefreshResult = useCallback((result: ExternalResourceRefreshResult) => {
-    updateResources(result.snapshot);
-    if (result.profileRevision < (currentProfile.current?.profileRevision ?? 0)) return;
-    const manual = result.trigger.startsWith("manual-");
-    if (manual && (manualRefreshInFlight.current?.cancelled ||
-      (result.checkedCount === 0 && (currentResources.current?.summary.total ?? 0) > 0))) return;
-    // Manual refresh results arrive through both the event stream and the IPC reply.
-    if (result.checkedCount || result.reloadError) {
-      if (result.snapshot.revision <= lastFeedbackRevision.current) return;
-      lastFeedbackRevision.current = result.snapshot.revision;
-    }
-    if (result.reloaded) void refreshProfileData();
-    if (result.reloaded || result.profileRevision !== (currentProfile.current?.profileRevision ?? 0)) {
-      void refreshRuntimeData();
-    }
-    const feedback = buildRefreshFeedback(result);
-    if (feedback) showRefreshFeedback(feedback, manual);
-  }, [refreshProfileData, refreshRuntimeData, showRefreshFeedback, updateResources]);
+  const acceptRefreshResult = useCallback(
+    (result: ExternalResourceRefreshResult) => {
+      updateResources(result.snapshot);
+      if (result.profileRevision < (currentProfile.current?.profileRevision ?? 0)) return;
+      const manual = result.trigger.startsWith("manual-");
+      if (
+        manual &&
+        (manualRefreshInFlight.current?.cancelled ||
+          (result.checkedCount === 0 && (currentResources.current?.summary.total ?? 0) > 0))
+      ) {
+        return;
+      }
+      if (result.checkedCount || result.reloadError) {
+        if (result.snapshot.revision <= lastFeedbackRevision.current) return;
+        lastFeedbackRevision.current = result.snapshot.revision;
+      }
+      if (result.reloaded) void refreshProfileData();
+      if (result.reloaded || result.profileRevision !== (currentProfile.current?.profileRevision ?? 0)) {
+        void refreshRuntimeData();
+      }
+      const feedback = buildRefreshFeedback(result);
+      if (feedback) showRefreshFeedback(feedback, manual);
+    },
+    [refreshProfileData, refreshRuntimeData, showRefreshFeedback, updateResources]
+  );
 
+  // Desktop Tauri event subscription
   useEffect(() => {
+    if (!isTauriRuntime()) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     const onRuntimeEvent = (event: RuntimeEvent) => {
@@ -324,30 +496,126 @@ export function App() {
         mitmStatusVersion.current += 1;
         setStatus((previous) => ({ ...previous, mitm: event.mitm }));
       } else if (event.type === "scriptLogsUpdated") {
-        setScriptLogs((previous) => event.revision > previous.revision
-          ? { revision: event.revision, errorCount: event.errorCount } : previous);
+        setScriptLogs((previous) =>
+          event.revision > previous.revision ? { revision: event.revision, errorCount: event.errorCount } : previous
+        );
       } else if (event.type === "scriptNotification") {
         const message = [event.scriptName, event.title, event.subtitle, event.body]
-          .filter((value): value is string => Boolean(value)).map(sanitizeInspectionText).join(" · ");
+          .filter((value): value is string => Boolean(value))
+          .map(sanitizeInspectionText)
+          .join(" · ");
         showToast({
           message: message.length > 240 ? message.slice(0, 240) + "…" : message,
           action: { label: "查看脚本日志", onClick: () => openScriptLogs(event.scriptName) },
         });
       }
     };
-    void surgeBridge.subscribeRuntimeEvents(onRuntimeEvent).then((unsubscribe) => {
-      if (disposed) unsubscribe();
-      else unlisten = unsubscribe;
-    }).catch(() => {
-      // Revision polling still reconciles changes if event subscription fails.
-    });
+    void surgeBridge
+      .subscribeRuntimeEvents(onRuntimeEvent)
+      .then((unsubscribe) => {
+        if (disposed) unsubscribe();
+        else unlisten = unsubscribe;
+      })
+      .catch(() => {});
     return () => {
       disposed = true;
       unlisten?.();
     };
   }, [acceptRefreshResult, openScriptLogs, refreshProfileData, refreshResourcesData, refreshRuntimeData, showToast, updateResources]);
 
+  // Linux Web SSE subscription + automatic snapshot reconciliation
   useEffect(() => {
+    if (!isRealWeb) return;
+    void syncFullSnapshot();
+
+    const handleSseEvent = (evt: ServerSseEvent) => {
+      switch (evt.event) {
+        case "runtimeStatus":
+          updateStatus(evt.data);
+          break;
+        case "telemetry":
+          telemetryReadVersion.current += 1;
+          setTelemetry(evt.data);
+          break;
+        case "gatewayStatus":
+          applyGatewayStatus(evt.data);
+          break;
+        case "trialState":
+          setGatewayStatus((prev) => (prev ? { ...prev, pendingTrial: evt.data.trial } : prev));
+          setStatus((prev) => ({ ...prev, pendingTrial: evt.data.trial }));
+          break;
+        case "profileRevisionChanged":
+          if (evt.data.profileRevision > (currentProfile.current?.profileRevision ?? 0)) {
+            if (evt.data.reason === "profile-switched" || evt.data.reason === "profile-saved") {
+              if (manualRefreshInFlight.current) manualRefreshInFlight.current.cancelled = true;
+              setManualFeedback(null);
+            }
+            void refreshProfileData();
+          }
+          void refreshRuntimeData();
+          void refreshResourcesData();
+          break;
+        case "externalResourcesUpdated":
+          updateResources(evt.data.snapshot);
+          if (evt.data.result) acceptRefreshResult(evt.data.result);
+          break;
+        case "mitmStatusChanged":
+          mitmStatusVersion.current += 1;
+          setStatus((previous) => ({ ...previous, mitm: evt.data.mitm }));
+          break;
+        case "scriptLogsUpdated":
+          setScriptLogs((previous) =>
+            evt.data.revision > previous.revision
+              ? { revision: evt.data.revision, errorCount: evt.data.errorCount }
+              : previous
+          );
+          break;
+        case "scriptNotification": {
+          const message = [evt.data.scriptName, evt.data.title, evt.data.subtitle, evt.data.body]
+            .filter((value): value is string => Boolean(value))
+            .map(sanitizeInspectionText)
+            .join(" · ");
+          showToast({
+            message: message.length > 240 ? message.slice(0, 240) + "…" : message,
+            action: { label: "查看脚本日志", onClick: () => openScriptLogs(evt.data.scriptName) },
+          });
+          break;
+        }
+        case "snapshotRequired":
+          // Triggered via onSnapshotRequired callback below
+          break;
+      }
+    };
+
+    const handle = subscribeServerSse({
+      onEvent: handleSseEvent,
+      onStateChange: setSseState,
+      onSnapshotRequired: () => syncFullSnapshot(),
+    });
+    sseHandleRef.current = handle;
+
+    return () => {
+      handle.close();
+      sseHandleRef.current = null;
+    };
+  }, [
+    acceptRefreshResult,
+    applyGatewayStatus,
+    isRealWeb,
+    openScriptLogs,
+    reauthNonce,
+    refreshProfileData,
+    refreshResourcesData,
+    refreshRuntimeData,
+    showToast,
+    syncFullSnapshot,
+    updateResources,
+    updateStatus,
+  ]);
+
+  // Desktop Tauri / Dev mock polling loop (real Web mode relies on SSE + snapshotRequired!)
+  useEffect(() => {
+    if (isRealWeb) return;
     let disposed = false;
     let running = false;
     let refreshOnVisible = false;
@@ -384,7 +652,7 @@ export function App() {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [refreshRuntimeData, refreshTelemetry]);
+  }, [isRealWeb, refreshRuntimeData, refreshTelemetry]);
 
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 30_000);
@@ -392,7 +660,7 @@ export function App() {
   }, []);
 
   const refreshExternalResources = async (scope: SyncScope, refresh: () => Promise<ExternalResourceRefreshResult>) => {
-    if (manualRefreshInFlight.current || currentResources.current?.syncing) return;
+    if (writeDisabled || manualRefreshInFlight.current || currentResources.current?.syncing) return;
     const request = { cancelled: false };
     manualRefreshInFlight.current = request;
     setSyncingScope(scope);
@@ -407,15 +675,22 @@ export function App() {
     }
   };
 
-  const syncingResourceIds = new Set(externalResources.items.filter((item) =>
-    item.status === "syncing" || syncingScope?.type === "all" ||
-    (syncingScope?.type === "kinds" && syncingScope.kinds.includes(item.kind)) ||
-    (syncingScope?.type === "resource" && syncingScope.id === item.id)
-  ).map((item) => item.id));
+  const syncingResourceIds = new Set(
+    externalResources.items
+      .filter(
+        (item) =>
+          item.status === "syncing" ||
+          syncingScope?.type === "all" ||
+          (syncingScope?.type === "kinds" && syncingScope.kinds.includes(item.kind)) ||
+          (syncingScope?.type === "resource" && syncingScope.id === item.id)
+      )
+      .map((item) => item.id)
+  );
 
   const resourceActions: ExternalResourceActions = {
     nowMs,
     isAnySyncing: syncingScope !== null || externalResources.syncing,
+    writeDisabled,
     isResourceSyncing: (id) => syncingResourceIds.has(id),
     refreshAll: () => refreshExternalResources({ type: "all" }, surgeBridge.refreshAllExternalResources),
     refreshByKind: (kinds) => refreshExternalResources({ type: "kinds", kinds }, () => surgeBridge.refreshExternalResourcesByKind(kinds)),
@@ -451,12 +726,24 @@ export function App() {
 
   const openSettings = (section: SettingsSection) => {
     setSettingsSection(section);
+    if (isLinux) {
+      if (section === "network" || section === "dns" || section === "capture") setLinuxSettingsSection("gateway");
+      else if (section === "general" || section === "about") setLinuxSettingsSection("system");
+    }
     selectTab("settings");
   };
+
+  const openLinuxSettings = (section: LinuxSettingsSection) => {
+    setLinuxSettingsSection(section);
+    selectTab("settings");
+  };
+
   const customizeDashboard = () => {
-    openSettings("general");
+    if (isLinux) openLinuxSettings("system");
+    else openSettings("general");
     setDashboardFocus((previous) => previous + 1);
   };
+
   const changeDashboardLayout = (layout: DashboardLayoutPrefs) => {
     setDashboardLayout(layout);
     saveDashboardLayout(layout);
@@ -469,6 +756,10 @@ export function App() {
   };
 
   const runAction = async (key: string, fn: () => Promise<void>, success: string | (() => string)) => {
+    if (writeDisabled) {
+      showToast({ tone: "warning", message: "当前处于断线状态，已暂停写操作，请等待或点击立即重连" });
+      return;
+    }
     if (runtimeActionInFlight.current) {
       showToast({ tone: "info", message: "正在处理另一项操作，请稍后重试" });
       return;
@@ -480,6 +771,10 @@ export function App() {
       await fn();
       showToast({ tone: "success", message: typeof success === "function" ? success() : success });
     } catch (error) {
+      if (isRevisionConflictError(error)) {
+        // Re-throw to caller if it handles structured 409 conflicts, otherwise open default conflict dialog
+        throw error;
+      }
       setBannerError(showError(error));
     } finally {
       runtimeActionInFlight.current = false;
@@ -488,7 +783,7 @@ export function App() {
   };
 
   const runCaAction = async (action: () => Promise<void>) => {
-    if (caActionInFlight.current || mitmToggleInFlight.current) return;
+    if (caActionInFlight.current || mitmToggleInFlight.current || writeDisabled) return;
     caActionInFlight.current = true;
     caLookup.current += 1;
     setCaBusy(true);
@@ -503,11 +798,16 @@ export function App() {
   };
 
   const handleToggleMitm = async () => {
-    if (caActionInFlight.current || mitmToggleInFlight.current || runtimeActionInFlight.current) return;
+    if (caActionInFlight.current || mitmToggleInFlight.current || runtimeActionInFlight.current || writeDisabled) return;
     mitmToggleInFlight.current = true;
     try {
-      await runAction("mitm", async () => updateStatus(await surgeBridge.setMitmEnabled(!status.mitm.enabled)),
-        status.mitm.enabled ? "已关闭 HTTPS 解密" : "已启用 HTTPS 解密");
+      await runAction(
+        "mitm",
+        async () => updateStatus(await surgeBridge.setMitmEnabled(!status.mitm.enabled)),
+        status.mitm.enabled ? "已关闭 HTTPS 解密" : "已启用 HTTPS 解密"
+      );
+    } catch (error) {
+      showError(error);
     } finally {
       mitmToggleInFlight.current = false;
     }
@@ -515,8 +815,11 @@ export function App() {
 
   const handleToggleCapture = () => {
     const enabled = !status.httpCaptureEnabled;
-    return runAction("http-capture", async () => updateStatus(await surgeBridge.setHttpCaptureEnabled(enabled)),
-      enabled ? "已开启 HTTP Body 捕获" : "已关闭 HTTP Body 捕获");
+    return runAction(
+      "http-capture",
+      async () => updateStatus(await surgeBridge.setHttpCaptureEnabled(enabled)),
+      enabled ? "已开启 HTTP Body 捕获" : "已关闭 HTTP Body 捕获"
+    ).catch(showError);
   };
 
   const handleOpenDataDir = async () => {
@@ -529,62 +832,134 @@ export function App() {
   };
 
   const handleToggleEngine = () =>
-    runAction("engine", async () => {
-      const next = status.engineRunning
-        ? await surgeBridge.stopEngine()
-        : await surgeBridge.startEngine();
-      updateStatus(next);
-    }, status.engineRunning ? "代理引擎已停止" : "代理引擎已启动");
+    void runAction(
+      "engine",
+      async () => {
+        const next = status.engineRunning ? await surgeBridge.stopEngine() : await surgeBridge.startEngine();
+        updateStatus(next);
+        if (isLinux) void refreshGatewayData();
+      },
+      status.engineRunning ? "代理引擎已停止" : "代理引擎已启动"
+    ).catch(showError);
 
   const handleRestartEngine = () =>
-    runAction("restart", async () => updateStatus(await surgeBridge.restartEngine()), "代理引擎已重启");
+    void runAction(
+      "restart",
+      async () => {
+        updateStatus(await surgeBridge.restartEngine());
+        if (isLinux) void refreshGatewayData();
+      },
+      "代理引擎已重启"
+    ).catch(showError);
 
   const handleChangeMode = (mode: OutboundMode) => {
     if (mode === status.outboundMode) return;
-    return runAction("mode", async () => {
-      const next = await surgeBridge.setOutboundMode(mode);
-      updateStatus(next);
-      await refreshProfileData();
-    }, `已切换为${MODE_OPTIONS.find((option) => option.value === mode)?.label ?? mode}模式`);
+    void runAction(
+      "mode",
+      async () => {
+        const next = await surgeBridge.setOutboundMode(mode);
+        updateStatus(next);
+        await refreshProfileData();
+      },
+      `已切换为${MODE_OPTIONS.find((option) => option.value === mode)?.label ?? mode}模式`
+    ).catch(showError);
   };
 
   const handleToggleSystemProxy = () =>
-    runAction("sysproxy", async () => {
-      const next = await surgeBridge.setSystemProxy(!status.systemProxy.enabled);
-      updateStatus(next);
-    }, status.systemProxy.enabled ? "已关闭系统代理" : "已启用系统代理");
+    void runAction(
+      "sysproxy",
+      async () => {
+        const next = await surgeBridge.setSystemProxy(!status.systemProxy.enabled);
+        updateStatus(next);
+      },
+      status.systemProxy.enabled ? "已关闭系统代理" : "已启用系统代理"
+    ).catch(showError);
 
   const handleToggleTun = () =>
-    runAction("tun", async () => {
-      const next = await surgeBridge.setTunMode(!status.tunEnabled);
-      updateStatus(next);
-      await refreshProfileData();
-    }, status.tunEnabled ? "已关闭增强模式" : "已启用增强模式");
+    void runAction(
+      "tun",
+      async () => {
+        const expectedRev = gatewayStatus?.networkRevision ?? status.networkRevision;
+        const next = await surgeBridge.setTunMode(!status.tunEnabled, expectedRev);
+        updateStatus(next);
+        await refreshProfileData();
+        if (isLinux) void refreshGatewayData();
+      },
+      isLinux
+        ? status.tunEnabled
+          ? "已关闭本机 TUN"
+          : "已启用本机 TUN (surgetun0)"
+        : status.tunEnabled
+          ? "已关闭增强模式"
+          : "已启用增强模式"
+    ).catch((error) => {
+      if (isRevisionConflictError(error)) {
+        setConflictModal({
+          resource: "network",
+          title: "切换本机 TUN 时检测到网络配置版本冲突",
+          expectedRevision: error.expectedRevision,
+          currentRevision: error.currentRevision,
+          updatedAt: error.updatedAt,
+          onKeepLocalDraft: () => {
+            void refreshGatewayData();
+            showToast({ tone: "info", message: `已同步最新网络版本 #${error.currentRevision}，请重试操作` });
+          },
+          onLoadServerLatest: () => {
+            void syncFullSnapshot();
+            showToast({ tone: "info", message: "已刷新服务器最新网络状态" });
+          },
+        });
+      } else {
+        showError(error);
+      }
+    });
 
   const handleToggleDemo = () =>
-    runAction("demo", async () => {
-      const next = await surgeBridge.setDemoMode(!status.demoMode);
-      updateStatus(next);
-    }, status.demoMode ? "已退出演示模式" : "已开启演示模式");
+    void runAction(
+      "demo",
+      async () => {
+        const next = await surgeBridge.setDemoMode(!status.demoMode);
+        updateStatus(next);
+      },
+      status.demoMode ? "已退出演示模式" : "已开启演示模式"
+    ).catch(showError);
 
   const handleInstallKernel = () =>
-    runAction("kernel", async () => {
-      await surgeBridge.installSingboxKernel();
-      const st = await surgeBridge.getRuntimeStatus();
-      updateStatus(st);
-      await refreshProfileData();
-    }, "sing-box 内核已安装");
+    void runAction(
+      "kernel",
+      async () => {
+        await surgeBridge.installSingboxKernel();
+        const st = await surgeBridge.getRuntimeStatus();
+        updateStatus(st);
+        await refreshProfileData();
+      },
+      "sing-box 内核已安装"
+    ).catch(showError);
 
-  const handleDetectKernel = () => runAction("kernel-detect", async () => {
-    const fresh = await surgeBridge.getRuntimeStatus();
-    updateStatus(fresh);
-  }, "已刷新内核状态");
+  const handleDetectKernel = () =>
+    void runAction(
+      "kernel-detect",
+      async () => {
+        const fresh = await surgeBridge.getRuntimeStatus();
+        updateStatus(fresh);
+      },
+      "已刷新内核状态"
+    ).catch(showError);
 
-  const handleSelectPolicy = (groupName: string, policyName: string) =>
-    runAction("policy", async () => {
-      updateStatus(await surgeBridge.selectPolicyGroup(groupName, policyName));
-      await refreshProfileData();
-    }, `${sanitizeRemoteText(groupName)} → ${sanitizeRemoteText(policyName)}`);
+  const handleSelectPolicy = async (groupName: string, policyName: string) => {
+    try {
+      await runAction(
+        "policy",
+        async () => {
+          updateStatus(await surgeBridge.selectPolicyGroup(groupName, policyName));
+          await refreshProfileData();
+        },
+        `${sanitizeRemoteText(groupName)} → ${sanitizeRemoteText(policyName)}`
+      );
+    } catch (error) {
+      showError(error);
+    }
+  };
 
   const handleTestGroup = async (groupName: string, quiet = false) => {
     const results = Object.values(await surgeBridge.testGroupLatencies(groupName));
@@ -602,47 +977,258 @@ export function App() {
     }
   };
 
-  const handleSwitchProfile = (name: string) =>
-    runAction("profile", async () => {
-      const summary = await surgeBridge.switchProfile(name);
-      if (manualRefreshInFlight.current) manualRefreshInFlight.current.cancelled = true;
-      updateProfile(summary);
-      setManualFeedback(null);
-      await refreshRuntimeData();
-    }, `已切换到 ${name}`);
+  const openProfileConflictDialog = async (
+    error: RevisionConflictApiError,
+    context: {
+      title: string;
+      filename?: string;
+      localText?: string;
+      onKeepLocalDraft?: (nextRevision: number) => void;
+      onLoadServerLatest?: () => void;
+    }
+  ) => {
+    const latest = await surgeBridge.getProfileSummary().catch(() => null);
+    if (latest) updateProfile(latest);
+    const currentRevision = latest?.profileRevision ?? error.currentRevision;
+    setConflictModal({
+      resource: "profile",
+      title: context.title,
+      expectedRevision: error.expectedRevision,
+      currentRevision,
+      updatedAt: error.updatedAt,
+      filename: context.filename ?? latest?.name,
+      localText: context.localText,
+      serverText: latest?.rawContent,
+      onKeepLocalDraft: (nextRevision) => {
+        if (context.onKeepLocalDraft) {
+          context.onKeepLocalDraft(nextRevision);
+        } else {
+          setProfileConflictHint({ revision: nextRevision, nonce: Date.now() });
+          showToast({ tone: "info", message: `已同步最新配置基准版本 #${nextRevision}，核对后可重试操作` });
+        }
+      },
+      onLoadServerLatest: () => {
+        if (context.onLoadServerLatest) {
+          context.onLoadServerLatest();
+        } else {
+          void refreshProfileData().then(() => {
+            setReloadProfileDraftNonce((n) => n + 1);
+            showToast({ tone: "info", message: "已加载服务器最新配置内容" });
+          });
+        }
+      },
+    });
+  };
 
-  const handleSaveProfile = async (name: string, content: string) => {
+  const handleSwitchProfile = async (name: string, expectedRevision?: number): Promise<ProfileSummary | undefined> => {
+    let switched: ProfileSummary | undefined;
+    try {
+      await runAction(
+        "profile",
+        async () => {
+          const rev = expectedRevision ?? currentProfile.current?.profileRevision;
+          const summary = await surgeBridge.switchProfile(name, rev);
+          switched = summary;
+          if (manualRefreshInFlight.current) manualRefreshInFlight.current.cancelled = true;
+          updateProfile(summary);
+          setManualFeedback(null);
+          await refreshRuntimeData();
+        },
+        `已切换到 ${name}`
+      );
+    } catch (error) {
+      if (isRevisionConflictError(error)) {
+        await openProfileConflictDialog(error, {
+          title: `切换至配置档 ${name} 时检测到版本冲突`,
+        });
+      } else {
+        showError(error);
+      }
+    }
+    return switched;
+  };
+
+  const handleSaveProfile = async (
+    name: string,
+    content: string,
+    expectedRevision?: number,
+    conflictHooks?: {
+      title?: string;
+      onKeepLocalDraft?: (nextRev: number) => void;
+      onLoadServerLatest?: () => void;
+    }
+  ) => {
     let saved: ProfileSummary | undefined;
-    await runAction("profile", async () => {
-      saved = await surgeBridge.saveProfile(name, content);
-      if (manualRefreshInFlight.current) manualRefreshInFlight.current.cancelled = true;
-      updateProfile(saved);
-      setManualFeedback(null);
-      await refreshProfileData();
-      await refreshRuntimeData();
-    }, () => `已保存并热重载 · ${saved?.parsed.rules.length ?? 0} 条规则`);
-    return saved;
+    try {
+      await runAction(
+        "profile",
+        async () => {
+          const rev = expectedRevision ?? currentProfile.current?.profileRevision;
+          saved = await surgeBridge.saveProfile(name, content, rev);
+          if (manualRefreshInFlight.current) manualRefreshInFlight.current.cancelled = true;
+          updateProfile(saved);
+          setManualFeedback(null);
+          await refreshProfileData();
+          await refreshRuntimeData();
+        },
+        () => `已保存并热重载 · ${saved?.parsed.rules.length ?? 0} 条规则`
+      );
+      return saved;
+    } catch (error) {
+      if (isRevisionConflictError(error)) {
+        await openProfileConflictDialog(error, {
+          title: conflictHooks?.title ?? `配置文件 ${name} 在其他终端已有新版本`,
+          filename: name,
+          localText: content,
+          onKeepLocalDraft: conflictHooks?.onKeepLocalDraft,
+          onLoadServerLatest: conflictHooks?.onLoadServerLatest,
+        });
+        return undefined;
+      }
+      showError(error);
+      return undefined;
+    }
   };
 
-  const manageProfile = async (action: () => Promise<ProfileSummary | string[]>, message: string) => {
+  const manageProfile = async (
+    action: () => Promise<ProfileSummary | string[]>,
+    message: string,
+    conflictTitle?: string
+  ) => {
     let result: ProfileSummary | string[] | undefined;
-    await runAction("profile", async () => {
-      result = await action();
-      if (Array.isArray(result)) setProfileList(result);
-      else updateProfile(result);
-      if (manualRefreshInFlight.current) manualRefreshInFlight.current.cancelled = true;
-      setManualFeedback(null);
-      await refreshProfileData();
-      await refreshRuntimeData();
-    }, message);
-    return result;
+    try {
+      await runAction(
+        "profile",
+        async () => {
+          result = await action();
+          if (Array.isArray(result)) setProfileList(result);
+          else updateProfile(result);
+          if (manualRefreshInFlight.current) manualRefreshInFlight.current.cancelled = true;
+          setManualFeedback(null);
+          await refreshProfileData();
+          await refreshRuntimeData();
+        },
+        message
+      );
+      return result;
+    } catch (error) {
+      if (isRevisionConflictError(error)) {
+        await openProfileConflictDialog(error, {
+          title: conflictTitle ?? "配置或模块在服务端已有更新，请先核对版本",
+        });
+      } else {
+        showError(error);
+      }
+      return undefined;
+    }
   };
 
-  const handleApplyModule = (moduleText: string, args: Record<string, string>) =>
-    runAction("module", async () => {
-      updateProfile(await surgeBridge.applySgmodule(moduleText, args));
-      await refreshRuntimeData();
-    }, "模块已应用");
+  const handleApplyModule = async (moduleText: string, args: Record<string, string>, expectedRevision?: number) => {
+    try {
+      await runAction(
+        "module",
+        async () => {
+          const rev = expectedRevision ?? currentProfile.current?.profileRevision;
+          updateProfile(await surgeBridge.applySgmodule(moduleText, args, rev));
+          await refreshRuntimeData();
+        },
+        "模块已应用"
+      );
+    } catch (error) {
+      if (isRevisionConflictError(error)) {
+        await openProfileConflictDialog(error, {
+          title: "挂载模块时检测到配置版本冲突",
+        });
+      } else {
+        showError(error);
+      }
+    }
+  };
+
+  const handleConfirmTrial = async (trialId: string) => {
+    if (trialBusy || writeDisabled) return;
+    setTrialBusy(true);
+    try {
+      const res = await surgeBridge.confirmGatewayTrial(trialId);
+      applyGatewayStatus(res.status);
+      showToast({ tone: "success", message: "网络变更已确认并永久生效" });
+    } catch (error) {
+      showError(error);
+    } finally {
+      setTrialBusy(false);
+    }
+  };
+
+  const handleRollbackTrial = async (trialId?: string) => {
+    if (trialBusy || writeDisabled) return;
+    setTrialBusy(true);
+    try {
+      const res = await surgeBridge.rollbackGatewayTrial(trialId);
+      applyGatewayStatus(res.status);
+      showToast({ tone: "info", message: "已立即回滚至上一确认网络配置" });
+    } catch (error) {
+      showError(error);
+    } finally {
+      setTrialBusy(false);
+    }
+  };
+
+  const executeLogout = async (kind: "single" | "all") => {
+    try {
+      if (kind === "all") await webBridge.logoutAll();
+      else await webBridge.logout();
+    } catch {
+      // Clear local session state regardless
+    }
+    sseHandleRef.current?.close();
+    onLoggedOut();
+  };
+
+  const handleLogout = async () => {
+    if (draftStore.hasAny()) {
+      setLogoutConfirm({ kind: "single", draftLabels: draftStore.getAll().map((d) => d.label) });
+      return;
+    }
+    await executeLogout("single");
+  };
+
+  const handleLogoutAll = async () => {
+    if (draftStore.hasAny()) {
+      setLogoutConfirm({ kind: "all", draftLabels: draftStore.getAll().map((d) => d.label) });
+      return;
+    }
+    await executeLogout("all");
+  };
+
+  const handlePasswordChanged = () => {
+    webBridge.setCsrfToken(null);
+    sseHandleRef.current?.close();
+    onLoggedOut();
+  };
+
+  const handleSettingsConflict = useCallback(
+    (
+      err: RevisionConflictApiError,
+      context: {
+        title: string;
+        fieldDiffs?: ConflictFieldDiff[];
+        onKeepLocalDraft: (nextRev: number) => void;
+        onLoadServerLatest: () => void;
+      }
+    ) => {
+      setConflictModal({
+        resource: err.resource,
+        title: context.title,
+        expectedRevision: err.expectedRevision,
+        currentRevision: err.currentRevision,
+        updatedAt: err.updatedAt,
+        fieldDiffs: context.fieldDiffs,
+        onKeepLocalDraft: context.onKeepLocalDraft,
+        onLoadServerLatest: context.onLoadServerLatest,
+      });
+    },
+    []
+  );
 
   const changeDesktopPreferences = async (prefs: DesktopPreferences) => {
     if (preferencesInFlight.current) return;
@@ -660,7 +1246,7 @@ export function App() {
   };
 
   const loadDesktopPreferences = useCallback(async () => {
-    if (preferencesInFlight.current) return;
+    if (!isTauriRuntime() || preferencesInFlight.current) return;
     preferencesInFlight.current = true;
     setPreferencesLoadFailed(false);
     try {
@@ -673,15 +1259,15 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void surgeBridge.getAppVersion().then(setAppVersion).catch(() => {});
-    void loadDesktopPreferences();
+    void surgeBridge.getAppVersion().then((v) => v && setAppVersion(v)).catch(() => {});
+    if (isTauriRuntime()) void loadDesktopPreferences();
   }, [loadDesktopPreferences]);
 
   const openWelcomeReview = () => {
     if (updateModalOpen) return;
     setWelcomeMode((mode) => mode ?? "review");
   };
-  const closeWelcomeReview = () => setWelcomeMode((mode) => mode === "review" ? null : mode);
+  const closeWelcomeReview = () => setWelcomeMode((mode) => (mode === "review" ? null : mode));
   const confirmWelcome = () => {
     acceptDisclaimer();
     setWelcomeMode(null);
@@ -698,19 +1284,20 @@ export function App() {
   }, []);
 
   const openUpdateModal = () => {
-    if (welcomeOpen) return;
+    if (welcomeOpen || !capabilities.features.appSelfUpdate) return;
     automaticUpdateStarted.current = true;
     setUpdateModalOpen(true);
   };
+
   useEffect(() => {
     if (welcomeMode === "onboarding") return;
-    if (!desktopPrefs?.autoCheckUpdates || !isTauriRuntime() || updateModalOpen || automaticUpdateStarted.current) return;
+    if (!capabilities.features.appSelfUpdate || !desktopPrefs?.autoCheckUpdates || !isTauriRuntime() || updateModalOpen || automaticUpdateStarted.current) return;
     const timer = window.setTimeout(() => {
       automaticUpdateStarted.current = true;
       void checkForUpdates().then(onUpdateChecked).catch(() => {});
     }, 3000);
     return () => window.clearTimeout(timer);
-  }, [checkForUpdates, desktopPrefs?.autoCheckUpdates, onUpdateChecked, updateModalOpen, welcomeMode]);
+  }, [capabilities.features.appSelfUpdate, checkForUpdates, desktopPrefs?.autoCheckUpdates, onUpdateChecked, updateModalOpen, welcomeMode]);
 
   useEffect(() => {
     if (status.lastError !== dismissedStatusError && dismissedStatusError !== null) setDismissedStatusError(null);
@@ -720,16 +1307,20 @@ export function App() {
     setBannerError(null);
     setDismissedStatusError(status.lastError);
     const version = ++statusWriteVersion.current;
-    void surgeBridge.clearLastError().then((next) => {
-      if (version === statusWriteVersion.current) updateStatus(next);
-    }).catch(() => {});
+    void surgeBridge
+      .clearLastError()
+      .then((next) => {
+        if (version === statusWriteVersion.current) updateStatus(next);
+      })
+      .catch(() => {});
   };
 
   useLayoutEffect(() => {
     if (activeTab !== "policies" || focusedPolicyGroup === null) return;
     const frame = requestAnimationFrame(() => {
-      const group = Array.from(main.current?.querySelectorAll<HTMLElement>("[data-policy-group]") ?? [])
-        .find((section) => section.dataset.policyGroup === focusedPolicyGroup);
+      const group = Array.from(main.current?.querySelectorAll<HTMLElement>("[data-policy-group]") ?? []).find(
+        (section) => section.dataset.policyGroup === focusedPolicyGroup
+      );
       group?.focus({ preventScroll: true });
       group?.scrollIntoView({ block: "start" });
       setFocusedPolicyGroup(null);
@@ -740,7 +1331,7 @@ export function App() {
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
       if (welcomeOpen) return;
-      if (event.defaultPrevented || !event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.isComposing) return;
+      if (event.defaultPrevented || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.isComposing) return;
       const key = event.key.toLowerCase();
       if (key === "k" && !updateModalOpen) {
         event.preventDefault();
@@ -749,16 +1340,16 @@ export function App() {
       }
       if (updateModalOpen || paletteOpen) return;
       const target = event.target;
-      const editing = target instanceof HTMLElement &&
-        (target.isContentEditable || target.matches("input, textarea, select"));
+      const editing = target instanceof HTMLElement && (target.isContentEditable || target.matches("input, textarea, select"));
       const page = /^[1-7]$/.test(key) ? NAV_ITEMS[Number(key) - 1] : undefined;
       if (page && !editing) {
         event.preventDefault();
         selectTab(page.id);
       }
       if (key === "f") {
-        const search = Array.from(main.current?.querySelectorAll<HTMLInputElement>('input[type="search"], input[data-search-input]') ?? [])
-          .find((input) => !input.disabled && input.getClientRects().length > 0 && getComputedStyle(input).visibility === "visible");
+        const search = Array.from(main.current?.querySelectorAll<HTMLInputElement>('input[type="search"], input[data-search-input]') ?? []).find(
+          (input) => !input.disabled && input.getClientRects().length > 0 && getComputedStyle(input).visibility === "visible"
+        );
         if (search) {
           event.preventDefault();
           search.focus();
@@ -766,7 +1357,9 @@ export function App() {
         }
       }
       if (key === "s" && ((activeTab === "profiles" && profilesSubTab === "conf") || activeTab === "settings")) {
-        const save = main.current?.querySelector<HTMLButtonElement>(activeTab === "settings" ? "[data-settings-save]" : "[data-save-profile]");
+        const save = main.current?.querySelector<HTMLButtonElement>(
+          activeTab === "settings" ? "[data-settings-save]" : "[data-save-profile], [data-save-profile-mobile]"
+        );
         event.preventDefault();
         if (!event.repeat) save?.click();
       }
@@ -777,163 +1370,334 @@ export function App() {
 
   const activeError = bannerError ?? (status.lastError === dismissedStatusError ? null : status.lastError);
   const mitmHostnameCount = profile?.parsed.mitm.hostnames.filter((hostname) => !hostname.startsWith("-")).length ?? 0;
+  const pendingTrial = gatewayStatus?.pendingTrial ?? status.pendingTrial ?? null;
+  const gatewayBadge = useGatewayShortBadge(status, gatewayStatus);
 
-  const paletteGroups: PaletteGroup[] = paletteOpen ? [
-    {
-      title: "页面导航",
-      commands: NAV_ITEMS.map(({ id, label, icon: Icon, tint, keywords }, index) => ({
-        id, label, keywords, icon: <Icon className={`size-4 ${tint}`} aria-hidden="true" />,
-        shortcut: `Ctrl+${index + 1}`,
-        run: () => selectTab(id),
-      })),
-    },
-    {
-      title: "引擎与代理",
-      commands: [
-        { id: "engine", label: status.engineRunning ? "停止代理引擎" : "启动代理引擎", keywords: "engine start stop qd tz yq", run: handleToggleEngine },
-        ...(status.engineRunning ? [
-          { id: "restart", label: "重启内核", keywords: "engine restart cqnh", run: handleRestartEngine },
-        ] : []),
-        ...MODE_OPTIONS.map(({ value, label }) => ({
-          id: `mode:${value}`, label: `出站模式 · ${label}`,
-          keywords: `mode ${value} czms ${value === "direct" ? "zl" : value === "rule" ? "gz" : "qj"}`,
-          detail: status.outboundMode === value ? "当前模式" : undefined,
-          run: () => handleChangeMode(value),
-        })),
-        { id: "system-proxy", label: status.systemProxy.enabled ? "关闭系统代理" : "启用系统代理", keywords: "system proxy wininet xtdl", run: handleToggleSystemProxy },
-        { id: "tun", label: status.tunEnabled ? "关闭增强模式" : "启用增强模式", keywords: "tun wintun zqms",
-          detail: status.isElevated || status.tunEnabled ? undefined : "需要管理员权限",
-          run: () => status.isElevated || status.tunEnabled ? handleToggleTun() : openSettings("network") },
-        { id: "mitm-toggle", label: status.mitm.enabled ? "关闭 HTTPS 解密" : "启用 HTTPS 解密", keywords: "mitm https decryption jm", run: handleToggleMitm },
-        { id: "capture-toggle", label: status.httpCaptureEnabled ? "关闭 HTTP Body 捕获" : "开启 HTTP Body 捕获",
-          keywords: "capture body 抓包 捕获", run: handleToggleCapture },
-      ],
-    },
-    {
-      title: "设置快捷操作",
-      commands: [
-        { id: "data-dir", label: "打开配置数据目录", keywords: "profile data directory folder 目录 备份", run: handleOpenDataDir },
-        { id: "dashboard-layout", label: "自定义首页模块", keywords: "overview dashboard 概览 布局 密度", run: customizeDashboard },
-        { id: "force-resource-sync", label: "强制刷新全部外部资源", keywords: "force refresh sync resources",
-          searchOnly: true, run: () => refreshExternalResources({ type: "all" }, () => surgeBridge.refreshAllExternalResources(true)) },
-        ...SETTINGS_SECTIONS.map(({ value, label, keywords }) => ({
-          id: `settings:${value}`, label, keywords: `settings 设置 ${keywords}`, searchOnly: true, run: () => openSettings(value),
-        })),
-      ],
-    },
-    {
-      title: "配置档快切",
-      commands: profileList.map((name) => ({
-        id: `profile:${name}`, label: name, keywords: "profile conf config 配置 切换 pzd",
-        detail: status.activeProfileName === name ? "当前配置" : undefined,
-        run: () => requestProfileSwitch(name),
-      })),
-    },
-    {
-      title: "策略组快切",
-      commands: (profile?.parsed.proxyGroups ?? []).filter((group) => !group.hidden).flatMap((group) => [
+  const knownSourceIps = useMemo(() => {
+    const ips = new Set<string>();
+    for (const req of telemetry.requests) {
+      if (req.sourceIp) ips.add(req.sourceIp);
+    }
+    for (const cidr of gatewayStatus?.config.managedClients ?? []) {
+      const ip = cidr.split("/")[0]?.trim();
+      if (ip) ips.add(ip);
+    }
+    return Array.from(ips);
+  }, [gatewayStatus?.config.managedClients, telemetry.requests]);
+
+  const paletteGroups: PaletteGroup[] = paletteOpen
+    ? [
         {
-          id: `group:${group.name}`, label: group.name, detail: "定位策略组", keywords: "policies group 策略组 clz",
-          run: () => openPolicyGroup(group.name),
+          title: "页面导航",
+          commands: NAV_ITEMS.map(({ id, label, icon: Icon, tint, keywords }, index) => ({
+            id,
+            label,
+            keywords,
+            icon: <Icon className={`size-4 ${tint}`} aria-hidden="true" />,
+            shortcut: `Ctrl+${index + 1}`,
+            run: () => selectTab(id),
+          })),
         },
-        ...(group.kind === "select" ? [...new Set(group.proxies)].map((node) => ({
-          id: JSON.stringify(["node", group.name, node]), label: node, detail: group.name,
-          keywords: "node select 节点 策略组 jd", searchOnly: true,
-          run: () => handleSelectPolicy(group.name, node),
-        })) : []),
-      ]),
-    },
-    {
-      title: "工具与外观",
-      commands: [
-        { id: "resources", label: "刷新全部外部资源", keywords: "refresh sync resources sxwbzy",
-          detail: resourceActions.isAnySyncing ? "正在同步" : undefined, run: resourceActions.refreshAll },
-        { id: "update", label: "检查应用更新", keywords: "update check version jcgx gx", run: openUpdateModal },
-        { id: "welcome", label: "查看欢迎页与免责声明", keywords: "welcome disclaimer notice 非官方 免责 声明",
-          icon: <BookOpen className="size-4 text-secondary" aria-hidden="true" />, run: openWelcomeReview },
-        ...THEME_OPTIONS.map(({ value, label, keywords, icon: Icon }) => ({
-          id: `theme:${value}`, label: `主题 · ${label}`, keywords: `theme zt ${keywords}`,
-          icon: <Icon className="size-4 text-secondary" aria-hidden="true" />,
-          detail: theme === value ? "当前主题" : undefined,
-          run: () => setTheme(value),
-        })),
-      ],
-    },
-  ] : [];
+        {
+          title: "引擎与代理",
+          commands: [
+            {
+              id: "engine",
+              label: status.engineRunning ? "停止代理引擎" : "启动代理引擎",
+              keywords: "engine start stop qd tz yq",
+              run: handleToggleEngine,
+            },
+            ...(status.engineRunning
+              ? [{ id: "restart", label: "重启内核", keywords: "engine restart cqnh", run: handleRestartEngine }]
+              : []),
+            ...MODE_OPTIONS.map(({ value, label }) => ({
+              id: `mode:${value}`,
+              label: `出站模式 · ${label}`,
+              keywords: `mode ${value} czms ${value === "direct" ? "zl" : value === "rule" ? "gz" : "qj"}`,
+              detail: status.outboundMode === value ? "当前模式" : undefined,
+              run: () => handleChangeMode(value),
+            })),
+            ...(capabilities.features.systemProxy
+              ? [
+                  {
+                    id: "system-proxy",
+                    label: status.systemProxy.enabled ? "关闭系统代理" : "启用系统代理",
+                    keywords: "system proxy wininet xtdl",
+                    run: handleToggleSystemProxy,
+                  },
+                ]
+              : []),
+            ...(capabilities.features.localTun
+              ? [
+                  {
+                    id: "tun",
+                    label: isLinux
+                      ? status.tunEnabled
+                        ? "关闭本机 TUN (surgetun0)"
+                        : "启用本机 TUN (surgetun0)"
+                      : status.tunEnabled
+                        ? "关闭增强模式"
+                        : "启用增强模式",
+                    keywords: "tun wintun surgetun0 zqms",
+                    detail: isLinux
+                      ? capabilities.localTunCapable || status.tunEnabled
+                        ? undefined
+                        : "需配置 systemd tun.conf"
+                      : status.isElevated || status.tunEnabled
+                        ? undefined
+                        : "需要管理员权限",
+                    run: () => {
+                      if (isLinux) {
+                        if (capabilities.localTunCapable || status.tunEnabled) handleToggleTun();
+                        else openLinuxSettings("gateway");
+                      } else {
+                        if (status.isElevated || status.tunEnabled) handleToggleTun();
+                        else openSettings("network");
+                      }
+                    },
+                  },
+                ]
+              : []),
+            {
+              id: "mitm-toggle",
+              label: status.mitm.enabled ? "关闭 HTTPS 解密" : "启用 HTTPS 解密",
+              keywords: "mitm https decryption jm",
+              run: () => void handleToggleMitm(),
+            },
+            {
+              id: "capture-toggle",
+              label: status.httpCaptureEnabled ? "关闭 HTTP Body 捕获" : "开启 HTTP Body 捕获",
+              keywords: "capture body 抓包 捕获",
+              run: () => void handleToggleCapture(),
+            },
+          ],
+        },
+        {
+          title: "设置快捷操作",
+          commands: [
+            ...(capabilities.features.openDataDir
+              ? [
+                  {
+                    id: "data-dir",
+                    label: "打开配置数据目录",
+                    keywords: "profile data directory folder 目录 备份",
+                    run: () => void handleOpenDataDir(),
+                  },
+                ]
+              : []),
+            {
+              id: "dashboard-layout",
+              label: "自定义首页模块",
+              keywords: "overview dashboard 概览 布局 密度",
+              run: customizeDashboard,
+            },
+            {
+              id: "force-resource-sync",
+              label: "强制刷新全部外部资源",
+              keywords: "force refresh sync resources",
+              searchOnly: true,
+              run: () => void refreshExternalResources({ type: "all" }, () => surgeBridge.refreshAllExternalResources(true)),
+            },
+            ...(isLinux
+              ? LINUX_SETTINGS_SECTIONS.map(({ value, label }) => ({
+                  id: `linux-settings:${value}`,
+                  label: `设置 · ${label}`,
+                  keywords: `settings 设置 ${value} ${label} gateway 网关 安全 证书 备份 恢复${value === "security" ? " 遥测 隐私 telemetry" : ""}`,
+                  run: () => openLinuxSettings(value),
+                }))
+              : SETTINGS_SECTIONS.map(({ value, label, keywords }) => ({
+                  id: `settings:${value}`,
+                  label,
+                  keywords: `settings 设置 ${keywords}`,
+                  searchOnly: true,
+                  run: () => openSettings(value),
+                }))),
+          ],
+        },
+        {
+          title: "配置档快切",
+          commands: profileList.map((name) => ({
+            id: `profile:${name}`,
+            label: name,
+            keywords: "profile conf config 配置 切换 pzd",
+            detail: status.activeProfileName === name ? "当前配置" : undefined,
+            run: () => requestProfileSwitch(name),
+          })),
+        },
+        {
+          title: "策略组快切",
+          commands: (profile?.parsed.proxyGroups ?? [])
+            .filter((group) => !group.hidden)
+            .flatMap((group) => [
+              {
+                id: `group:${group.name}`,
+                label: group.name,
+                detail: "定位策略组",
+                keywords: "policies group 策略组 clz",
+                run: () => openPolicyGroup(group.name),
+              },
+              ...(group.kind === "select"
+                ? [...new Set(group.proxies)].map((node) => ({
+                    id: JSON.stringify(["node", group.name, node]),
+                    label: node,
+                    detail: group.name,
+                    keywords: "node select 节点 策略组 jd",
+                    searchOnly: true,
+                    run: () => void handleSelectPolicy(group.name, node),
+                  }))
+                : []),
+            ]),
+        },
+        {
+          title: "工具与外观",
+          commands: [
+            {
+              id: "resources",
+              label: "刷新全部外部资源",
+              keywords: "refresh sync resources sxwbzy",
+              detail: resourceActions.isAnySyncing ? "正在同步" : undefined,
+              run: resourceActions.refreshAll,
+            },
+            ...(capabilities.features.appSelfUpdate
+              ? [{ id: "update", label: "检查应用更新", keywords: "update check version jcgx gx", run: openUpdateModal }]
+              : []),
+            {
+              id: "welcome",
+              label: "查看欢迎页与免责声明",
+              keywords: "welcome disclaimer notice 非官方 免责 声明",
+              icon: <BookOpen className="size-4 text-secondary" aria-hidden="true" />,
+              run: openWelcomeReview,
+            },
+            ...THEME_OPTIONS.map(({ value, label, keywords, icon: Icon }) => ({
+              id: `theme:${value}`,
+              label: `主题 · ${label}`,
+              keywords: `theme zt ${keywords}`,
+              icon: <Icon className="size-4 text-secondary" aria-hidden="true" />,
+              detail: theme === value ? "当前主题" : undefined,
+              run: () => setTheme(value),
+            })),
+            ...(isRealWeb
+              ? [
+                  {
+                    id: "logout",
+                    label: "退出当前登录",
+                    keywords: "logout exit signout 登出 退出",
+                    icon: <LogOut className="size-4 text-red-fg" aria-hidden="true" />,
+                    run: () => void handleLogout(),
+                  },
+                ]
+              : []),
+          ],
+        },
+      ]
+    : [];
+
+  const sidebarSharedProps: SidebarProps = {
+    activeTab,
+    onSelectTab: selectTab,
+    status,
+    gatewayStatus,
+    telemetry,
+    resourceIssue: resourceIssueTone(externalResources.summary),
+    busyAction,
+    mitmBusy: caBusy || busyAction !== null,
+    mitmHostCount: mitmHostnameCount,
+    scriptErrorCount: scriptLogs.errorCount,
+    appVersion,
+    updateAvailable,
+    theme,
+    onThemeChange: setTheme,
+    profileList,
+    onSwitchProfile: requestProfileSwitch,
+    onOpenCommands: () => setPaletteOpen(true),
+    onCheckForUpdates: openUpdateModal,
+    onOpenWelcome: openWelcomeReview,
+    onOpenGatewaySettings: () => openLinuxSettings("gateway"),
+    onOpenSystemDiagnostics: () => openLinuxSettings("system"),
+    onLogout: isRealWeb ? () => void handleLogout() : undefined,
+    onToggleEngine: handleToggleEngine,
+    onRestartEngine: handleRestartEngine,
+    onChangeMode: handleChangeMode,
+    onToggleSystemProxy: handleToggleSystemProxy,
+    onToggleTun: handleToggleTun,
+    onToggleMitm: () => void handleToggleMitm(),
+    writeDisabled,
+  };
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-backdrop text-primary">
-      <Sidebar
+    <div
+      className="flex h-[100dvh] w-full max-w-full flex-col overflow-hidden bg-backdrop text-primary md:flex-row"
+      style={
+        keyboardOpen && viewportHeight !== null
+          ? {
+              height: `${viewportHeight}px`,
+              transform: offsetTop > 0 ? `translateY(${offsetTop}px)` : undefined,
+            }
+          : undefined
+      }
+    >
+      {/* Desktop sidebar (>=1024px) */}
+      <Sidebar {...sidebarSharedProps} className="hidden lg:flex" />
+
+      {/* Tablet collapsed icon rail + 236px slide-over drawer (768-1023px) */}
+      <TabletRail {...sidebarSharedProps} />
+
+      {/* Mobile top bar (<768px) */}
+      <MobileTopBar
         activeTab={activeTab}
-        onSelectTab={selectTab}
         status={status}
-        telemetry={telemetry}
-        resourceIssue={resourceIssueTone(externalResources.summary)}
-        busyAction={busyAction}
-        mitmBusy={caBusy || busyAction !== null}
-        mitmHostCount={mitmHostnameCount}
-        scriptErrorCount={scriptLogs.errorCount}
-        appVersion={appVersion}
-        updateAvailable={updateAvailable}
-        theme={theme}
-        onThemeChange={setTheme}
-        profileList={profileList}
-        onSwitchProfile={requestProfileSwitch}
-        onOpenCommands={() => setPaletteOpen(true)}
-        onCheckForUpdates={openUpdateModal}
-        onOpenWelcome={openWelcomeReview}
-        onToggleEngine={handleToggleEngine}
-        onRestartEngine={handleRestartEngine}
-        onChangeMode={handleChangeMode}
-        onToggleSystemProxy={handleToggleSystemProxy}
-        onToggleTun={handleToggleTun}
-        onToggleMitm={handleToggleMitm}
+        gatewayStatus={gatewayStatus}
+        onOpenQuickControl={() => setQuickControlOpen(true)}
+        onOpenMore={() => setMobileMoreOpen(true)}
       />
 
-      {/*
-        Inset main panel on the backdrop (SGMMainBackgroundVisualEffectView): 8px margin on top,
-        right and bottom, 12px radius. The fill is MainViewBackgroundColor as an rgba over the
-        backdrop, so the panel can later sit on a real Mica / vibrancy window.
-      */}
-      <main ref={main} className="flex min-w-0 flex-1 flex-col py-2 pr-2">
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-panel border border-edge bg-window shadow-panel">
-          {activeError && (
-            <div className="shrink-0 px-6 pt-4 pb-2">
-              <Banner
-                icon={<AlertCircle className="size-3.5" />}
-                onDismiss={dismissError}
-              >
-                {sanitizeRemoteText(activeError)}
-              </Banner>
-            </div>
-          )}
-          {needsCaTrust && !viewingCa && !caBannerDismissed && (
-            <div className="shrink-0 px-6 pt-4 pb-2">
-              <Banner
-                tone={status.mitm.ca.trustStatus === "expired" ? "red" : "orange"}
-                icon={<Shield className="size-3.5" />}
-                onDismiss={() => setCaBannerDismissed(true)}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span>{status.mitm.ca.trustStatus === "expired" ? "HTTPS 解密的根证书已过期。" : "HTTPS 解密需要受系统信任的根证书。"}</span>
-                  <Button variant="plain" onClick={() => openMitm("ca")}>前往 CA 管理</Button>
-                </div>
-              </Banner>
-            </div>
-          )}
+      {/* Main content container: full-bleed on mobile, inset rounded panel on tablet/desktop */}
+      <main
+        ref={main}
+        className="flex min-h-0 min-w-0 flex-1 flex-col md:pt-[max(0.5rem,var(--safe-top))] md:pr-[max(0.5rem,var(--safe-right))] md:pb-[max(0.5rem,var(--safe-bottom))]"
+      >
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-window md:rounded-panel md:border md:border-edge md:shadow-panel">
+          <GlobalStatusStack
+            pendingTrial={pendingTrial}
+            sseState={isRealWeb ? sseState : null}
+            gatewayStatus={gatewayStatus}
+            runtimeStatus={status}
+            activeTab={activeTab}
+            viewingGatewaySettings={activeTab === "settings" && linuxSettingsSection === "gateway"}
+            activeError={activeError}
+            needsCaTrust={needsCaTrust}
+            viewingCa={viewingCa}
+            caBannerDismissed={caBannerDismissed}
+            isLinuxServer={isLinux}
+            trialBusy={trialBusy}
+            onConfirmTrial={(trialId) => void handleConfirmTrial(trialId)}
+            onRollbackTrial={(trialId) => void handleRollbackTrial(trialId)}
+            onReconnectSse={() => sseHandleRef.current?.reconnectNow()}
+            onDismissError={dismissError}
+            onDismissCaBanner={() => setCaBannerDismissed(true)}
+            onOpenMitmCa={() => openMitm("ca")}
+            onOpenGatewaySettings={() => openLinuxSettings("gateway")}
+          />
 
-          <div className="min-h-0 flex-1 overflow-hidden">
+          <div className="relative min-h-0 flex-1 overflow-hidden">
             {activeTab === "overview" && (
               <OverviewView
                 status={status}
+                gatewayStatus={gatewayStatus}
                 telemetry={telemetry}
                 profile={profile}
                 externalResources={externalResources}
                 resourceActions={resourceActions}
                 onOpenExternalResources={openExternalResources}
                 installingKernel={busyAction === "kernel"}
+                busyAction={busyAction}
+                writeDisabled={writeDisabled}
                 onInstallKernel={handleInstallKernel}
                 onEnableDemo={handleToggleDemo}
+                onToggleEngine={handleToggleEngine}
+                onRestartEngine={handleRestartEngine}
+                onChangeMode={handleChangeMode}
+                onOpenGatewaySettings={() => openLinuxSettings("gateway")}
                 onOpenRequests={openRequests}
                 onOpenPolicyGroup={openPolicyGroup}
                 onSelectPolicy={handleSelectPolicy}
@@ -948,11 +1712,18 @@ export function App() {
                 status={status}
                 mitmConfig={profile?.parsed.mitm}
                 runtimeBusy={busyAction !== null}
-                onToggleCapture={handleToggleCapture}
-                onEnableMitm={handleToggleMitm}
+                writeDisabled={writeDisabled}
+                onToggleCapture={() => void handleToggleCapture()}
+                onEnableMitm={() => void handleToggleMitm()}
                 onOpenCa={() => openMitm("ca")}
                 onOpenCaptureSettings={() => openSettings("capture")}
-                onAddMitmHostname={(hostname) => void manageProfile(() => surgeBridge.addMitmHostname(hostname), "已添加 MITM 主机名 · 新连接将应用配置")}
+                onAddMitmHostname={(hostname) =>
+                  void manageProfile(
+                    () => surgeBridge.addMitmHostname(hostname, currentProfile.current?.profileRevision),
+                    "已添加 MITM 主机名 · 新连接将应用配置",
+                    "添加 MITM 主机名时检测到配置版本冲突"
+                  )
+                }
                 initialSearchQuery={initialSearchQuery}
                 onConsumeSearchQuery={() => setInitialSearchQuery(undefined)}
                 requests={telemetry.requests}
@@ -972,8 +1743,8 @@ export function App() {
                   await surgeBridge.closeActiveConnection(connId);
                   await refreshTelemetry();
                 }}
-                onInspectInRuleTester={(host, proc) => {
-                  setRuleTesterPrefill({ host, process: proc });
+                onInspectInRuleTester={(host, proc, srcIp) => {
+                  setRuleTesterPrefill({ host, process: proc, srcIp });
                   setActiveTab("rules");
                 }}
               />
@@ -999,9 +1770,10 @@ export function App() {
                 onOpenScriptLogs={openScriptLogs}
                 onOpenRequest={openRequest}
                 onEditConfig={openProfileEditor}
-                onToggleMitm={handleToggleMitm}
+                onToggleMitm={() => void handleToggleMitm()}
                 mitmBusy={busyAction !== null}
                 caBusy={caBusy}
+                writeDisabled={writeDisabled}
                 runCaAction={runCaAction}
                 onCaChanged={updateCa}
               />
@@ -1016,6 +1788,7 @@ export function App() {
                   resourceActions={resourceActions}
                   nodeDelaysMs={telemetry.nodeDelaysMs}
                   focusedGroup={focusedPolicyGroup}
+                  writeDisabled={writeDisabled}
                   onSelectPolicy={handleSelectPolicy}
                   onTestGroup={handleTestGroup}
                 />
@@ -1027,51 +1800,85 @@ export function App() {
                 profile={profile}
                 externalResources={externalResources}
                 resourceActions={resourceActions}
+                writeDisabled={writeDisabled}
                 prefillHost={ruleTesterPrefill?.host}
                 prefillProcess={ruleTesterPrefill?.process}
+                prefillSrcIp={ruleTesterPrefill?.srcIp}
+                knownSourceIps={knownSourceIps}
                 onEvaluate={(input) => surgeBridge.evaluateRuleTrace(input)}
               />
             )}
 
-            {settingsVisited && <div className="h-full" hidden={activeTab !== "settings"}>
-              <Suspense fallback={<EmptyState title="正在加载设置…" />}>
-              <SettingsView
-                active={activeTab === "settings"}
-                section={settingsSection}
-                onChangeSection={setSettingsSection}
-                dashboardFocus={dashboardFocus}
-                layout={dashboardLayout}
-                onChangeLayout={changeDashboardLayout}
-                preferences={desktopPrefs}
-                preferencesBusy={preferencesBusy}
-                preferencesLoadFailed={preferencesLoadFailed}
-                onReloadPreferences={loadDesktopPreferences}
-                onChangePreferences={changeDesktopPreferences}
-                status={status}
-                profile={profile}
-                runtimeBusy={busyAction !== null}
-                onSaveProfile={handleSaveProfile}
-                onUpdateManaged={() => manageProfile(surgeBridge.updateManagedProfile, "已更新托管配置")}
-                onImportManaged={(url, name) => manageProfile(() => surgeBridge.importProfileFromUrl(url, name), "已导入配置")}
-                externalResources={externalResources}
-                syncing={resourceActions.isAnySyncing}
-                onRefreshAll={() => refreshExternalResources({ type: "all" }, () => surgeBridge.refreshAllExternalResources(true))}
-                onOpenDataDir={handleOpenDataDir}
-                onEditConfig={openProfileEditor}
-                onOpenCa={() => openMitm("ca")}
-                onToggleMitm={handleToggleMitm}
-                onToggleCapture={handleToggleCapture}
-                onInstallKernel={handleInstallKernel}
-                onDetectKernel={handleDetectKernel}
-                theme={theme}
-                onThemeChange={setTheme}
-                appVersion={appVersion}
-                updateAvailable={updateAvailable}
-                onCheckForUpdates={openUpdateModal}
-                onOpenWelcome={openWelcomeReview}
-              />
-              </Suspense>
-            </div>}
+            {settingsVisited && (
+              <div className="h-full" hidden={activeTab !== "settings"}>
+                <Suspense fallback={<EmptyState title="正在加载设置…" />}>
+                  <SettingsView
+                    active={activeTab === "settings"}
+                    section={settingsSection}
+                    onChangeSection={setSettingsSection}
+                    linuxSection={linuxSettingsSection}
+                    onChangeLinuxSection={setLinuxSettingsSection}
+                    dashboardFocus={dashboardFocus}
+                    layout={dashboardLayout}
+                    onChangeLayout={changeDashboardLayout}
+                    preferences={desktopPrefs}
+                    preferencesBusy={preferencesBusy}
+                    preferencesLoadFailed={preferencesLoadFailed}
+                    onReloadPreferences={loadDesktopPreferences}
+                    onChangePreferences={changeDesktopPreferences}
+                    status={status}
+                    gatewayStatus={gatewayStatus}
+                    sessionInfo={sessionInfo}
+                    profile={profile}
+                    runtimeBusy={busyAction !== null}
+                    writeDisabled={writeDisabled}
+                    onSaveProfile={(name, raw, expectedRevision, conflictHooks) =>
+                      handleSaveProfile(name, raw, expectedRevision, conflictHooks)
+                    }
+                    onUpdateManaged={() =>
+                      manageProfile(
+                        () => surgeBridge.updateManagedProfile(currentProfile.current?.profileRevision),
+                        "已更新托管配置",
+                        "更新托管配置时检测到版本冲突"
+                      )
+                    }
+                    onImportManaged={(url, name) =>
+                      manageProfile(
+                        () => surgeBridge.importProfileFromUrl(url, name, currentProfile.current?.profileRevision),
+                        "已导入配置",
+                        "从 URL 导入配置时检测到版本冲突"
+                      )
+                    }
+                    externalResources={externalResources}
+                    syncing={resourceActions.isAnySyncing}
+                    onRefreshAll={() => refreshExternalResources({ type: "all" }, () => surgeBridge.refreshAllExternalResources(true))}
+                    onOpenDataDir={handleOpenDataDir}
+                    onEditConfig={openProfileEditor}
+                    onOpenCa={() => openMitm("ca")}
+                    onToggleMitm={() => void handleToggleMitm()}
+                    onToggleCapture={() => void handleToggleCapture()}
+                    onToggleTun={handleToggleTun}
+                    onRestartEngine={handleRestartEngine}
+                    onGatewayUpdated={applyGatewayStatus}
+                    onConfirmTrial={(trialId) => void handleConfirmTrial(trialId)}
+                    onRollbackTrial={(trialId) => void handleRollbackTrial(trialId)}
+                    onConflictError={handleSettingsConflict}
+                    onLogout={() => void handleLogout()}
+                    onLogoutAll={() => void handleLogoutAll()}
+                    onPasswordChanged={handlePasswordChanged}
+                    onAfterRestore={syncFullSnapshot}
+                    onInstallKernel={handleInstallKernel}
+                    onDetectKernel={handleDetectKernel}
+                    theme={theme}
+                    onThemeChange={setTheme}
+                    appVersion={appVersion}
+                    updateAvailable={updateAvailable}
+                    onCheckForUpdates={openUpdateModal}
+                    onOpenWelcome={openWelcomeReview}
+                  />
+                </Suspense>
+              </div>
+            )}
 
             <div className="h-full" hidden={activeTab !== "profiles"} data-profile-editor>
               <ProfilesView
@@ -1091,16 +1898,154 @@ export function App() {
                 requestedProfile={requestedProfile}
                 onRequestedProfileHandled={() => setRequestedProfile(null)}
                 active={activeTab === "profiles"}
+                writeDisabled={writeDisabled}
+                conflictRevisionHint={profileConflictHint}
+                reloadServerDraftNonce={reloadProfileDraftNonce}
               />
             </div>
           </div>
         </div>
       </main>
-      {updateModalOpen && (
-        <UpdateModal currentVersion={appVersion} checkForUpdates={checkForUpdates} onChecked={onUpdateChecked} onClose={() => setUpdateModalOpen(false)} />
+
+      {/* Mobile bottom 5-tab bar (auto-hidden when soft keyboard is open) */}
+      <MobileTabBar
+        activeTab={activeTab}
+        activeConnections={telemetry.activeConnections}
+        resourceIssue={resourceIssueTone(externalResources.summary)}
+        scriptErrorCount={scriptLogs.errorCount}
+        gatewayFault={isLinux && gatewayBadge.fault}
+        hidden={keyboardOpen}
+        onSelectTab={selectTab}
+        onOpenMore={() => setMobileMoreOpen(true)}
+      />
+
+      <MobileMoreSheet
+        open={mobileMoreOpen}
+        activeTab={activeTab}
+        scriptErrorCount={scriptLogs.errorCount}
+        gatewayFault={isLinux && gatewayBadge.fault}
+        theme={theme}
+        onThemeChange={setTheme}
+        onSelectTab={selectTab}
+        onOpenWelcome={openWelcomeReview}
+        onLogout={isRealWeb ? () => void handleLogout() : undefined}
+        onClose={() => setMobileMoreOpen(false)}
+      />
+
+      <QuickControlSheet
+        open={quickControlOpen}
+        status={status}
+        gatewayStatus={gatewayStatus}
+        telemetry={telemetry}
+        profileList={profileList}
+        busyAction={busyAction}
+        mitmBusy={caBusy || busyAction !== null}
+        writeDisabled={writeDisabled}
+        onToggleEngine={handleToggleEngine}
+        onRestartEngine={handleRestartEngine}
+        onChangeMode={handleChangeMode}
+        onSwitchProfile={requestProfileSwitch}
+        onToggleSystemProxy={handleToggleSystemProxy}
+        onToggleTun={handleToggleTun}
+        onToggleMitm={() => void handleToggleMitm()}
+        onOpenGatewaySettings={() => openLinuxSettings("gateway")}
+        onLogout={isRealWeb ? () => void handleLogout() : undefined}
+        onClose={() => setQuickControlOpen(false)}
+      />
+
+      {updateModalOpen && capabilities.features.appSelfUpdate && (
+        <UpdateModal
+          currentVersion={appVersion}
+          checkForUpdates={checkForUpdates}
+          onChecked={onUpdateChecked}
+          onClose={() => setUpdateModalOpen(false)}
+        />
       )}
       {paletteOpen && <CommandPalette groups={paletteGroups} onClose={() => setPaletteOpen(false)} />}
-      <WelcomeModal open={welcomeOpen} mode={welcomeMode ?? "review"} appVersion={appVersion} onAccept={confirmWelcome} onClose={closeWelcomeReview} />
+      <ConflictModal conflict={conflictModal} onClose={() => setConflictModal(null)} />
+      {logoutConfirm && (
+        <LogoutDraftConfirmModal
+          kind={logoutConfirm.kind}
+          draftLabels={logoutConfirm.draftLabels}
+          onCancel={() => setLogoutConfirm(null)}
+          onConfirm={() => {
+            const targetKind = logoutConfirm.kind;
+            setLogoutConfirm(null);
+            void executeLogout(targetKind);
+          }}
+        />
+      )}
+      <WelcomeModal
+        open={welcomeOpen}
+        mode={welcomeMode ?? "review"}
+        appVersion={appVersion}
+        onAccept={confirmWelcome}
+        onClose={closeWelcomeReview}
+      />
     </div>
+  );
+}
+
+function LogoutDraftConfirmModal({
+  kind,
+  draftLabels,
+  onCancel,
+  onConfirm,
+}: {
+  kind: "single" | "all";
+  draftLabels: string[];
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const modal = dialogRef.current;
+    if (!modal) return;
+    if (!modal.open) modal.showModal();
+    return () => {
+      if (modal.open) modal.close();
+    };
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="logout-draft-title"
+      className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[min(28rem,calc(100%-2rem))] overflow-y-auto rounded-panel border border-orange/50 bg-panel-solid p-5 text-primary shadow-overlay"
+      onCancel={(e) => {
+        e.preventDefault();
+        onCancel();
+      }}
+    >
+      <div className="space-y-4">
+        <div className="flex items-start gap-3">
+          <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-orange/15 text-orange-fg">
+            <AlertTriangle className="size-5" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <h2 id="logout-draft-title" className="text-body font-semibold text-primary">
+              {kind === "all" ? "注销全部设备会话前请确认草稿" : "退出登录前请确认未保存草稿"}
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-secondary">
+              当前内存中有尚未保存的更改（{draftLabels.join("、")}）。
+              {kind === "all"
+                ? "注销全部设备会话（含当前浏览器）将立即退出工作区并丢失以上未保存修改。"
+                : "退出当前登录将立即卸载工作区并丢失以上未保存修改。"}
+            </p>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <Button size="lg" variant="secondary" block onClick={onCancel}>
+            返回继续编辑
+          </Button>
+          <Button size="lg" variant="destructive" block onClick={onConfirm}>
+            {kind === "all" ? "放弃草稿并注销全部" : "放弃草稿并退出"}
+          </Button>
+        </div>
+      </div>
+    </dialog>
   );
 }

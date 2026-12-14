@@ -1,4 +1,5 @@
 import { Copy, Plus, Shield } from "lucide-react";
+import { useCapabilities } from "../lib/capabilities";
 import { formatEndpoint } from "../lib/captureExport";
 import { formatDuration, formatTimeClock, sanitizeInspectionText } from "../lib/format";
 import type { MitmConfig, RuntimeStatus, TrackedRequest } from "../types/surge";
@@ -35,7 +36,7 @@ function matchesMitmHost(pattern: string, host: string, port: number, tcp: boole
   return new RegExp("^" + regexp + "$", "u").test(host);
 }
 
-function inspectionState(req: TrackedRequest, status: RuntimeStatus, config?: MitmConfig): {
+function inspectionState(req: TrackedRequest, status: RuntimeStatus, config?: MitmConfig, systemTrustCapable = true): {
   message: string;
   action?: "enable" | "trust" | "add" | "settings";
 } {
@@ -55,8 +56,14 @@ function inspectionState(req: TrackedRequest, status: RuntimeStatus, config?: Mi
     return { message: "非标准 HTTPS 端口，未观察到 HTTP 数据。可在 [MITM] 指定主机与端口。", action: "settings" };
   }
   if (!status.mitm.enabled) return { message: "HTTPS 解密 (MITM) 尚未启用", action: "enable" };
-  if (status.mitm.ca.trustStatus !== "trusted") {
-    return { message: status.mitm.ca.trustStatus === "expired" ? "CA 根证书已过期" : "CA 根证书尚未受系统信任", action: "trust" };
+  if (status.mitm.ca.trustStatus === "expired") {
+    return { message: "CA 根证书已过期", action: "trust" };
+  }
+  if (systemTrustCapable && status.mitm.ca.trustStatus !== "trusted") {
+    return { message: "CA 根证书尚未受系统信任", action: "trust" };
+  }
+  if (!systemTrustCapable && status.mitm.ca.trustStatus === "missing") {
+    return { message: "尚未生成服务端 MITM CA 根证书", action: "trust" };
   }
   const patterns = config?.hostnames;
   if (patterns) {
@@ -100,6 +107,8 @@ function TrafficRatio({ request }: { request: TrackedRequest }) {
 }
 
 function ConnectionMetadata({ request: req, tunnel }: { request: TrackedRequest; tunnel?: boolean }) {
+  const capabilities = useCapabilities();
+  const hideLocalPath = !capabilities.features.openDataDir;
   const showToast = useToast();
   const copy = async (path: string) => {
     try {
@@ -120,7 +129,7 @@ function ConnectionMetadata({ request: req, tunnel }: { request: TrackedRequest;
           <ConnectionRow label="DNS 模式" value={req.dnsMode ?? "—"} />
           <ConnectionRow label="传输协议" value={req.network.toUpperCase() || "—"} />
           {!tunnel && <ConnectionRow label="进程" value={req.processName || "—"} />}
-          {!tunnel && req.processPath && (
+          {!tunnel && !hideLocalPath && req.processPath && (
             <div className="flex items-start justify-between gap-2 px-3 py-1.5 text-xs">
               <dt className="shrink-0 text-secondary">进程路径</dt>
               <dd className="min-w-0 flex-1 text-right font-mono wrap-anywhere select-text">{req.processPath}</dd>
@@ -137,6 +146,7 @@ function ConnectionMetadata({ request: req, tunnel }: { request: TrackedRequest;
 }
 
 export function ConnectionOverview({ request: req, status, config }: { request: TrackedRequest; status: RuntimeStatus; config?: MitmConfig }) {
+  const capabilities = useCapabilities();
   const rule = [req.matchedRuleLine && "L" + req.matchedRuleLine, req.matchedRuleSource, req.matchedRuleRaw].filter(Boolean).join(" · ");
   const kernelRule = req.kernelRule && sanitizeInspectionText([req.kernelRule, req.kernelRulePayload].filter(Boolean).join(" · "));
   const policy = [...req.policyChain];
@@ -148,7 +158,7 @@ export function ConnectionOverview({ request: req, status, config }: { request: 
     ["远端目标 / TLS", [formatEndpoint(req.targetHost, req.targetPort), req.targetIp,
       req.targetPort === 443 && !req.http && req.network.toUpperCase() === "TCP" && "HTTPS / TLS 隧道",
       req.http?.timingTtfbMs != null && "TTFB " + formatDuration(req.http.timingTtfbMs)].filter(Boolean)],
-    ["MITM / 捕获", [inspectionState(req, status, config).message,
+    ["MITM / 捕获", [inspectionState(req, status, config, capabilities.features.mitmCaSystemTrust).message,
       req.http && (req.http.hasCapturedRequestBody || req.http.hasCapturedResponseBody) ? "已捕获 Body" : ""].filter(Boolean)],
     ["连接状态", [STATES[req.status], req.endTime ? formatTimeClock(req.endTime) : null, formatDuration(req.durationMs)].filter(Boolean)],
   ] as const;
@@ -187,7 +197,8 @@ export function TunnelDetail({ request, status, config, busy, onEnableMitm, onOp
   onOpenCaptureSettings: () => void;
   onAddMitmHostname: (host: string) => void;
 }) {
-  const { message, action } = inspectionState(request, status, config);
+  const capabilities = useCapabilities();
+  const { message, action } = inspectionState(request, status, config, capabilities.features.mitmCaSystemTrust);
   const host = normalizeHostname(request.targetHost || request.targetIp || "");
   return (
     <div className="space-y-4">

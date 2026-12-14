@@ -1,4 +1,4 @@
-use super::is_public_http_ip;
+use super::is_public_http_ip_excluding;
 use anyhow::{anyhow, ensure, Context, Result};
 use bytes::{Bytes, BytesMut};
 use http::{header, HeaderMap, Method, Request};
@@ -30,6 +30,7 @@ pub(super) async fn fetch(
     mut call: HttpCall,
     dialer: &Socks5UpstreamDialer,
     tls: &UpstreamTlsConnector,
+    blocked_ips: &[IpAddr],
     blocked_ports: &[u16],
 ) -> Result<HttpReply> {
     for hop in 0..=5 {
@@ -38,7 +39,7 @@ pub(super) async fn fetch(
             .port_or_known_default()
             .context("Invalid HTTP port")?;
         ensure!(!blocked_ports.contains(&port), "Blocked HTTP client port");
-        let address = public_destination(&call.url, port).await?;
+        let address = public_destination(&call.url, port, blocked_ips).await?;
         // Pin the vetted address in the SOCKS request. Host and TLS SNI retain the URL host.
         let (stream, _) = dialer.connect(&address.to_string(), port).await?;
         let host = call.url.host_str().context("Missing HTTP host")?;
@@ -123,7 +124,7 @@ async fn exchange(
     Ok((sender.send_request(request).await?, connection))
 }
 
-async fn public_destination(url: &Url, port: u16) -> Result<IpAddr> {
+async fn public_destination(url: &Url, port: u16, blocked_ips: &[IpAddr]) -> Result<IpAddr> {
     ensure!(
         matches!(url.scheme(), "http" | "https") && port != 0,
         "Unsupported HTTP client URL"
@@ -135,14 +136,14 @@ async fn public_destination(url: &Url, port: u16) -> Result<IpAddr> {
     match url.host().context("Missing HTTP host")? {
         Host::Ipv4(ip) => {
             ensure!(
-                is_public_http_ip(ip.into()),
+                is_public_http_ip_excluding(ip.into(), blocked_ips),
                 "Non-public HTTP client destination"
             );
             Ok(ip.into())
         }
         Host::Ipv6(ip) => {
             ensure!(
-                is_public_http_ip(ip.into()),
+                is_public_http_ip_excluding(ip.into(), blocked_ips),
                 "Non-public HTTP client destination"
             );
             Ok(IpAddr::from(ip).to_canonical())
@@ -156,7 +157,7 @@ async fn public_destination(url: &Url, port: u16) -> Result<IpAddr> {
             let mut selected = None;
             for endpoint in tokio::net::lookup_host((host, port)).await? {
                 ensure!(
-                    is_public_http_ip(endpoint.ip()),
+                    is_public_http_ip_excluding(endpoint.ip(), blocked_ips),
                     "Non-public HTTP client destination"
                 );
                 // Prefer IPv4 if DNS returned both families.

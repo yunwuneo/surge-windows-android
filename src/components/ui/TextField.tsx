@@ -10,14 +10,27 @@ import { cn } from "./cn";
 const FIELD =
   "rounded-md border border-outline bg-field text-primary placeholder:text-tertiary transition-colors duration-120 focus:border-accent";
 
-interface TextFieldProps extends InputHTMLAttributes<HTMLInputElement> {
+interface TextFieldProps extends Omit<InputHTMLAttributes<HTMLInputElement>, "size"> {
   /** Leading glyph, e.g. a search icon. */
   icon?: ReactNode;
+  /** Optional trailing control rendered inside the input's right edge (e.g. password visibility button). */
+  trailing?: ReactNode;
   mono?: boolean;
+  fieldSize?: "md" | "lg";
+  /** Extra classes applied directly to the inner `<input>` element. */
+  inputClassName?: string;
 }
 
 /** macOS text field: 28px, 6px radius, ActivityButtonBorder outline, 2px accent focus ring. `className` styles the wrapper (width etc.). */
-export function TextField({ icon, mono, className, ...rest }: TextFieldProps) {
+export function TextField({
+  icon,
+  trailing,
+  mono,
+  fieldSize = "md",
+  className,
+  inputClassName,
+  ...rest
+}: TextFieldProps) {
   return (
     <div className={cn("relative", className)}>
       {icon && (
@@ -27,9 +40,22 @@ export function TextField({ icon, mono, className, ...rest }: TextFieldProps) {
       )}
       <input
         type="text"
-        className={cn(FIELD, "h-7 w-full", icon ? "pr-2 pl-7" : "px-2", mono ? "font-mono text-xs" : "text-body")}
+        className={cn(
+          FIELD,
+          "w-full max-md:text-[16px]",
+          fieldSize === "lg" ? "h-11 md:h-9" : "h-7 max-md:h-10",
+          icon ? "pl-7" : "pl-2 max-md:pl-3",
+          trailing ? "pr-10" : "pr-2 max-md:pr-3",
+          mono ? "font-mono text-xs" : "text-body",
+          inputClassName
+        )}
         {...rest}
       />
+      {trailing && (
+        <div className="absolute inset-y-0 right-1 flex items-center">
+          {trailing}
+        </div>
+      )}
     </div>
   );
 }
@@ -47,11 +73,11 @@ export function SearchField({ value, onChange, placeholder, title, className }: 
   return (
     <div
       className={cn(
-        "search-field relative flex h-6 items-center rounded-full border border-outline bg-field transition-colors duration-120",
+        "search-field relative flex h-6 max-md:h-10 items-center rounded-full border border-outline bg-field transition-colors duration-120",
         className
       )}
     >
-      <Search className="pointer-events-none absolute left-2 size-3 text-tertiary" strokeWidth={2} />
+      <Search className="pointer-events-none absolute left-2 max-md:left-3 size-3 max-md:size-3.5 text-tertiary" strokeWidth={2} />
       <input
         data-search-input
         type="text"
@@ -67,16 +93,16 @@ export function SearchField({ value, onChange, placeholder, title, className }: 
             onChange("");
           }
         }}
-        className="h-full w-full min-w-0 rounded-full bg-transparent pr-6 pl-6.5 text-xs text-primary outline-none placeholder:text-tertiary"
+        className="h-full w-full min-w-0 rounded-full bg-transparent pr-6 max-md:pr-9 pl-6.5 max-md:pl-8.5 text-xs max-md:text-[16px] text-primary outline-none placeholder:text-tertiary"
       />
       {value && (
         <button
           type="button"
           aria-label="清除搜索"
           onClick={() => onChange("")}
-          className="absolute right-1.5 flex size-3.5 items-center justify-center rounded-full bg-tertiary text-white hover:bg-secondary"
+          className="absolute right-1.5 max-md:right-2.5 flex size-3.5 max-md:size-5 max-md:touch-target items-center justify-center rounded-full bg-tertiary text-white hover:bg-secondary"
         >
-          <X className="size-2.5" strokeWidth={3} />
+          <X className="size-2.5 max-md:size-3" strokeWidth={3} />
         </button>
       )}
     </div>
@@ -88,7 +114,7 @@ export function TextArea({ className, ...rest }: TextareaHTMLAttributes<HTMLText
   return (
     <textarea
       spellCheck={false}
-      className={cn(FIELD, "w-full resize-none p-3 font-mono text-xs leading-relaxed", className)}
+      className={cn(FIELD, "w-full resize-none p-3 font-mono text-xs max-md:text-[16px] leading-relaxed", className)}
       {...rest}
     />
   );
@@ -96,7 +122,7 @@ export function TextArea({ className, ...rest }: TextareaHTMLAttributes<HTMLText
 
 export function Select({ className = "w-full", size = "md", ...rest }: Omit<SelectHTMLAttributes<HTMLSelectElement>, "size"> & { size?: "sm" | "md" }) {
   return (
-    <select className={cn(FIELD, "native-select pr-7 pl-2", size === "sm" ? "h-6 text-xs" : "h-7 text-body", className)} {...rest} />
+    <select className={cn(FIELD, "native-select pr-7 pl-2 max-md:h-10 max-md:text-[16px]", size === "sm" ? "h-6 text-xs" : "h-7 text-body", className)} {...rest} />
   );
 }
 

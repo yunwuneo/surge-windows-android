@@ -1,3 +1,12 @@
+import type {
+  DataPlaneState,
+  Ipv4GatewayState,
+  Ipv6CoverageState,
+  PendingTrialState,
+  ProfileCompatibilityIssue,
+  TakeoverStatus,
+} from "./server";
+
 export type OutboundMode = "rule" | "global" | "direct";
 export type RequestStatus = "active" | "completed" | "rejected";
 export type NavTab = "overview" | "requests" | "policies" | "rules" | "mitm" | "profiles" | "settings";
@@ -10,6 +19,7 @@ export interface DesktopPreferences {
   autoCheckUpdates: boolean;
   autoEnableSystemProxy: boolean;
   autoSyncOnStartup: boolean;
+  telemetryEnabled: boolean;
 }
 
 export interface AppliedModuleRecord {
@@ -117,6 +127,12 @@ export interface RuntimeStatus {
   externalResourcesRevision: number;
   mitm: MitmRuntimeStatus;
   httpCaptureEnabled?: boolean;
+  dataPlaneState?: DataPlaneState;
+  ipv4GatewayState?: Ipv4GatewayState;
+  ipv6Coverage?: Ipv6CoverageState;
+  takeoverStatus?: TakeoverStatus;
+  networkRevision?: number;
+  pendingTrial?: PendingTrialState | null;
 }
 
 export interface TrafficPoint {
@@ -426,6 +442,7 @@ export interface ProfileSummary {
   compiledSingboxJson: string;
   compilerWarnings: string[];
   profileRevision: number;
+  compatibilityIssues?: ProfileCompatibilityIssue[];
 }
 
 export type ExternalResourceKind = "rule-set" | "domain-set" | "policy-path" | "script";

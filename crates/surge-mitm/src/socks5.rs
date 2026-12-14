@@ -1,8 +1,11 @@
+use parking_lot::RwLock;
 use rand::TryRngCore;
 use std::{
     collections::HashSet,
+    future::Future,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
@@ -52,33 +55,63 @@ pub struct Socks5Target {
     pub port: u16,
 }
 
+pub(crate) fn is_loopback_link_local_or_metadata(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.octets()[0] == 0
+                || v4 == Ipv4Addr::new(169, 254, 169, 254)
+                || v4 == Ipv4Addr::new(100, 100, 100, 200)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 pub struct Socks5Server {
     listener: TcpListener,
     address: SocketAddr,
     credentials: MitmCredentials,
-    blocked_loop_ports: HashSet<u16>,
+    base_blocked_ports: HashSet<u16>,
+    extra_blocked_ports: RwLock<HashSet<u16>>,
+    blocked_ips: RwLock<Vec<IpAddr>>,
+    enforce_ssrf_guard: bool,
+    dns_lookups: AtomicU64,
 }
 
 impl Socks5Server {
     pub async fn bind(
         credentials: MitmCredentials,
         blocked_loop_ports: impl IntoIterator<Item = u16>,
+        blocked_ips: impl IntoIterator<Item = IpAddr>,
+        enforce_ssrf_guard: bool,
     ) -> io::Result<Self> {
         credentials.validate()?;
-        let mut blocked_loop_ports: HashSet<_> = blocked_loop_ports.into_iter().collect();
+        let mut base_blocked_ports: HashSet<_> = blocked_loop_ports.into_iter().collect();
         let (listener, address) = loop {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let address = listener.local_addr()?;
-            if !blocked_loop_ports.contains(&address.port()) {
+            if !base_blocked_ports.contains(&address.port()) {
                 break (listener, address);
             }
         };
-        blocked_loop_ports.insert(address.port());
+        base_blocked_ports.insert(address.port());
+        let canonical_ips: Vec<IpAddr> = blocked_ips
+            .into_iter()
+            .map(|ip| ip.to_canonical())
+            .collect();
         Ok(Self {
             listener,
             address,
             credentials,
-            blocked_loop_ports,
+            base_blocked_ports,
+            extra_blocked_ports: RwLock::new(HashSet::new()),
+            blocked_ips: RwLock::new(canonical_ips),
+            enforce_ssrf_guard,
+            dns_lookups: AtomicU64::new(0),
         })
     }
 
@@ -86,8 +119,151 @@ impl Socks5Server {
         self.address
     }
 
+    pub fn dns_lookup_count(&self) -> u64 {
+        self.dns_lookups.load(Ordering::Relaxed)
+    }
+
+    pub fn set_extra_blocked_endpoints(&self, ports: Vec<u16>, ips: Vec<IpAddr>) {
+        *self.extra_blocked_ports.write() = ports.into_iter().collect();
+        *self.blocked_ips.write() = ips.into_iter().map(|ip| ip.to_canonical()).collect();
+    }
+
     pub fn is_blocked_port(&self, port: u16) -> bool {
-        port == 0 || self.blocked_loop_ports.contains(&port)
+        port == 0
+            || self.base_blocked_ports.contains(&port)
+            || self.extra_blocked_ports.read().contains(&port)
+    }
+
+    pub fn ssrf_guard_active(&self) -> bool {
+        self.enforce_ssrf_guard || !self.blocked_ips.read().is_empty()
+    }
+
+    pub fn is_blocked_ip(&self, ip: IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        if self.blocked_ips.read().contains(&canonical) {
+            return true;
+        }
+        self.ssrf_guard_active() && is_loopback_link_local_or_metadata(canonical)
+    }
+
+    pub fn is_blocked_host_literal(&self, host: &str) -> bool {
+        let norm = host
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host.trim())
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            return true;
+        }
+        if self.ssrf_guard_active() && (norm == "localhost" || norm.ends_with(".localhost")) {
+            return true;
+        }
+        if let Ok(ip) = norm.parse::<IpAddr>() {
+            return self.is_blocked_ip(ip);
+        }
+        match url::Host::parse(&norm) {
+            Ok(url::Host::Ipv4(v4)) => self.is_blocked_ip(IpAddr::V4(v4)),
+            Ok(url::Host::Ipv6(v6)) => self.is_blocked_ip(IpAddr::V6(v6)),
+            _ => false,
+        }
+    }
+
+    /// Checks whether forwarding to `(host, port)` is blocked.
+    ///
+    /// - When `resolve_domain` is `false` (normal unrewritten MITM traffic), only literal host,
+    ///   IP, and internal anti-loop port checks run — zero host OS DNS lookups are performed so
+    ///   proxied domains never leak to local DNS or suffer false 403s from ISP DNS poisoning.
+    /// - When `resolve_domain` is `true` (cross-origin rewrite), non-IP hosts are resolved when
+    ///   `require_public_ip || self.ssrf_guard_active()`.
+    /// - When `require_public_ip` is `true` (remote script cross-origin rewrite), every literal
+    ///   or resolved IP must pass `is_public_http_ip` and not appear in `blocked_ips`, and DNS
+    ///   lookup failures or empty answers fail closed.
+    pub async fn is_blocked_target(
+        &self,
+        host: &str,
+        port: u16,
+        resolve_domain: bool,
+        require_public_ip: bool,
+    ) -> bool {
+        self.is_blocked_target_with_resolver(
+            host,
+            port,
+            resolve_domain,
+            require_public_ip,
+            |domain, target_port| {
+                let domain = domain.to_owned();
+                async move {
+                    tokio::net::lookup_host((domain.as_str(), target_port))
+                        .await
+                        .map(|iter| iter.collect::<Vec<_>>())
+                }
+            },
+        )
+        .await
+    }
+
+    async fn is_blocked_target_with_resolver<F, Fut>(
+        &self,
+        host: &str,
+        port: u16,
+        resolve_domain: bool,
+        require_public_ip: bool,
+        resolver: F,
+    ) -> bool
+    where
+        F: Fn(&str, u16) -> Fut,
+        Fut: Future<Output = io::Result<Vec<SocketAddr>>>,
+    {
+        if self.is_blocked_port(port) || self.is_blocked_host_literal(host) {
+            return true;
+        }
+        let stripped = host
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host.trim());
+        let literal_ip =
+            stripped
+                .parse::<IpAddr>()
+                .ok()
+                .or_else(|| match url::Host::parse(stripped) {
+                    Ok(url::Host::Ipv4(v4)) => Some(IpAddr::V4(v4)),
+                    Ok(url::Host::Ipv6(v6)) => Some(IpAddr::V6(v6)),
+                    _ => None,
+                });
+        if let Some(ip) = literal_ip {
+            if self.is_blocked_ip(ip)
+                || (require_public_ip && !crate::script::is_public_http_ip(ip))
+            {
+                return true;
+            }
+            return false;
+        }
+        if resolve_domain && (require_public_ip || self.ssrf_guard_active()) {
+            self.dns_lookups.fetch_add(1, Ordering::Relaxed);
+            match resolver(stripped, port).await {
+                Ok(addrs) => {
+                    if addrs.is_empty() && require_public_ip {
+                        return true;
+                    }
+                    if addrs.into_iter().any(|addr| {
+                        let ip = addr.ip();
+                        self.is_blocked_ip(ip)
+                            || (require_public_ip && !crate::script::is_public_http_ip(ip))
+                    }) {
+                        return true;
+                    }
+                }
+                Err(_) => {
+                    if require_public_ip {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub async fn accept(&self) -> io::Result<TcpStream> {
@@ -128,7 +304,7 @@ impl Socks5Server {
                 return Err(error);
             }
         };
-        if self.is_blocked_port(target.port) {
+        if self.is_blocked_port(target.port) || self.is_blocked_host_literal(&target.host) {
             send_reply(stream, 2).await?;
             return Err(permission_denied());
         }
@@ -319,4 +495,115 @@ fn invalid_data(message: &'static str) -> io::Error {
 
 fn permission_denied() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, "SOCKS5 connection denied")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[tokio::test]
+    async fn linux_server_normal_mitm_skips_host_dns_and_remote_script_fails_closed() {
+        let creds = MitmCredentials::generate().unwrap();
+        let host_public: IpAddr = "93.184.216.34".parse().unwrap();
+        let server = Socks5Server::bind(creds, vec![19090], vec![host_public], true)
+            .await
+            .unwrap();
+
+        // 1. Unspecified 0.0.0.0/8, ::, and IPv4-mapped forms are blocked literally.
+        for literal in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "::",
+            "::ffff:0.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:93.184.216.34",
+            "93.184.216.34",
+        ] {
+            assert!(
+                server.is_blocked_host_literal(literal),
+                "{literal} must be blocked literally"
+            );
+        }
+
+        // 2. Normal unrewritten traffic (`resolve_domain = false`) MUST NEVER trigger host DNS,
+        //    even if local DNS would poison the domain to 127.0.0.1!
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let lookups_clone = Arc::clone(&lookups);
+        let blocked = server
+            .is_blocked_target_with_resolver("poisoned.example", 443, false, false, move |_, _| {
+                let c = Arc::clone(&lookups_clone);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec!["127.0.0.1:443".parse().unwrap()])
+                }
+            })
+            .await;
+        assert!(
+            !blocked,
+            "normal proxied MITM must not be poisoned by local DNS"
+        );
+        assert_eq!(lookups.load(Ordering::SeqCst), 0);
+        assert_eq!(server.dns_lookup_count(), 0);
+
+        // 3. Remote script cross-origin rewrite (`resolve_domain = true, require_public_ip = true`)
+        //    MUST block RFC1918, loopback, host public IP, empty answer, and DNS errors (fail-closed).
+        for bad_ip in [
+            "10.0.0.5:443",
+            "192.168.1.10:443",
+            "172.16.0.9:443",
+            "127.0.0.1:443",
+            "93.184.216.34:443",
+            "[::ffff:10.0.0.5]:443",
+        ] {
+            let addr: SocketAddr = bad_ip.parse().unwrap();
+            let blocked = server
+                .is_blocked_target_with_resolver(
+                    "rewritten.example",
+                    443,
+                    true,
+                    true,
+                    move |_, _| async move { Ok(vec![addr]) },
+                )
+                .await;
+            assert!(
+                blocked,
+                "remote script rewrite resolving to {bad_ip} must be blocked"
+            );
+        }
+        let blocked_err = server
+            .is_blocked_target_with_resolver("nx.invalid", 443, true, true, |_, _| async {
+                Err(io::Error::new(io::ErrorKind::NotFound, "nxdomain"))
+            })
+            .await;
+        assert!(
+            blocked_err,
+            "remote script rewrite must fail-closed on DNS lookup error"
+        );
+
+        let blocked_empty = server
+            .is_blocked_target_with_resolver("empty.invalid", 443, true, true, |_, _| async {
+                Ok(Vec::new())
+            })
+            .await;
+        assert!(
+            blocked_empty,
+            "remote script rewrite must fail-closed on empty DNS response"
+        );
+
+        // 4. Non-host public IP on :443 succeeds for remote script rewrite.
+        let allowed_public = server
+            .is_blocked_target_with_resolver("public.example", 443, true, true, |_, _| async {
+                Ok(vec!["1.1.1.1:443".parse().unwrap()])
+            })
+            .await;
+        assert!(
+            !allowed_public,
+            "public non-host IP on :443 must be allowed"
+        );
+    }
 }

@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { Copy, Plus, Shield, X } from "lucide-react";
+import { useCapabilities } from "../lib/capabilities";
 import { formatEndpoint } from "../lib/captureExport";
 import { sanitizeInspectionText } from "../lib/format";
 import type { GeneralConfig, MitmConfig, RuntimeStatus } from "../types/surge";
@@ -35,12 +36,13 @@ const TEST_PRESETS = [
   ["Apple Captive", "http://captive.apple.com/hotspot-detect.html"],
 ];
 
-function Chips({ label, entries, onChange, presets, exclusions, display = (value) => value }: {
+export function Chips({ label, entries, onChange, presets, exclusions, placeholder = "用逗号或空格批量添加", display = (value) => value }: {
   label: string;
   entries: string[];
   onChange: (entries: string[]) => void;
   presets?: string[][];
   exclusions?: boolean;
+  placeholder?: string;
   display?: (value: string) => string;
 }) {
   const [input, setInput] = useState("");
@@ -65,7 +67,7 @@ function Chips({ label, entries, onChange, presets, exclusions, display = (value
         </ul>
       )}
       <div className="flex items-center gap-2">
-        <TextField className="min-w-0 flex-1" mono aria-label={"添加" + label} placeholder="用逗号或空格批量添加"
+        <TextField className="min-w-0 flex-1" mono aria-label={"添加" + label} placeholder={placeholder}
           value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => {
             if (event.key === "Enter" && !event.nativeEvent.isComposing) {
               event.preventDefault();
@@ -141,6 +143,7 @@ function TerminalProxy({ listen }: { listen: string }) {
 export function NetworkSettings({ values, edit, status, compiledJson }: {
   values: GeneralDraft; edit: Edit<GeneralDraft>; status: RuntimeStatus; compiledJson?: string;
 }) {
+  const capabilities = useCapabilities();
   const mixed = parseListener(values.httpListen);
   const lan = mixed?.host === "0.0.0.0" || mixed?.host === "[::]";
   const logs = ["verbose", "info", "notify", "warning"];
@@ -178,10 +181,12 @@ export function NetworkSettings({ values, edit, status, compiledJson }: {
           } />
         </GroupedList>
       </Section>
-      <Section title="系统代理绕过" footer="10.0.0.0/8、172.16.0.0/12 和 192.168.0.0/16 保存后由系统代理转换为 WinInet 通配符。">
-        <GroupedList><Chips label="skip-proxy" entries={values.skipProxy} onChange={(entries) => edit("skipProxy", entries)} /></GroupedList>
-      </Section>
-      <Section title="增强模式 · WinTun">
+      {capabilities.features.systemProxy && (
+        <Section title="系统代理绕过" footer="10.0.0.0/8、172.16.0.0/12 和 192.168.0.0/16 保存后由系统代理转换为 WinInet 通配符。">
+          <GroupedList><Chips label="skip-proxy" entries={values.skipProxy} onChange={(entries) => edit("skipProxy", entries)} /></GroupedList>
+        </Section>
+      )}
+      <Section title={capabilities.features.systemProxy ? "增强模式 · WinTun" : "本机 TUN 路由"}>
         <GroupedList>
           <Chips label="包含路由" entries={values.tunIncludedRoutes} onChange={(entries) => edit("tunIncludedRoutes", entries)} />
           <Chips label="排除路由" entries={values.tunExcludedRoutes} onChange={(entries) => edit("tunExcludedRoutes", entries)} />
@@ -214,21 +219,46 @@ export function DnsSettings({ values, edit, hosts, onHosts, onEditConfig }: {
       <Section title="[Host] 静态映射" action={<Button onClick={onEditConfig}>在 .conf 中编辑</Button>}>
         <GroupedList>
           {hosts.map((entry, index) => (
-            <div key={index} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2 px-3.5 py-1.5">
-              <TextField mono aria-label={"第 " + (index + 1) + " 行域名"} value={entry.pattern}
-                onChange={(event) => onHosts(hosts.map((item, i) => i === index ? { ...item, pattern: event.target.value } : item))} />
-              <TextField mono aria-label={"第 " + (index + 1) + " 行映射目标"} value={entry.value}
-                onChange={(event) => onHosts(hosts.map((item, i) => i === index ? { ...item, value: event.target.value } : item))} />
+            <div
+              key={index}
+              className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-3.5 py-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:py-1.5"
+            >
+              <TextField
+                className="col-span-2 sm:col-span-1"
+                mono
+                aria-label={"第 " + (index + 1) + " 行域名"}
+                value={entry.pattern}
+                onChange={(event) => onHosts(hosts.map((item, i) => i === index ? { ...item, pattern: event.target.value } : item))}
+              />
+              <TextField
+                mono
+                aria-label={"第 " + (index + 1) + " 行映射目标"}
+                value={entry.value}
+                onChange={(event) => onHosts(hosts.map((item, i) => i === index ? { ...item, value: event.target.value } : item))}
+              />
               <Button variant="plain" square aria-label={"移除 " + entry.pattern} icon={<X className="size-3" />}
                 onClick={() => onHosts(hosts.filter((_, i) => i !== index))} />
             </div>
           ))}
-          <form className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2 px-3.5 py-2"
-            onSubmit={(event) => { event.preventDefault(); addHost(); }}>
-            <TextField mono aria-label="域名或通配符" placeholder="域名或通配符" value={host.pattern}
-              onChange={(event) => setHost({ ...host, pattern: event.target.value })} />
-            <TextField mono aria-label="IP 或 server 地址" placeholder="IP 或 server:x.x.x.x" value={host.value}
-              onChange={(event) => setHost({ ...host, value: event.target.value })} />
+          <form
+            className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-3.5 py-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"
+            onSubmit={(event) => { event.preventDefault(); addHost(); }}
+          >
+            <TextField
+              className="col-span-2 sm:col-span-1"
+              mono
+              aria-label="域名或通配符"
+              placeholder="域名或通配符"
+              value={host.pattern}
+              onChange={(event) => setHost({ ...host, pattern: event.target.value })}
+            />
+            <TextField
+              mono
+              aria-label="IP 或 server 地址"
+              placeholder="IP 或 server:x.x.x.x"
+              value={host.value}
+              onChange={(event) => setHost({ ...host, value: event.target.value })}
+            />
             <Button size="md" type="submit" disabled={!host.pattern.trim() || !host.value.trim()}>添加</Button>
           </form>
         </GroupedList>

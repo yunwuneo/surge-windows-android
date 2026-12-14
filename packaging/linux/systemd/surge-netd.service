@@ -1,0 +1,47 @@
+[Unit]
+Description=Surge Linux Network Daemon
+After=local-fs.target network.target
+Before=network-online.target
+
+[Service]
+Type=exec
+User=surge-net
+Group=surge-net
+SupplementaryGroups=surge-net-ipc
+# The verified sing-box binary is installed at /usr/lib/surge-server/sing-box.
+ExecStart=/usr/bin/surge-server netd
+ExecStopPost=/usr/bin/surge-server netd-stop-guard
+WorkingDirectory=/var/lib/surge-net
+StateDirectory=surge-net
+StateDirectoryMode=0700
+# /run/surge-net is traversed by surge-web via surge-net-ipc to reach netd.sock (0660).
+RuntimeDirectory=surge-net
+RuntimeDirectoryMode=0750
+UMask=0077
+
+Restart=on-failure
+RestartSec=3s
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateDevices=yes
+DevicePolicy=closed
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+InaccessiblePaths=-/var/lib/surge-web -/run/surge-web
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

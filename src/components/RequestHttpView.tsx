@@ -414,7 +414,7 @@ function BodyViewer({ body, label }: { body: CapturedBodyPayload; label: string 
             { value: "text", label: "文本" }, { value: "hex", label: "Hex Dump" }]} />
         <Button variant="plain" disabled={!view} onClick={() => void copy()} icon={<Copy className="size-3" />}>复制</Button>
       </div>
-      <pre aria-label={label} tabIndex={0} className={cn("max-h-72 overflow-auto rounded-md border border-outline bg-field p-2 font-mono text-caption select-text",
+      <pre aria-label={label} tabIndex={0} className={cn("max-h-72 max-w-full overflow-auto rounded-md border border-outline bg-field p-2 font-mono text-caption select-text",
         activeMode !== "hex" && "whitespace-pre-wrap wrap-anywhere")}>{view || "正文为空"}</pre>
     </div>
   );

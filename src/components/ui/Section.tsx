@@ -15,9 +15,9 @@ export function Section({ title, action, footer, className, children }: SectionP
   return (
     <section className={className}>
       {(title || action) && (
-        <div className="mb-1.5 flex min-h-6 items-center justify-between gap-3 px-1">
+        <div className="mb-1.5 flex min-h-6 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-1 md:flex-nowrap">
           <h2 className="min-w-0 truncate text-xs font-medium text-secondary">{title}</h2>
-          {action && <div className="flex shrink-0 items-center gap-2">{action}</div>}
+          {action && <div className="flex max-w-full shrink-0 flex-wrap items-center gap-2">{action}</div>}
         </div>
       )}
       {children}
@@ -56,25 +56,58 @@ interface RowProps {
   label: ReactNode;
   sub?: ReactNode;
   trailing?: ReactNode;
+  /** Wrap label and trailing control onto separate lines on `<768px` when trailing content is wide. */
+  wrapOnMobile?: boolean;
+  /** Force vertical label-over-trailing layout on `<768px` (ideal for fingerprints, topology IPs, segmented controls). */
+  stackOnMobile?: boolean;
 }
 
 /** One line of a GroupedList: leading icon, label (+ secondary line), trailing value. */
-export function Row({ icon, label, sub, trailing }: RowProps) {
+export function Row({ icon, label, sub, trailing, wrapOnMobile, stackOnMobile }: RowProps) {
+  const responsiveWrap = wrapOnMobile || stackOnMobile;
   return (
-    <div className="flex min-h-9 items-center gap-3 px-3.5 py-1.5">
-      {icon}
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-body text-label" title={typeof label === "string" ? label : undefined}>
-          {label}
-        </div>
-        {sub && (
-          <div className="truncate text-xs text-secondary" title={typeof sub === "string" ? sub : undefined}>
-            {sub}
+    <div
+      className={cn(
+        "flex min-h-9 max-md:min-h-11 items-center gap-x-3 gap-y-1.5 px-3.5 py-1.5",
+        responsiveWrap && "max-md:flex-wrap max-md:py-2.5"
+      )}
+    >
+      <div className={cn("flex min-w-0 flex-1 items-center gap-3", stackOnMobile && "max-md:basis-full")}>
+        {icon}
+        <div className="min-w-0 flex-1">
+          <div
+            className={cn(
+              "text-body text-label",
+              responsiveWrap ? "md:truncate max-md:break-words" : "truncate"
+            )}
+            title={typeof label === "string" ? label : undefined}
+          >
+            {label}
           </div>
-        )}
+          {sub && (
+            <div
+              className={cn(
+                "text-xs text-secondary",
+                responsiveWrap ? "md:truncate max-md:break-words" : "truncate"
+              )}
+              title={typeof sub === "string" ? sub : undefined}
+            >
+              {sub}
+            </div>
+          )}
+        </div>
       </div>
       {trailing && (
-        <div className="flex min-w-0 shrink-0 items-center gap-2 text-body text-secondary tabular-nums">
+        <div
+          className={cn(
+            "flex min-w-0 shrink-0 items-center gap-2 text-body text-secondary tabular-nums",
+            stackOnMobile
+              ? "max-md:w-full max-md:flex-wrap max-md:justify-start"
+              : wrapOnMobile
+                ? "max-md:max-w-full max-md:flex-wrap"
+                : ""
+          )}
+        >
           {trailing}
         </div>
       )}

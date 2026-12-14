@@ -136,7 +136,6 @@ async fn perform(app: AppHandle, action: Action) {
     };
     if let Err(error) = &result {
         let message = runtime.redact_controller_secret(format!("托盘操作失败：{error:#}"));
-        tracing::warn!("{message}");
         runtime.record_last_error(message);
     }
     state.refresh_after_command(&app, &result).await;

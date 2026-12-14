@@ -550,13 +550,14 @@ async fn process_request(
             None,
         ),
     );
+    let mut remote_script_origin_changed = false;
     if run_pipeline {
         if let Some(mapped) = apply_map_local(plan, &url, exchange) {
             return Ok((mapped, None));
         }
         let wire_encodings = encodings(request.headers());
         apply_header_rewrites(plan, &url, request.headers_mut(), false, exchange);
-        match apply_url_rewrite(plan, &url, exchange) {
+        match apply_url_rewrite(plan, &url, &context.server, exchange) {
             Some(UrlAction::Respond(response)) => {
                 exchange.request_headers(request.headers());
                 return Ok((response, None));
@@ -572,11 +573,12 @@ async fn process_request(
             None => {}
         }
         let terminal;
-        (request, url, terminal) = run_request_scripts(
+        (request, url, terminal, remote_script_origin_changed) = run_request_scripts(
             request,
             url,
             plan,
             &*context.scripts,
+            &context.server,
             exchange,
             wire_encodings,
         )
@@ -614,6 +616,7 @@ async fn process_request(
     request.headers_mut().remove(header::PROXY_AUTHORIZATION);
     *request.version_mut() = Version::HTTP_11;
     let origin_changed = initial_url.origin() != url.origin();
+    let require_public_ip = origin_changed && remote_script_origin_changed;
     let request_metadata = ScriptRequest {
         request_id: exchange.event.request_id.clone(),
         method: request.method().clone(),
@@ -621,8 +624,16 @@ async fn process_request(
         headers: request.headers().clone(),
         body: None,
     };
-    let mut response =
-        dial_and_forward(request, &url, origin_changed, context, plan, exchange).await?;
+    let mut response = dial_and_forward(
+        request,
+        &url,
+        origin_changed,
+        require_public_ip,
+        context,
+        plan,
+        exchange,
+    )
+    .await?;
     exchange.event.http.timing_ttfb_ms = Some(elapsed_ms(exchange.started));
     let upgraded = if websocket
         && response.status() == StatusCode::SWITCHING_PROTOCOLS
@@ -722,10 +733,12 @@ fn rewrite_url(base: &Url, value: &str) -> Option<(Url, Uri, HeaderValue)> {
     Some((url, uri, authority))
 }
 
+fn is_remote_script(script: &ScriptEntry) -> bool {
+    Url::parse(&script.script_path).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
 fn script_rewrite_permitted(script: &ScriptEntry, from: &Url, to: &Url) -> bool {
-    let remote =
-        Url::parse(&script.script_path).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
-    if !remote || from.origin() == to.origin() {
+    if !is_remote_script(script) || from.origin() == to.origin() {
         return true;
     }
     match to.host() {
@@ -763,6 +776,7 @@ async fn dial_and_forward(
     request: Request<ProxyBody>,
     url: &Url,
     origin_changed: bool,
+    require_public_ip: bool,
     context: &ConnectionContext,
     plan: &CompiledMitmPlan,
     exchange: &mut Exchange,
@@ -775,7 +789,11 @@ async fn dial_and_forward(
     } else {
         (context.target.host.as_str(), context.target.port)
     };
-    if context.server.is_blocked_port(port) {
+    if context
+        .server
+        .is_blocked_target(host, port, origin_changed, require_public_ip)
+        .await
+    {
         exchange.event.policy_rejected = true;
         return Err(StatusCode::FORBIDDEN);
     }
@@ -1066,12 +1084,14 @@ async fn run_request_scripts(
     mut url: Url,
     plan: &CompiledMitmPlan,
     executor: &dyn ScriptExecutor,
+    server: &Socks5Server,
     exchange: &mut Exchange,
     mut wire_encodings: Vec<String>,
-) -> Result<(Request<ProxyBody>, Url, Option<Response<ProxyBody>>), StatusCode> {
+) -> Result<(Request<ProxyBody>, Url, Option<Response<ProxyBody>>, bool), StatusCode> {
     let (mut parts, mut body) = request.into_parts();
     let mut view = None;
     let mut read_body = false;
+    let mut remote_script_origin_changed = false;
     for (index, rule) in plan.request_scripts.iter().enumerate() {
         if !rule.pattern.is_match(url.as_str()) {
             continue;
@@ -1140,9 +1160,19 @@ async fn run_request_scripts(
             }
         };
         let route = if let Some(updated) = updated_url {
-            let Some(route) = rewrite_url(&url, &updated)
-                .filter(|(target, ..)| script_rewrite_permitted(script, &url, target))
-            else {
+            let Some(route) = rewrite_url(&url, &updated).filter(|(target, ..)| {
+                if !script_rewrite_permitted(script, &url, target) {
+                    return false;
+                }
+                if target.origin() != url.origin() {
+                    let port = target.port_or_known_default().unwrap_or(80);
+                    let host = target.host_str().unwrap_or("");
+                    if server.is_blocked_port(port) || server.is_blocked_host_literal(host) {
+                        return false;
+                    }
+                }
+                true
+            }) else {
                 script_step(
                     exchange,
                     script,
@@ -1170,6 +1200,9 @@ async fn run_request_scripts(
             replace_script_headers(&mut parts.headers, headers, &mut exchange.request_changes);
         }
         if let Some((updated, uri, host)) = route {
+            if is_remote_script(script) && updated.origin() != url.origin() {
+                remote_script_origin_changed = true;
+            }
             url = updated;
             parts.uri = uri;
             parts.headers.insert(header::HOST, host);
@@ -1207,10 +1240,16 @@ async fn run_request_scripts(
                 Request::from_parts(parts, body),
                 url,
                 Some(response.map(full)),
+                remote_script_origin_changed,
             ));
         }
     }
-    Ok((Request::from_parts(parts, body), url, None))
+    Ok((
+        Request::from_parts(parts, body),
+        url,
+        None,
+        remote_script_origin_changed,
+    ))
 }
 
 async fn run_response_scripts(

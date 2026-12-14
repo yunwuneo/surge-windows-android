@@ -41,7 +41,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={showToast}>
       {children}
-      <div className="pointer-events-none fixed right-4 bottom-4 z-30 flex w-[min(24rem,calc(100%-2rem))] flex-col gap-2" role="region" aria-label="操作通知">
+      <div className="pointer-events-none fixed right-4 bottom-4 max-md:inset-x-3 max-md:right-3 max-md:bottom-[calc(var(--mobile-tabbar-h)+var(--safe-bottom)+0.75rem)] max-md:w-auto z-30 flex w-[min(24rem,calc(100%-2rem))] flex-col gap-2" role="region" aria-label="操作通知">
         {toasts.map((toast) => <ToastItem key={toast.id} toast={toast} onDismiss={dismiss} />)}
       </div>
     </ToastContext.Provider>

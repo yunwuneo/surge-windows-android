@@ -16,7 +16,10 @@ pub use pipeline::{
     CompiledMitmPlan, NoopScriptExecutor, ScriptExecutor, ScriptFuture, ScriptRequest,
     ScriptRequestResult, ScriptResponse, ScriptResponseResult,
 };
-pub use script::{QuickJsExecutor, ScriptNotificationSink};
+pub use script::{
+    is_public_http_ip, is_public_http_ip_excluding, QuickJsExecutor, QuickJsLimits,
+    ScriptNotificationSink,
+};
 pub use socks5::{MitmCredentials, Socks5UpstreamDialer, UpstreamDialError};
 pub use store::{
     PersistentStore, PersistentStoreEntrySummary, ScriptHookKind, ScriptLogEntry, ScriptLogStore,
@@ -35,7 +38,7 @@ use pipeline::{serve_request, ConnectionContext};
 use socks5::{send_reply, Socks5Server};
 use std::{
     convert::Infallible,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -61,6 +64,8 @@ pub struct MitmEngineOptions {
     pub upstream_socks5_addr: SocketAddr,
     pub upstream_credentials: MitmCredentials,
     pub blocked_loop_ports: Vec<u16>,
+    pub blocked_ips: Vec<IpAddr>,
+    pub enforce_ssrf_guard: bool,
     pub script_executor: Arc<dyn ScriptExecutor>,
     pub event_sink: Arc<dyn MitmEventSink>,
 }
@@ -141,6 +146,21 @@ pub struct MitmEngineHandle {
     listener: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone)]
+pub struct MitmControlHandle {
+    shared: Arc<SharedEngine>,
+}
+
+impl MitmControlHandle {
+    pub fn set_extra_blocked_endpoints(&self, ports: Vec<u16>, ips: Vec<IpAddr>) {
+        self.shared.server.set_extra_blocked_endpoints(ports, ips);
+    }
+
+    pub fn update_plan(&self, plan: Arc<CompiledMitmPlan>) {
+        *self.shared.plan.write() = plan;
+    }
+}
+
 impl MitmEngineHandle {
     pub async fn start(options: MitmEngineOptions) -> Result<Self> {
         let mut blocked_ports = options.blocked_loop_ports;
@@ -149,7 +169,13 @@ impl MitmEngineHandle {
         if upstream_is_local {
             blocked_ports.push(options.upstream_socks5_addr.port());
         }
-        let server = Socks5Server::bind(options.listen_credentials, blocked_ports).await?;
+        let server = Socks5Server::bind(
+            options.listen_credentials,
+            blocked_ports,
+            options.blocked_ips,
+            options.enforce_ssrf_guard,
+        )
+        .await?;
         ensure!(
             !(upstream_is_local
                 && options.upstream_socks5_addr.port() == server.listen_addr().port()),
@@ -182,6 +208,10 @@ impl MitmEngineHandle {
         self.shared.server.listen_addr()
     }
 
+    pub fn dns_lookup_count(&self) -> u64 {
+        self.shared.server.dns_lookup_count()
+    }
+
     pub fn traffic_counters(&self) -> Arc<MitmTrafficCounters> {
         Arc::clone(&self.shared.traffic)
     }
@@ -193,6 +223,16 @@ impl MitmEngineHandle {
 
     pub fn update_plan(&self, plan: Arc<CompiledMitmPlan>) {
         *self.shared.plan.write() = plan;
+    }
+
+    pub fn set_extra_blocked_endpoints(&self, ports: Vec<u16>, ips: Vec<IpAddr>) {
+        self.shared.server.set_extra_blocked_endpoints(ports, ips);
+    }
+
+    pub fn control_handle(&self) -> MitmControlHandle {
+        MitmControlHandle {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     pub fn clear_leaf_cache(&self) {

@@ -128,13 +128,16 @@ fn get_desktop_preferences(state: State<'_, AppState>) -> CmdResult<DesktopPrefe
 #[tauri::command]
 async fn update_desktop_preferences(
     state: State<'_, AppState>,
+    obs_guard: State<'_, surge_engine::observability::ObservabilityGuard>,
     prefs: DesktopPreferences,
 ) -> CmdResult<DesktopPreferences> {
     let _guard = state.operation().await?;
-    state
+    let updated = state
         .preferences
         .update(prefs)
-        .map_err(|error| format!("{error:#}"))
+        .map_err(|error| format!("{error:#}"))?;
+    obs_guard.set_enabled(updated.telemetry_enabled);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -613,24 +616,29 @@ fn resolve_runtime_data_dir(app: &AppHandle) -> PathBuf {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
-
     #[cfg(windows)]
     let single_instance = match windows_desktop::acquire_instance() {
         Ok(Some(handle)) => handle,
         Ok(None) => return,
         Err(error) => {
+            let obs_guard = surge_engine::observability::init_observability("surge-desktop");
             tracing::error!(%error, "Could not acquire the Surge single-instance mutex");
+            obs_guard.flush_and_shutdown();
             return;
         }
     };
 
+    let obs_guard = surge_engine::observability::init_observability("surge-desktop");
+
     tauri::Builder::default()
+        .manage(obs_guard)
         .manage(updater::UpdateState::default())
         .setup(move |app| {
             let data_dir = resolve_runtime_data_dir(app.handle());
             let preferences = PreferencesStore::open(&data_dir);
             let startup = preferences.stored();
+            app.state::<surge_engine::observability::ObservabilityGuard>()
+                .set_enabled(startup.telemetry_enabled);
             let runtime = SurgeRuntime::new(data_dir, DEFAULT_CONF_TEMPLATE)?;
             let mut rx = runtime.subscribe_events();
             let app_handle = app.handle().clone();
@@ -811,6 +819,11 @@ pub fn run() {
                     tauri::async_runtime::block_on(state.shutdown());
                     #[cfg(windows)]
                     state.single_instance.lock().take();
+                }
+                if let Some(obs_guard) =
+                    app.try_state::<surge_engine::observability::ObservabilityGuard>()
+                {
+                    obs_guard.flush_and_shutdown();
                 }
             }
             _ => {}

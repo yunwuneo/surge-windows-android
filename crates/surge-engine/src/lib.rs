@@ -1,6 +1,8 @@
 pub mod compiler;
 pub mod driver;
 pub mod installer;
+#[cfg(feature = "observability")]
+pub mod observability;
 pub mod platform;
 pub mod remote_cache;
 pub mod ruleset;
@@ -8,12 +10,16 @@ pub mod runtime;
 pub mod telemetry;
 
 pub use compiler::{
-    compile_to_singbox, CompileOptions, CompileTarget, CompiledSingBoxPlan, MitmCompileBridge,
-    OutboundMode,
+    compile_linux_profile, compile_linux_server, compile_to_singbox, is_valid_dns_probe_domain,
+    validate_linux_server_profile, CompileOptions, CompileTarget, CompiledSingBoxPlan,
+    LanListenEndpoint, LinuxCompatibilityIssue, LinuxServerCompileOptions, LinuxValidationReport,
+    LoopbackAuthInbound, MitmCompileBridge, OutboundMode, DEFAULT_WATCHDOG_DNS_PROBE_DOMAIN,
 };
 pub use driver::{
-    DriverFuture, ExternalKernelBridge, ExternalKernelDriver, KernelDriver, KernelRunningState,
-    KernelStartRequest, ProcessKernelDriver,
+    redact_singbox_stderr, DriverFuture, ExternalKernelBridge, ExternalKernelDriver, InlineModule,
+    InlineRuleSet, KernelDriver, KernelRunningState, KernelStartRequest, LinuxDataPlaneSpec,
+    LinuxMitmSpec, ProcessKernelDriver, MAX_LINUX_PROFILE_BYTES, MAX_LINUX_RULESETS_COUNT,
+    MAX_LINUX_RULESETS_TOTAL_BYTES,
 };
 pub use installer::{locate_singbox_binary, probe_kernel_status, KernelStatus};
 pub use platform::{
@@ -23,7 +29,8 @@ pub use platform::{
 pub use remote_cache::{
     sanitize_url_label, ExternalResourceItem, ExternalResourceKind, ExternalResourceRefreshResult,
     ExternalResourceRefreshTrigger, ExternalResourceSyncStatus, ExternalResourcesSnapshot,
-    ExternalResourcesSummary, RefreshFilter, RuleSetEntryBreakdown,
+    ExternalResourcesSummary, RefreshFilter, RemoteFetchGuard, RemoteFetchProxy,
+    RuleSetEntryBreakdown,
 };
 pub use runtime::{
     AppliedModuleRecord, CaExportPayload, MitmCaInfo, MitmRuntimeStatus, ProfileSummary,
